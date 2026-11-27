@@ -5,6 +5,16 @@
 - Please implement one by one.
 - Please focus on step 1, and other steps will be implemented after each step completes.
 
+#### Rule
+- Mainly, please follow the official implementations:​‌
+Your Step 1 architecture is reasonable, but one interface should be corrected before implementation: GelloAgent.act() returns joint positions, not joint velocities. Therefore, publishing its output as /qdot_gello would be misleading. For Step 1, I recommend publishing:
+/q_gello: six GELLO joint positions in radians
+/gripper_gello: normalized gripper command
+/joint_states: GELLO state for ROS 2 visualization
+Later, the robot-control node can derive a velocity command or map /q_gello to the simulated UR5e joint target.​‌
+
+
+
 ### Procedure	
 1. GELLO calibration and setup for Dynamixel.
 	- First test in simulation.

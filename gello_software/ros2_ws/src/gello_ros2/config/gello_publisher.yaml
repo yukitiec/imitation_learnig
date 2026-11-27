@@ -1,0 +1,52 @@
+gello_publisher:
+  ros__parameters:
+    port: "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTB8HNLG-if00-port0"
+
+    publish_rate_hz: 30.0
+
+    joint_ids:
+      - 1
+      - 2
+      - 3
+      - 4
+      - 5
+      - 6
+
+    # Replace these values with the output of gello_get_offset.py.
+    joint_offsets:
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+
+    joint_signs:
+      - 1
+      - -1
+      - -1
+      - -1
+      - 1
+      - 1
+
+    gripper_joint_id: 7
+    gripper_open_degrees: 0
+    gripper_closed_degrees: 0
+
+    # Six UR5e joints followed by the GELLO gripper value.
+    start_joints:
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+
+    joint_names:
+      - shoulder_pan_joint
+      - shoulder_lift_joint
+      - elbow_joint
+      - wrist_1_joint
+      - wrist_2_joint
+      - wrist_3_joint
