@@ -4,10 +4,11 @@
 
 # Environment
 - Linux
-```bash
-Description:	Ubuntu 22.04.5 LTS
-Release:	22.04
-Codename:	jammy
+```text
+Description	:	Ubuntu 22.04.5 LTS
+Release		:	22.04
+Codename	:	jammy
+ROS2		: 	humble
 ```
 
 # Data Collection
@@ -17,6 +18,7 @@ Codename:	jammy
 ## Quick setup
 
 ### 1. GELLO
+#### Environemtal Setup
 ```bash
 cd batting_ws
 
@@ -37,9 +39,14 @@ chmod +x setup_gello_venv.sh
 
 # Launch GELLO (starts the Docker container automatically)
 # run once to give execution authority
+# Allow Docker to acess X11
+xhost +SI:localuser:root
 chmod +x run_gello.sh
 ./run_gello.sh
 # If error is yielded here, go to section of problem shootings.
+
+# Rebuild Docker
+cd ~/batting_ws/gello_software && docker build . -t gello:latest
 ```
 
 - **Note: A warning such as**
@@ -62,6 +69,30 @@ nvidia-smi
 ls /dev/serial/by-id
 ```
 
+#### ROS2-based software setup
+- Procedure	
+	1. GELLO calibration and setup for Dynamixel.
+	2. GELLO and UR5e configuration setup
+	3. Link GELLO motion with UR5e.
+	4. Data Collection.
+
+- If you use Frank (Not for UR user) 	: go to `gello_software/ros2/README.md`
+- Source files 		: `gello_software/gello/`
+	- `robot/ur.py` 					: UR robot controller (follower)
+	- `dm_control_tasks/arms/ur5e.py`	: GELLO controller (leader)
+	- `zmq_core/robot_node.py`			: Robot controller node
+	- `env.py`							: Foundational UI for robot state management.
+- Script files 		: `gello_software/`
+	- `gello_get_offset.py` : seems to GELLO calibration.
+	- `visualize_example.py`: Franka on MuJoCo env.
+	- `arm_blocks_play.py`
+
+- Download .urdf file for target robot.
+- [UR5e](https://github.com/Daniella1/urdf_files_dataset/blob/main/urdf_files/ros-industrial/xacro_generated/universal_robots/ur_description/urdf/ur5e.urdf)
+- move to `gello_software/gello/factr/urdf/yam_active_gello/ur5e.urdf`
+```bash
+cd ~/batting_ws && curl -L https://raw.githubusercontent.com/Daniella1/urdf_files_dataset/main/urdf_files/ros-industrial/xacro_generated/universal_robots/ur_description/urdf/ur5e.urdf -o gello_software/gello/factr/urdf/yam_active_gello/ur5e.urdf
+```
 
 # Software Structure
 
@@ -100,6 +131,7 @@ ls /dev/serial/by-id
 				- publish two images : `\img1`,`\img2` 
 			- 4.2 **Intel RealSense** (args.cam="realsense", args.fps=30 (default))
 				- publish two images : `\rgb`,`\depth` (TBD)
+				- `gello_software/gello/cameras/realsense_camera.py`
 
 
 
@@ -126,3 +158,20 @@ chmod +x setup_nvidia_container_toolkit.sh
 ```bash
 "--runtime=nvidia",
 ```
+
+# Appendix
+## Tips for development using Docker
+- **Update on host**:
+	- Python code
+	- C++ source code
+	- URDF files
+	- ROS packages
+	- Config files
+	- Launch files
+
+- **Update Dockerfile + rebuild image**:
+	- Ubuntu packages (apt install)
+	- ROS packages (ros-humble-*)
+	- Python packages (pip install)
+	- CUDA libraries
+	- System dependencies
