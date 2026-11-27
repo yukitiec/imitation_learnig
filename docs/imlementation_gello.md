@@ -1,0 +1,1132 @@
+## ROS2-based software setup
+- I will implement **[GELLO](https://github.com/wuphilipp/gello_software)**-based robot controller for data collection step by step. 
+- Now, I have completed hardware gello setup and software environemental setup using docker as done in the above.
+- Now I will move on to step 1 by implementing ROS2-based file referring to the official source. At step 1, I guess three nodes for gello controller data subscription, data logging, and visualization node will be necessary.
+- Please implement one by one.
+- Please focus on step 1, and other steps will be implemented after each step completes.
+
+### Procedure	
+1. GELLO calibration and setup for Dynamixel.
+	- First test in simulation.
+	- I will not use gripper, but use GELLO, so for now, publish gripper command too, but not use for moving robot.
+	- basic settings : `configs/gello_ur_sim_test.yaml`
+		- `third_party/mujoco_managerie/universal_robots_ur5e/`
+	- setup of connection with GELLO.
+	- Visualize the UR5e motion based on `gello/factr/urdf/yam_active_gello/robot.urdf`
+2. GELLO and UR5e configuration setup
+3. Link GELLO motion with UR5e.
+4. Data Collection.
+
+### Reference
+- If you use Frank (Not for UR user) 	: go to `gello_software/ros2/README.md`
+- Source files 		: `gello_software/gello/`
+	- `robot/ur.py` 					: UR robot controller (follower)
+	- `dm_control_tasks/arms/ur5e.py`	: GELLO controller (leader)
+	- `zmq_core/robot_node.py`			: Robot controller node
+	- `env.py`							: Foundational UI for robot state management.
+- Script files 		: `gello_software/`
+	- `gello_get_offset.py` : seems to GELLO calibration.
+	- `visualize_example.py`: Franka on MuJoCo env.
+	- `arm_blocks_play.py`
+
+- Download .urdf file for target robot.
+- [UR5e](https://github.com/Daniella1/urdf_files_dataset/blob/main/urdf_files/ros-industrial/xacro_generated/universal_robots/ur_description/urdf/ur5e.urdf)
+- move to `gello_software/gello/factr/urdf/yam_active_gello/ur5e.urdf`
+```bash
+cd ~/batting_ws && curl -L https://raw.githubusercontent.com/Daniella1/urdf_files_dataset/main/urdf_files/ros-industrial/xacro_generated/universal_robots/ur_description/urdf/ur5e.urdf -o gello_software/gello/factr/urdf/yam_active_gello/ur5e.urdf
+```
+
+# Software Structure
+```text
+gello_software/
+├── configs/
+│   └── gello_ur_sim_test.yaml
+├── ros2_ws/
+│   └── src/
+│       └── gello_ros2/
+│           ├── gello_ros2/
+│           │   ├── __init__.py
+│           │   └── gello_publisher_node.py
+│           ├── launch/
+│           │   └── gello_step1.launch.py
+│           ├── config/
+│           │   └── gello_publisher.yaml
+│           ├── resource/
+│           │   └── gello_ros2
+│           ├── package.xml
+│           ├── setup.cfg
+│           └── setup.py
+```
+
+## Setup
+```bash
+cd /gello/ros2_ws/
+chmod +x setup_ros2_directory.sh
+./setup_ros2_directory.sh
+```
+
+
+## Data Collection
+
+### Nodes
+1. **Dashboard** Node
+	- Data logging for trainig the deep learning model.
+	- Display current robot status.
+	- (future implementation: TBD) capture images.
+	- Termination handling : Timer-based termination (10 seconds or designated time duration) 
+	- subscribe
+		- `\q_gello`
+		- `\q_ur`
+		- `\pose_ee`
+		- `\f_ee`
+		- `\tau_ee`
+		- Not necessary now
+		 	- `\img1`,`\img2` for XIMEA
+			- `\rgb`,`\depth` for RealSense  
+2. **GELLO** Node
+	- acquire teleoperator commands
+	- process the commands for UR robot
+	- publish robot motion command `\q_gello`
+3. **Robot Control** Node
+	- subscribe robot motion command `\q_gello`
+	- publish robot status.
+		- `\q_ur` 		: current robot joint configuration
+		- `\pose_ee` 	: End-effector (EE) 6D pose (x,y,z,rot_x,rot_y,rot_z)
+		- `\f_ee`		: EE 3D force (fx,fy,fz)
+		- `\tau_ee`		: EE 3D torque (tau_x,tau_y,tau_z)
+4. **Camera** Node (Not necessary at the first implementation)
+	- Publish image data
+		- Two types of cameras : Selected by the arguments in launch file
+			- 4.1 **Ximea camera** (args.cam="ximea", args.fps=60 (default))
+				- publish two images : `\img1`,`\img2` 
+			- 4.2 **Intel RealSense** (args.cam="realsense", args.fps=30 (default))
+				- publish two images : `\rgb`,`\depth` (TBD)
+				- `gello_software/gello/cameras/realsense_camera.py`
+
+# Reference
+
+## `gello_ur5e_sim.yaml`
+```yaml
+# Simulation configuration for YAM robot - equivalent to sim_yam + gello
+robot:
+  _target_: gello.robots.sim_robot.MujocoRobotServer
+  xml_path: "third_party/mujoco_menagerie/universal_robots_ur5e/ur5e.xml"
+  gripper_xml_path: null
+  host: "127.0.0.1"
+  port: 6001
+
+agent:
+  _target_: gello.agents.gello_agent.GelloAgent
+  port: "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTB8HNLG-if00-port0"
+  dynamixel_config:
+    _target_: gello.agents.gello_agent.DynamixelRobotConfig
+    joint_ids: [1, 2, 3, 4, 5, 6]
+    joint_offsets: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    joint_signs: [1, -1, -1, -1, 1, 1]
+    gripper_config: [7, 0, 0]
+  start_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+hz: 30
+```
+
+## `third_party/mujoco_managerie/universal_robots_ur5e/README.md`
+```markdown
+# Universal Robots UR5e Description (MJCF)
+
+> [!IMPORTANT]
+> Requires MuJoCo 2.3.3 or later.
+
+## Changelog
+
+See [CHANGELOG.md](./CHANGELOG.md) for a full history of changes.
+
+## Overview
+
+This package contains a simplified robot description (MJCF) of the
+[UR5e](https://www.universal-robots.com/products/ur5-robot/) developed by
+[Universal Robots](https://www.universal-robots.com/). It is derived from the
+[publicly available URDF
+description](https://github.com/ros-industrial/universal_robot/tree/kinetic-devel/ur_e_description).
+
+<p float="left">
+  <img src="ur5e.png" width="400">
+</p>
+
+### URDF → MJCF derivation steps
+
+1. Converted the DAE [mesh
+   files](https://github.com/ros-industrial/universal_robot/tree/kinetic-devel/ur_e_description/meshes/ur5e/visual)
+   to OBJ format using [Blender](https://www.blender.org/).
+2. Processed `.obj` files with  [`obj2mjcf`](https://github.com/kevinzakka/obj2mjcf).
+3. Added `<mujoco> <compiler discardvisual="false"/> </mujoco>` to the URDF's
+   `<robot>` clause in order to preserve visual geometries.
+4. Loaded the URDF into MuJoCo and saved a corresponding MJCF.
+5. Added a tracking light to the base.
+6. Manually edited the MJCF to extract common properties into the `<default>` section.
+7. Added position-controlled actuators. Max joint torque values were taken from
+   [here](https://www.universal-robots.com/articles/ur/robot-care-maintenance/max-joint-torques/).
+8. Added home joint configuration as a `keyframe`.
+9. Manually designed collision geometries.
+10. Added `scene.xml` which includes the robot, with a textured ground plane, skybox and haze.
+
+## License
+
+This model is released under a [BSD-3-Clause License](LICENSE).
+```
+
+## `gello/robots/sim_robot.py` for MujocoRobotServer class
+```python
+import pickle
+import threading
+import time
+from typing import Any, Dict, Optional
+
+import mujoco
+import mujoco.viewer
+import numpy as np
+import zmq
+from dm_control import mjcf
+
+from gello.robots.robot import Robot
+
+assert mujoco.viewer is mujoco.viewer
+
+
+def attach_hand_to_arm(
+    arm_mjcf: mjcf.RootElement,
+    hand_mjcf: mjcf.RootElement,
+) -> None:
+    """Attaches a hand to an arm.
+
+    The arm must have a site named "attachment_site".
+
+    Taken from https://github.com/deepmind/mujoco_menagerie/blob/main/FAQ.md#how-do-i-attach-a-hand-to-an-arm
+
+    Args:
+      arm_mjcf: The mjcf.RootElement of the arm.
+      hand_mjcf: The mjcf.RootElement of the hand.
+
+    Raises:
+      ValueError: If the arm does not have a site named "attachment_site".
+    """
+    physics = mjcf.Physics.from_mjcf_model(hand_mjcf)
+
+    attachment_site = arm_mjcf.find("site", "attachment_site")
+    if attachment_site is None:
+        raise ValueError("No attachment site found in the arm model.")
+
+    # Expand the ctrl and qpos keyframes to account for the new hand DoFs.
+    arm_key = arm_mjcf.find("key", "home")
+    if arm_key is not None:
+        hand_key = hand_mjcf.find("key", "home")
+        if hand_key is None:
+            arm_key.ctrl = np.concatenate([arm_key.ctrl, np.zeros(physics.model.nu)])
+            arm_key.qpos = np.concatenate([arm_key.qpos, np.zeros(physics.model.nq)])
+        else:
+            arm_key.ctrl = np.concatenate([arm_key.ctrl, hand_key.ctrl])
+            arm_key.qpos = np.concatenate([arm_key.qpos, hand_key.qpos])
+
+    attachment_site.attach(hand_mjcf)
+
+
+def build_scene(robot_xml_path: str, gripper_xml_path: Optional[str] = None):
+    # assert robot_xml_path.endswith(".xml")
+
+    arena = mjcf.RootElement()
+    arm_simulate = mjcf.from_path(robot_xml_path)
+    # arm_copy = mjcf.from_path(xml_path)
+
+    if gripper_xml_path is not None:
+        # attach gripper to the robot at "attachment_site"
+        gripper_simulate = mjcf.from_path(gripper_xml_path)
+        attach_hand_to_arm(arm_simulate, gripper_simulate)
+
+    arena.worldbody.attach(arm_simulate)
+    # arena.worldbody.attach(arm_copy)
+
+    return arena
+
+
+class ZMQServerThread(threading.Thread):
+    def __init__(self, server):
+        super().__init__()
+        self._server = server
+
+    def run(self):
+        self._server.serve()
+
+    def terminate(self):
+        self._server.stop()
+
+
+class ZMQRobotServer:
+    """A class representing a ZMQ server for a robot."""
+
+    def __init__(self, robot: Robot, host: str = "127.0.0.1", port: int = 5556):
+        self._robot = robot
+        self._context = zmq.Context()
+        self._socket = self._context.socket(zmq.REP)
+        addr = f"tcp://{host}:{port}"
+        self._socket.bind(addr)
+        self._stop_event = threading.Event()
+
+    def serve(self) -> None:
+        """Serve the robot state and commands over ZMQ."""
+        self._socket.setsockopt(zmq.RCVTIMEO, 1000)  # Set timeout to 1000 ms
+        while not self._stop_event.is_set():
+            try:
+                message = self._socket.recv()
+                request = pickle.loads(message)
+
+                # Call the appropriate method based on the request
+                method = request.get("method")
+                args = request.get("args", {})
+                result: Any
+                if method == "num_dofs":
+                    result = self._robot.num_dofs()
+                elif method == "get_joint_state":
+                    result = self._robot.get_joint_state()
+                elif method == "command_joint_state":
+                    result = self._robot.command_joint_state(**args)
+                elif method == "get_observations":
+                    result = self._robot.get_observations()
+                else:
+                    result = {"error": "Invalid method"}
+                    print(result)
+                    raise NotImplementedError(
+                        f"Invalid method: {method}, {args, result}"
+                    )
+
+                self._socket.send(pickle.dumps(result))
+            except zmq.error.Again:
+                print("Timeout in ZMQLeaderServer serve")
+                # Timeout occurred, check if the stop event is set
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._socket.close()
+        self._context.term()
+
+
+class MujocoRobotServer:
+    def __init__(
+        self,
+        xml_path: str,
+        gripper_xml_path: Optional[str] = None,
+        host: str = "127.0.0.1",
+        port: int = 5556,
+        print_joints: bool = False,
+    ):
+        self._has_gripper = gripper_xml_path is not None
+        arena = build_scene(xml_path, gripper_xml_path)
+
+        assets: Dict[str, str] = {}
+        for asset in arena.asset.all_children():
+            if asset.tag == "mesh":
+                f = asset.file
+                assets[f.get_vfs_filename()] = asset.file.contents
+
+        xml_string = arena.to_xml_string()
+        # save xml_string to file
+        with open("arena.xml", "w") as f:
+            f.write(xml_string)
+
+        self._model = mujoco.MjModel.from_xml_string(xml_string, assets)
+        self._data = mujoco.MjData(self._model)
+
+        self._num_joints = self._model.nu
+
+        self._joint_state = np.zeros(self._num_joints)
+        self._joint_cmd = self._joint_state
+
+        self._zmq_server = ZMQRobotServer(robot=self, host=host, port=port)
+        self._zmq_server_thread = ZMQServerThread(self._zmq_server)
+
+        self._print_joints = print_joints
+
+    def num_dofs(self) -> int:
+        return self._num_joints
+
+    def get_joint_state(self) -> np.ndarray:
+        return self._joint_state
+
+    def command_joint_state(self, joint_state: np.ndarray) -> None:
+        assert len(joint_state) == self._num_joints, (
+            f"Expected joint state of length {self._num_joints}, "
+            f"got {len(joint_state)}."
+        )
+        if self._has_gripper:
+            _joint_state = joint_state.copy()
+            _joint_state[-1] = _joint_state[-1] * 255
+            self._joint_cmd = _joint_state
+        else:
+            self._joint_cmd = joint_state.copy()
+
+    def freedrive_enabled(self) -> bool:
+        return True
+
+    def set_freedrive_mode(self, enable: bool):
+        pass
+
+    def get_observations(self) -> Dict[str, np.ndarray]:
+        joint_positions = self._data.qpos.copy()[: self._num_joints]
+        joint_velocities = self._data.qvel.copy()[: self._num_joints]
+        ee_site = "attachment_site"
+        try:
+            ee_pos = self._data.site_xpos.copy()[
+                mujoco.mj_name2id(self._model, 6, ee_site)
+            ]
+            ee_mat = self._data.site_xmat.copy()[
+                mujoco.mj_name2id(self._model, 6, ee_site)
+            ]
+            ee_quat = np.zeros(4)
+            mujoco.mju_mat2Quat(ee_quat, ee_mat)
+        except Exception:
+            ee_pos = np.zeros(3)
+            ee_quat = np.zeros(4)
+            ee_quat[0] = 1
+        gripper_pos = self._data.qpos.copy()[self._num_joints - 1]
+        return {
+            "joint_positions": joint_positions,
+            "joint_velocities": joint_velocities,
+            "ee_pos_quat": np.concatenate([ee_pos, ee_quat]),
+            "gripper_position": gripper_pos,
+        }
+
+    def serve(self) -> None:
+        # start the zmq server
+        self._zmq_server_thread.start()
+        with mujoco.viewer.launch_passive(self._model, self._data) as viewer:
+            while viewer.is_running():
+                step_start = time.time()
+
+                # mj_step can be replaced with code that also evaluates
+                # a policy and applies a control signal before stepping the physics.
+                self._data.ctrl[:] = self._joint_cmd
+                # self._data.qpos[:] = self._joint_cmd
+                mujoco.mj_step(self._model, self._data)
+                self._joint_state = self._data.qpos.copy()[: self._num_joints]
+
+                if self._print_joints:
+                    print(self._joint_state)
+
+                # Example modification of a viewer option: toggle contact points every two seconds.
+                with viewer.lock():
+                    # TODO remove?
+                    viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTPOINT] = int(
+                        self._data.time % 2
+                    )
+
+                # Pick up changes to the physics state, apply perturbations, update options from GUI.
+                viewer.sync()
+
+                # Rudimentary time keeping, will drift relative to wall clock.
+                time_until_next_step = self._model.opt.timestep - (
+                    time.time() - step_start
+                )
+                if time_until_next_step > 0:
+                    time.sleep(time_until_next_step)
+
+    def stop(self) -> None:
+        self._zmq_server_thread.join()
+
+    def __del__(self) -> None:
+        self.stop()
+```
+
+## `gello/agents/gello_agent.py` for GelloAgent and DynamixelRobotConfig classes
+```python
+import os
+from dataclasses import dataclass
+from typing import Dict, Optional, Sequence, Tuple
+
+import numpy as np
+
+from gello.agents.agent import Agent
+from gello.robots.dynamixel import DynamixelRobot
+
+
+@dataclass
+class DynamixelRobotConfig:
+    joint_ids: Sequence[int]
+    """The joint ids of GELLO (not including the gripper). Usually (1, 2, 3 ...)."""
+
+    joint_offsets: Sequence[float]
+    """The joint offsets of GELLO. There needs to be a joint offset for each joint_id and should be a multiple of pi/2."""
+
+    joint_signs: Sequence[int]
+    """The joint signs of GELLO. There needs to be a joint sign for each joint_id and should be either 1 or -1.
+
+    This will be different for each arm design. Refernce the examples below for the correct signs for your robot.
+    """
+
+    gripper_config: Tuple[int, int, int]
+    """The gripper config of GELLO. This is a tuple of (gripper_joint_id, degrees in open_position, degrees in closed_position)."""
+
+    def __post_init__(self):
+        assert len(self.joint_ids) == len(self.joint_offsets)
+        assert len(self.joint_ids) == len(self.joint_signs)
+
+    def make_robot(
+        self, port: str = "/dev/ttyUSB0", start_joints: Optional[np.ndarray] = None
+    ) -> DynamixelRobot:
+        return DynamixelRobot(
+            joint_ids=self.joint_ids,
+            joint_offsets=list(self.joint_offsets),
+            real=True,
+            joint_signs=list(self.joint_signs),
+            port=port,
+            gripper_config=self.gripper_config,
+            start_joints=start_joints,
+        )
+
+
+PORT_CONFIG_MAP: Dict[str, DynamixelRobotConfig] = {
+    # xArm
+    "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FT3M9NVB-if00-port0": DynamixelRobotConfig(
+        joint_ids=(1, 2, 3, 4, 5, 6, 7),
+        joint_offsets=(
+            3 * np.pi / 2,
+            2 * np.pi / 2,
+            1 * np.pi / 2,
+            4 * np.pi / 2,
+            -2 * np.pi / 2 + 2 * np.pi,
+            3 * np.pi / 2,
+            4 * np.pi / 2,
+        ),
+        joint_signs=(1, -1, 1, 1, 1, -1, 1),
+        gripper_config=(8, 195, 152),
+    ),
+    # yam
+    "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTA2U4GA-if00-port0": DynamixelRobotConfig(
+        joint_ids=(1, 2, 3, 4, 5, 6),
+        joint_offsets=[
+            0 * np.pi,
+            2 * np.pi / 2,
+            4 * np.pi / 2,
+            6 * np.pi / 6,
+            5 * np.pi / 3,
+            2 * np.pi / 2,
+        ],
+        joint_signs=(1, -1, -1, -1, 1, 1),
+        gripper_config=(
+            7,
+            -30,
+            24,
+        ),  # Reversed: now starts open (-30) and closes on press (24)
+    ),
+    # Left UR
+    "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FT7WBEIA-if00-port0": DynamixelRobotConfig(
+        joint_ids=(1, 2, 3, 4, 5, 6),
+        joint_offsets=(
+            0,
+            1 * np.pi / 2 + np.pi,
+            np.pi / 2 + 0 * np.pi,
+            0 * np.pi + np.pi / 2,
+            np.pi - 2 * np.pi / 2,
+            -1 * np.pi / 2 + 2 * np.pi,
+        ),
+        joint_signs=(1, 1, -1, 1, 1, 1),
+        gripper_config=(7, 20, -22),
+    ),
+    # Right UR
+    "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FT7WBG6A-if00-port0": DynamixelRobotConfig(
+        joint_ids=(1, 2, 3, 4, 5, 6),
+        joint_offsets=(
+            np.pi + 0 * np.pi,
+            2 * np.pi + np.pi / 2,
+            2 * np.pi + np.pi / 2,
+            2 * np.pi + np.pi / 2,
+            1 * np.pi,
+            3 * np.pi / 2,
+        ),
+        joint_signs=(1, 1, -1, 1, 1, 1),
+        gripper_config=(7, 286, 248),
+    ),
+}
+
+
+class GelloAgent(Agent):
+    def __init__(
+        self,
+        port: str,
+        dynamixel_config: Optional[DynamixelRobotConfig] = None,
+        start_joints: Optional[np.ndarray] = None,
+    ):
+        # Ensure start_joints is a numpy array if provided
+        if start_joints is not None and not isinstance(start_joints, np.ndarray):
+            start_joints = np.array(start_joints)
+        if dynamixel_config is not None:
+            self._robot = dynamixel_config.make_robot(
+                port=port, start_joints=start_joints
+            )
+        else:
+            assert os.path.exists(port), port
+            assert port in PORT_CONFIG_MAP, f"Port {port} not in config map"
+
+            config = PORT_CONFIG_MAP[port]
+            self._robot = config.make_robot(port=port, start_joints=start_joints)
+
+    def act(self, obs: Dict[str, np.ndarray]) -> np.ndarray:
+        return self._robot.get_joint_state()
+```
+
+
+## `robots/ur.py`
+```python
+from typing import Dict
+
+import numpy as np
+
+from gello.robots.robot import Robot
+
+
+class URRobot(Robot):
+    """A class representing a UR robot."""
+
+    def __init__(self, robot_ip: str = "192.168.1.10", no_gripper: bool = False):
+        import rtde_control
+        import rtde_receive
+
+        [print("in ur robot") for _ in range(4)]
+        try:
+            self.robot = rtde_control.RTDEControlInterface(robot_ip)
+        except Exception as e:
+            print(e)
+            print(robot_ip)
+
+        self.r_inter = rtde_receive.RTDEReceiveInterface(robot_ip)
+        if not no_gripper:
+            from gello.robots.robotiq_gripper import RobotiqGripper
+
+            self.gripper = RobotiqGripper()
+            self.gripper.connect(hostname=robot_ip, port=63352)
+            print("gripper connected")
+            # gripper.activate()
+
+        [print("connect") for _ in range(4)]
+
+        self._free_drive = False
+        self.robot.endFreedriveMode()
+        self._use_gripper = not no_gripper
+
+    def num_dofs(self) -> int:
+        """Get the number of joints of the robot.
+
+        Returns:
+            int: The number of joints of the robot.
+        """
+        if self._use_gripper:
+            return 7
+        return 6
+
+    def _get_gripper_pos(self) -> float:
+        import time
+
+        time.sleep(0.01)
+        gripper_pos = self.gripper.get_current_position()
+        assert 0 <= gripper_pos <= 255, "Gripper position must be between 0 and 255"
+        return gripper_pos / 255
+
+    def get_joint_state(self) -> np.ndarray:
+        """Get the current state of the leader robot.
+
+        Returns:
+            T: The current state of the leader robot.
+        """
+        robot_joints = self.r_inter.getActualQ()
+        if self._use_gripper:
+            gripper_pos = self._get_gripper_pos()
+            pos = np.append(robot_joints, gripper_pos)
+        else:
+            pos = robot_joints
+        return pos
+
+    def command_joint_state(self, joint_state: np.ndarray) -> None:
+        """Command the leader robot to a given state.
+
+        Args:
+            joint_state (np.ndarray): The state to command the leader robot to.
+        """
+        velocity = 0.5
+        acceleration = 0.5
+        dt = 1.0 / 500  # 2ms
+        lookahead_time = 0.2
+        gain = 100
+
+        robot_joints = joint_state[:6]
+        t_start = self.robot.initPeriod()
+        self.robot.servoJ(
+            robot_joints, velocity, acceleration, dt, lookahead_time, gain
+        )
+        if self._use_gripper:
+            gripper_pos = joint_state[-1] * 255
+            self.gripper.move(gripper_pos, 255, 10)
+        self.robot.waitPeriod(t_start)
+
+    def freedrive_enabled(self) -> bool:
+        """Check if the robot is in freedrive mode.
+
+        Returns:
+            bool: True if the robot is in freedrive mode, False otherwise.
+        """
+        return self._free_drive
+
+    def set_freedrive_mode(self, enable: bool) -> None:
+        """Set the freedrive mode of the robot.
+
+        Args:
+            enable (bool): True to enable freedrive mode, False to disable it.
+        """
+        if enable and not self._free_drive:
+            self._free_drive = True
+            self.robot.freedriveMode()
+        elif not enable and self._free_drive:
+            self._free_drive = False
+            self.robot.endFreedriveMode()
+
+    def get_observations(self) -> Dict[str, np.ndarray]:
+        joints = self.get_joint_state()
+        pos_quat = np.zeros(7)
+        gripper_pos = np.array([joints[-1]])
+        return {
+            "joint_positions": joints,
+            "joint_velocities": joints,
+            "ee_pos_quat": pos_quat,
+            "gripper_position": gripper_pos,
+        }
+
+
+def main():
+    robot_ip = "192.168.1.11"
+    ur = URRobot(robot_ip, no_gripper=True)
+    print(ur)
+    ur.set_freedrive_mode(True)
+    print(ur.get_observations())
+
+
+if __name__ == "__main__":
+    main()
+```
+
+## `dm_control_tasks/arms/ur5e.py`
+```python
+"""UR5e composer class."""
+
+from pathlib import Path
+from typing import Optional, Union
+
+from dm_control import mjcf
+
+from gello.dm_control_tasks.arms.manipulator import Manipulator
+from gello.dm_control_tasks.mjcf_utils import MENAGERIE_ROOT
+
+
+class UR5e(Manipulator):
+    GRIPPER_XML = MENAGERIE_ROOT / "robotiq_2f85" / "2f85.xml"
+    XML = MENAGERIE_ROOT / "universal_robots_ur5e" / "ur5e.xml"
+
+    def _build(
+        self,
+        name: str = "UR5e",
+        xml_path: Union[str, Path] = XML,
+        gripper_xml_path: Optional[Union[str, Path]] = GRIPPER_XML,
+    ) -> None:
+        super()._build(name=name, xml_path=xml_path, gripper_xml_path=gripper_xml_path)
+
+    @property
+    def flange(self) -> mjcf.Element:
+        return self._mjcf_root.find("site", "attachment_site")
+
+```
+
+## `zmq_core/robot_node.py`
+```python
+import pickle
+import threading
+from typing import Any, Dict
+
+import numpy as np
+import zmq
+
+from gello.robots.robot import Robot
+
+DEFAULT_ROBOT_PORT = 6000
+
+
+class ZMQServerRobot:
+    def __init__(
+        self,
+        robot: Robot,
+        port: int = DEFAULT_ROBOT_PORT,
+        host: str = "127.0.0.1",
+    ):
+        self._robot = robot
+        self._context = zmq.Context()
+        self._socket = self._context.socket(zmq.REP)
+        addr = f"tcp://{host}:{port}"
+        debug_message = f"Robot Sever Binding to {addr}, Robot: {robot}"
+        print(debug_message)
+        self._timout_message = f"Timeout in Robot Server, Robot: {robot}"
+        self._socket.bind(addr)
+        self._stop_event = threading.Event()
+
+    def serve(self) -> None:
+        """Serve the leader robot state over ZMQ."""
+        self._socket.setsockopt(zmq.RCVTIMEO, 1000)  # Set timeout to 1000 ms
+        while not self._stop_event.is_set():
+            try:
+                # Wait for next request from client
+                message = self._socket.recv()
+                request = pickle.loads(message)
+
+                # Call the appropriate method based on the request
+                method = request.get("method")
+                args = request.get("args", {})
+                result: Any
+                if method == "num_dofs":
+                    result = self._robot.num_dofs()
+                elif method == "get_joint_state":
+                    result = self._robot.get_joint_state()
+                elif method == "command_joint_state":
+                    result = self._robot.command_joint_state(**args)
+                elif method == "get_observations":
+                    result = self._robot.get_observations()
+                else:
+                    result = {"error": "Invalid method"}
+                    print(result)
+                    raise NotImplementedError(
+                        f"Invalid method: {method}, {args, result}"
+                    )
+
+                self._socket.send(pickle.dumps(result))
+            except zmq.Again:
+                # Timeout occurred - don't spam the console
+                pass
+
+    def stop(self) -> None:
+        """Signal the server to stop serving."""
+        self._stop_event.set()
+
+
+class ZMQClientRobot(Robot):
+    """A class representing a ZMQ client for a leader robot."""
+
+    def __init__(self, port: int = DEFAULT_ROBOT_PORT, host: str = "127.0.0.1"):
+        self._context = zmq.Context()
+        self._socket = self._context.socket(zmq.REQ)
+        self._socket.connect(f"tcp://{host}:{port}")
+
+    def num_dofs(self) -> int:
+        """Get the number of joints in the robot.
+
+        Returns:
+            int: The number of joints in the robot.
+        """
+        request = {"method": "num_dofs"}
+        send_message = pickle.dumps(request)
+        self._socket.send(send_message)
+        result = pickle.loads(self._socket.recv())
+        return result
+
+    def get_joint_state(self) -> np.ndarray:
+        """Get the current state of the leader robot.
+
+        Returns:
+            T: The current state of the leader robot.
+        """
+        request = {"method": "get_joint_state"}
+        send_message = pickle.dumps(request)
+        try:
+            self._socket.send(send_message)
+            result = pickle.loads(self._socket.recv())
+            if isinstance(result, dict) and "error" in result:
+                raise RuntimeError(result["error"])
+            return result
+        except zmq.Again:
+            raise RuntimeError("ZMQ timeout - robot may be disconnected")
+
+    def command_joint_state(self, joint_state: np.ndarray) -> None:
+        """Command the leader robot to the given state.
+
+        Args:
+            joint_state (T): The state to command the leader robot to.
+        """
+        request = {
+            "method": "command_joint_state",
+            "args": {"joint_state": joint_state},
+        }
+        send_message = pickle.dumps(request)
+        self._socket.send(send_message)
+        result = pickle.loads(self._socket.recv())
+        return result
+
+    def get_observations(self) -> Dict[str, np.ndarray]:
+        """Get the current observations of the leader robot.
+
+        Returns:
+            Dict[str, np.ndarray]: The current observations of the leader robot.
+        """
+        request = {"method": "get_observations"}
+        send_message = pickle.dumps(request)
+        try:
+            self._socket.send(send_message)
+            result = pickle.loads(self._socket.recv())
+            if isinstance(result, dict) and "error" in result:
+                raise RuntimeError(result["error"])
+            return result
+        except zmq.Again:
+            raise RuntimeError("ZMQ timeout - robot may be disconnected")
+
+    def close(self) -> None:
+        """Close the ZMQ socket and context."""
+        self._socket.close()
+        self._context.term()
+
+```
+
+## `env.py`
+```python
+import time
+from typing import Any, Dict, Optional
+
+import numpy as np
+
+from gello.cameras.camera import CameraDriver
+from gello.robots.robot import Robot
+
+
+class Rate:
+    def __init__(self, rate: float):
+        self.last = time.time()
+        self.rate = rate
+
+    def sleep(self) -> None:
+        while self.last + 1.0 / self.rate > time.time():
+            time.sleep(0.0001)
+        self.last = time.time()
+
+
+class RobotEnv:
+    def __init__(
+        self,
+        robot: Robot,
+        control_rate_hz: float = 100.0,
+        camera_dict: Optional[Dict[str, CameraDriver]] = None,
+    ) -> None:
+        self._robot = robot
+        self._rate = Rate(control_rate_hz)
+        self._camera_dict = {} if camera_dict is None else camera_dict
+
+    def robot(self) -> Robot:
+        """Get the robot object.
+
+        Returns:
+            robot: the robot object.
+        """
+        return self._robot
+
+    def __len__(self):
+        return 0
+
+    def step(self, joints: np.ndarray) -> Dict[str, Any]:
+        """Step the environment forward.
+
+        Args:
+            joints: joint angles command to step the environment with.
+
+        Returns:
+            obs: observation from the environment.
+        """
+        assert len(joints) == (
+            self._robot.num_dofs()
+        ), f"input:{len(joints)}, robot:{self._robot.num_dofs()}"
+        assert self._robot.num_dofs() == len(joints)
+        self._robot.command_joint_state(joints)
+        self._rate.sleep()
+        return self.get_obs()
+
+    def get_obs(self) -> Dict[str, Any]:
+        """Get observation from the environment.
+
+        Returns:
+            obs: observation from the environment.
+        """
+        observations = {}
+        for name, camera in self._camera_dict.items():
+            image, depth = camera.read()
+            observations[f"{name}_rgb"] = image
+            observations[f"{name}_depth"] = depth
+
+        robot_obs = self._robot.get_observations()
+        assert "joint_positions" in robot_obs
+        assert "joint_velocities" in robot_obs
+        assert "ee_pos_quat" in robot_obs
+        observations["joint_positions"] = robot_obs["joint_positions"]
+        observations["joint_velocities"] = robot_obs["joint_velocities"]
+        observations["ee_pos_quat"] = robot_obs["ee_pos_quat"]
+        observations["gripper_position"] = robot_obs["gripper_position"]
+        return observations
+
+
+def main() -> None:
+    pass
+
+
+if __name__ == "__main__":
+    main()
+
+```
+
+## `gello_get_offset.py`
+```python
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Tuple
+
+import numpy as np
+import tyro
+
+from gello.dynamixel.driver import DynamixelDriver
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+MENAGERIE_ROOT: Path = Path(__file__).parent / "third_party" / "mujoco_menagerie"
+
+
+@dataclass
+class Args:
+    port: str = "/dev/ttyUSB0"
+    """The port that GELLO is connected to."""
+
+    start_joints: Tuple[float, ...] = (0, 0, 0, 0, 0, 0)
+    """The joint angles that the GELLO is placed in at (in radians)."""
+
+    joint_signs: Tuple[float, ...] = (1, 1, -1, 1, 1, 1)
+    """The joint angles that the GELLO is placed in at (in radians)."""
+
+    gripper: bool = True
+    """Whether or not the gripper is attached."""
+
+    def __post_init__(self):
+        assert len(self.joint_signs) == len(self.start_joints)
+        for idx, j in enumerate(self.joint_signs):
+            assert (
+                j == -1 or j == 1
+            ), f"Joint idx: {idx} should be -1 or 1, but got {j}."
+
+    @property
+    def num_robot_joints(self) -> int:
+        return len(self.start_joints)
+
+    @property
+    def num_joints(self) -> int:
+        extra_joints = 1 if self.gripper else 0
+        return self.num_robot_joints + extra_joints
+
+
+def get_config(args: Args) -> None:
+    joint_ids = list(range(1, args.num_joints + 1))
+    driver = DynamixelDriver(joint_ids, port=args.port, baudrate=57600)
+
+    # assume that the joint state shouold be args.start_joints
+    # find the offset, which is a multiple of np.pi/2 that minimizes the error between the current joint state and args.start_joints
+    # this is done by brute force, we seach in a range of +/- 8pi
+
+    def get_error(offset: float, index: int, joint_state: np.ndarray) -> float:
+        joint_sign_i = args.joint_signs[index]
+        joint_i = joint_sign_i * (joint_state[index] - offset)
+        start_i = args.start_joints[index]
+        return np.abs(joint_i - start_i)
+
+    for _ in range(10):
+        driver.get_joints()  # warmup
+
+    for _ in range(1):
+        best_offsets = []
+        curr_joints = driver.get_joints()
+        for i in range(args.num_robot_joints):
+            best_offset = 0
+            best_error = 1e6
+            for offset in np.linspace(
+                -8 * np.pi, 8 * np.pi, 8 * 4 + 1
+            ):  # intervals of pi/2
+                error = get_error(offset, i, curr_joints)
+                if error < best_error:
+                    best_error = error
+                    best_offset = offset
+            best_offsets.append(best_offset)
+        print()
+        print("best offsets               : ", [f"{x:.3f}" for x in best_offsets])
+        print(
+            "best offsets function of pi: ["
+            + ", ".join([f"{int(np.round(x/(np.pi/2)))}*np.pi/2" for x in best_offsets])
+            + " ]",
+        )
+        if args.gripper:
+            print(
+                "gripper open (degrees)       ",
+                np.rad2deg(driver.get_joints()[-1]) - 0.2,
+            )
+            print(
+                "gripper close (degrees)      ",
+                np.rad2deg(driver.get_joints()[-1]) - 42,
+            )
+
+
+def main(args: Args) -> None:
+    get_config(args)
+
+
+if __name__ == "__main__":
+    main(tyro.cli(Args))
+
+```
+
+## `visualize_example.py`
+```python
+import time
+from pathlib import Path
+
+import mujoco
+import mujoco.viewer
+
+
+def main():
+    _PROJECT_ROOT: Path = Path(__file__).parent.parent
+    _MENAGERIE_ROOT: Path = _PROJECT_ROOT / "third_party" / "mujoco_menagerie"
+    xml = _MENAGERIE_ROOT / "franka_emika_panda" / "panda.xml"
+
+    # xml = _MENAGERIE_ROOT / "universal_robots_ur5e" / "ur5e.xml"
+
+    m = mujoco.MjModel.from_xml_path(xml.as_posix())
+    d = mujoco.MjData(m)
+
+    with mujoco.viewer.launch_passive(m, d) as viewer:
+        # Close the viewer automatically after 30 wall-seconds.
+        while viewer.is_running():
+            step_start = time.time()
+
+            # mj_step can be replaced with code that also evaluates
+            # a policy and applies a control signal before stepping the physics.
+            mujoco.mj_step(m, d)
+
+            # Example modification of a viewer option: toggle contact points every two seconds.
+            with viewer.lock():
+                viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTPOINT] = int(d.time % 2)
+
+            # Pick up changes to the physics state, apply perturbations, update options from GUI.
+            viewer.sync()
+
+            # Rudimentary time keeping, will drift relative to wall clock.
+            time_until_next_step = m.opt.timestep - (time.time() - step_start)
+            if time_until_next_step > 0:
+                time.sleep(time_until_next_step)
+
+
+if __name__ == "__main__":
+    main()
+
+```
