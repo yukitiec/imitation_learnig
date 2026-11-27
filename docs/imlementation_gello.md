@@ -27,6 +27,72 @@ Later, the robot-control node can derive a velocity command or map /q_gello to t
 3. Link GELLO motion with UR5e.
 4. Data Collection.
 
+## Setup
+
+### Step1.1 : GELLO offset calibration & GELL State Observation 
+```bash
+cd batting_ws
+chmod +x setup_ros2_ws.sh
+# create necessary directories.
+./setup_ros2_ws.sh
+
+#launch docker image
+# Launch GELLO (starts the Docker container automatically)
+# run once to give execution authority
+# Allow Docker to acess X11
+xhost +SI:localuser:root
+chmod +x run_gello.sh
+./run_gello.sh
+
+## ^ Outside Docker Image
+## v Inside Docker Image
+# 1.1 build the package in the container
+source /opt/ros/humble/setup.bash
+
+cd /gello/ros2_ws
+colcon build --symlink-install
+source install/setup.bash
+
+# Start from here on Monday.
+# 1.2 calibrate gello before launching. 
+cd /gello
+# get gello offset.
+#Place GELLO in the desired UR5e start configuration, then run:
+python scripts/gello_get_offset.py \
+  --port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTB8HNLG-if00-port0 \
+  --start-joints 0 0 0 0 0 0 \
+  --joint-signs 1 -1 -1 -1 1 1 \
+  --gripper True
+# Copy the reported offset to joint_offset in `ros2_ws/src/gello_ros2/config/gello_publisher.yaml`
+
+# 1.3 :  Run Step1.1
+source /opt/ros/humble/setup.bash
+source /gello/ros2_ws/install/setup.bash
+
+ros2 launch gello_ros2 gello_step1.launch.py
+# In other terminal
+source /opt/ros/humble/setup.bash
+source /gello/ros2_ws/install/setup.bash
+
+ros2 topic list
+# Expected topic
+# /q_gello
+# /gripper_gello
+# /joint_states
+
+# check publication frequency.
+ros2 topic hz /q_gello
+```
+
+### Step 1.2 : Simulation Robot-Control Node
+- subscribes to /q_gello;
+- drives MujocoRobotServer;
+- publishes /q_ur, /pose_ee, /f_ee, and /tau_ee;
+- exposes the UR5e state on /joint_states for URDF/RViz visualization.
+```text
+At that point, the GELLO node and robot-control node should not both publish conflicting data to the same /joint_states topic. The Step 1.2 robot-control node should publish the authoritative simulated UR5e /joint_states, while the GELLO visualization topic can be renamed /gello/joint_states.
+```
+
 ### Reference
 - If you use Frank (Not for UR user) 	: go to `gello_software/ros2/README.md`
 - Source files 		: `gello_software/gello/`

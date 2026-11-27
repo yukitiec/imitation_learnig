@@ -1,5 +1,7 @@
 gello_publisher:
   ros__parameters:
+    #port id : ```bash
+    # ls /dev/serial/by-id ```
     port: "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTB8HNLG-if00-port0"
 
     publish_rate_hz: 30.0

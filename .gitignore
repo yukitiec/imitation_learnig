@@ -41,3 +41,7 @@ third_party/i2rt/
 
 # 3D Model Files
 *.stl
+
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
