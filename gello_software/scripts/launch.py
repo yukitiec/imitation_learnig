@@ -1,6 +1,15 @@
 import os
 import subprocess
 
+# Change the path to the port:
+serial_by_id = (
+    "/dev/serial/by-id/"
+    ## TO REWRITE ACCORDING TO YOU SETTINGS
+    ## RUN THIS COMMAND :
+    ## ls /dev/serial/by-id
+    #######################################
+    "usb-FTDI_USB__-__Serial_Converter_FTB8HNLG-if00-port0"
+)
 
 def run_docker_container():
     user = os.getenv("USER")
@@ -12,6 +21,16 @@ def run_docker_container():
         "XAUTHORITY",
         os.path.expanduser("~/.Xauthority")
     )
+
+    if not os.path.exists(serial_by_id):
+        raise FileNotFoundError(
+            f"GELLO serial device was not found: {serial_by_id}\n"
+            "Connect the FTDI adapter before launching the container."
+        )
+
+    serial_device = os.path.realpath(serial_by_id)
+
+    print(f"GELLO serial device: {serial_by_id} -> {serial_device}")
 
     cmd = [
         "docker",
@@ -30,7 +49,12 @@ def run_docker_container():
         # Volumes
         "--volume", volume_mapping,
         "--volume", "/home/gello:/homefolder",
-        "--volume", "/dev/serial/by-id/:/dev/serial/by-id/",
+
+        # GELLO serial device
+        "--device",
+        f"{serial_device}:{serial_device}",
+        "--volume",
+        "/dev/serial/by-id:/dev/serial/by-id:ro",
 
         "-it",
         "gello:latest",

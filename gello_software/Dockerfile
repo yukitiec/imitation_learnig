@@ -15,6 +15,8 @@ RUN apt-get update && apt-get install -y \
     python3-pip \
     android-tools-adb \
     libegl1-mesa-dev \
+	lsof \
+    psmisc \
     && rm -rf /var/lib/apt/lists/*
 
 # ROS 2 Humble repository

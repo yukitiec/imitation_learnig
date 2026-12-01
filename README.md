@@ -38,6 +38,15 @@ chmod +x setup_gello_venv.sh
 ./setup_gello_venv.sh
 
 # Launch GELLO (starts the Docker container automatically)
+# Change the path to the port in gello_software/scripts/launch.py:
+#serial_by_id = (
+#    "/dev/serial/by-id/"
+#    ## TO REWRITE ACCORDING TO YOU SETTINGS
+#    ## RUN THIS COMMAND :
+#    ## ls /dev/serial/by-id
+#    #######################################
+#    "usb-FTDI_USB__-__Serial_Converter_FTB8HNLG-if00-port0"
+#)
 # run once to give execution authority
 # Allow Docker to acess X11
 xhost +SI:localuser:root

@@ -16,27 +16,30 @@ Later, the robot-control node can derive a velocity command or map /q_gello to t
 
 
 ### Procedure	
-1. GELLO calibration and setup for Dynamixel.
+Step 1. GELLO calibration and setup for Dynamixel.
 	- First test in simulation.
 	- I will not use gripper, but use GELLO, so for now, publish gripper command too, but not use for moving robot.
 	- basic settings : `configs/gello_ur_sim_test.yaml`
 		- `third_party/mujoco_managerie/universal_robots_ur5e/`
 	- setup of connection with GELLO.
 	- Visualize the UR5e motion based on `gello/factr/urdf/yam_active_gello/robot.urdf`
-2. GELLO and UR5e configuration setup
-3. Link GELLO motion with UR5e.
-4. Data Collection.
+Step 2. GELLO and UR5e configuration setup
+Step 3. Link GELLO motion with UR5e.
+Step 4. Synchronize the image capturing
+	- XIMEA and RealSense
+Step 5. Data Collection Platform
 
 ## Setup
 
-### Step1.1 : GELLO offset calibration & GELL State Observation 
+### Step 1.1 : GELLO offset calibration & GELLO State Observation 
 ```bash
 cd batting_ws
 chmod +x setup_ros2_ws.sh
+
 # create necessary directories.
 ./setup_ros2_ws.sh
 
-#launch docker image
+# launch docker image
 # Launch GELLO (starts the Docker container automatically)
 # run once to give execution authority
 # Allow Docker to acess X11
@@ -53,16 +56,28 @@ cd /gello/ros2_ws
 colcon build --symlink-install
 source install/setup.bash
 
-# Start from here on Monday.
+###############################################
+##################### Start from here on Monday.
+###############################################
 # 1.2 calibrate gello before launching. 
 cd /gello
-# get gello offset.
-#Place GELLO in the desired UR5e start configuration, then run:
+ls -l /dev/serial/by-id/
+ls -l /dev/ttyUSB*
+
+# Get gello offset.
+# Place GELLO in the desired UR5e start configuration, then run:
+#If use Gripper
 python scripts/gello_get_offset.py \
   --port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTB8HNLG-if00-port0 \
   --start-joints 0 0 0 0 0 0 \
   --joint-signs 1 -1 -1 -1 1 1 \
-  --gripper True
+  --gripper
+#If not use gripper,
+python scripts/gello_get_offset.py \
+  --port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTB8HNLG-if00-port0 \
+  --start-joints 0 0 0 0 0 0 \
+  --joint-signs 1 -1 -1 -1 1 1 \
+  --no-gripper
 # Copy the reported offset to joint_offset in `ros2_ws/src/gello_ros2/config/gello_publisher.yaml`
 
 # 1.3 :  Run Step1.1
@@ -85,6 +100,7 @@ ros2 topic hz /q_gello
 ```
 
 ### Step 1.2 : Simulation Robot-Control Node
+
 - subscribes to /q_gello;
 - drives MujocoRobotServer;
 - publishes /q_ur, /pose_ee, /f_ee, and /tau_ee;
@@ -178,6 +194,217 @@ chmod +x setup_ros2_directory.sh
 			- 4.2 **Intel RealSense** (args.cam="realsense", args.fps=30 (default))
 				- publish two images : `\rgb`,`\depth` (TBD)
 				- `gello_software/gello/cameras/realsense_camera.py`
+
+# Problem Shooting
+- Bytes are being received, but the SDK cannot parse them as a valid status packet
+```bash
+python scripts/gello_get_offset.py   --port /dev/ttyUSB0   --start-joints 0 0 0 0 0 0   --joint-signs 1 -1 -1 -1 1 1   --gripper
+### Output
+/dev/ttyUSB0"
+
+Attempting to initialize Dynamixel driver (attempt 1/3)
+-3001
+0
+port: /dev/ttyUSB0, Failed to set torque mode for Dynamixel with ID 2
+Successfully initialized Dynamixel driver on /dev/ttyUSB0
+warning, comm failed: -3002
+warning, comm failed: -3002
+warning, comm failed: -3002
+```
+- Check compatible settings
+- Crate a scaner for 1st motor
+```bash
+cat > /tmp/scan_dynamixel.py <<'PY'
+from dynamixel_sdk import PortHandler, PacketHandler
+
+PORT = "/dev/ttyUSB0"
+DXL_ID = 1
+
+BAUDRATES = [
+    57600,
+    115200,
+    1000000,
+    2000000,
+    3000000,
+]
+
+PROTOCOLS = [1.0, 2.0]
+
+for protocol in PROTOCOLS:
+    for baudrate in BAUDRATES:
+        port = PortHandler(PORT)
+        packet = PacketHandler(protocol)
+
+        try:
+            if not port.openPort():
+                print(
+                    f"Protocol {protocol}, baud {baudrate}: "
+                    "failed to open port"
+                )
+                continue
+
+            if not port.setBaudRate(baudrate):
+                print(
+                    f"Protocol {protocol}, baud {baudrate}: "
+                    "failed to set baud rate"
+                )
+                continue
+
+            model, result, error = packet.ping(port, DXL_ID)
+
+            print(
+                f"Protocol={protocol}, baud={baudrate}, ID={DXL_ID}: "
+                f"model={model}, result={result}, error={error}, "
+                f"message={packet.getTxRxResult(result)}"
+            )
+
+            if result == 0 and error == 0:
+                print()
+                print("SUCCESS")
+                print(f"Protocol: {protocol}")
+                print(f"Baud rate: {baudrate}")
+                print(f"DYNAMIXEL ID: {DXL_ID}")
+                print(f"Model number: {model}")
+                raise SystemExit(0)
+
+        finally:
+            port.closePort()
+
+print()
+print("No valid response was found.")
+raise SystemExit(1)
+PY
+```
+- Run Scanner
+```bash
+python /tmp/scan_dynamixel.py
+```
+- Check the result
+```bash
+Protocol=1.0, baud=57600, ID=1:
+model=..., result=0, error=0
+```
+
+- Create scanner for all expected GELLO IDs
+```bash
+cat > /tmp/scan_gello_ids.py <<'PY'
+from dynamixel_sdk import PacketHandler, PortHandler
+
+PORT = "/dev/ttyUSB0"
+BAUDRATE = 57600
+PROTOCOL_VERSION = 2.0
+
+port = PortHandler(PORT)
+packet = PacketHandler(PROTOCOL_VERSION)
+
+if not port.openPort():
+    raise RuntimeError(f"Failed to open {PORT}")
+
+if not port.setBaudRate(BAUDRATE):
+    port.closePort()
+    raise RuntimeError(f"Failed to set baud rate to {BAUDRATE}")
+
+detected_ids = []
+
+try:
+    for dxl_id in range(1, 8):
+        model, result, error = packet.ping(port, dxl_id)
+
+        if result == 0 and error == 0:
+            detected_ids.append(dxl_id)
+            print(
+                f"ID {dxl_id}: OK, "
+                f"model={model}, "
+                f"protocol={PROTOCOL_VERSION}, "
+                f"baud={BAUDRATE}"
+            )
+        else:
+            print(
+                f"ID {dxl_id}: FAILED, "
+                f"result={result}, "
+                f"error={error}, "
+                f"message={packet.getTxRxResult(result)}"
+            )
+finally:
+    port.closePort()
+
+print()
+print(f"Detected IDs: {detected_ids}")
+
+expected_arm_ids = list(range(1, 7))
+
+if all(dxl_id in detected_ids for dxl_id in expected_arm_ids):
+    print("All six GELLO arm joints were detected.")
+else:
+    missing = [
+        dxl_id
+        for dxl_id in expected_arm_ids
+        if dxl_id not in detected_ids
+    ]
+    print(f"Missing GELLO arm IDs: {missing}")
+
+if 7 in detected_ids:
+    print("Gripper ID 7 was detected. Use --gripper.")
+else:
+    print("Gripper ID 7 was not detected. Use --no-gripper.")
+PY
+```
+- Run
+```bash
+python /tmp/scan_gello_ids.py
+```
+- have error of `-3001`
+- Stop other processes and reset the adapter
+```bash
+fuser -k /dev/ttyUSB0 2>/dev/null || true
+lsof /dev/ttyUSB0 || true
+```
+- Turn off the GELLO motor power.
+- Unplug the USB/FTDI adapter.
+- Wait five seconds.
+- Reconnect USB.
+- Turn GELLO power back on.
+- Exit and relaunch the container because its device mapping was established at startup.
+- run
+```bash
+ls -l /dev/ttyUSB0
+python /tmp/scan_gello_ids.py
+```
+- Mutually exclusive ID settings are necessary.
+- Change IDs using [DYNAMIXEL Wizard 2.0](https://docs.robotis.com/docs/software/dynamixel_wizard_2_0/introduction/)
+1. Turn off motor power.
+2. Connect only one motor to the U2D2.
+3. Turn on power.
+4. Open DYNAMIXEL Wizard 2.0.
+5. Exit Docker
+```bash
+exit
+```
+6. Give authority
+```bash
+sudo usermod -aG dialout "$USER"
+#verify the group
+getent group dialout
+#reboot
+sudo reboot
+#check group
+groups
+# check dialout is listed.
+# check the U2D2 device
+ls -l /dev/ttyUSB0
+# expected output : crw-rw---- 1 root dialout ... /dev/ttyUSB0
+# test whehter your user can open it
+test -r /dev/ttyUSB0 && test -w /dev/ttyUSB0 \
+  && echo "U2D2 permission OK" \
+  || echo "U2D2 permission denied"
+```
+6. Scan with:
+	- Protocol 2.0
+	- Baud rate 57600
+	- Select the motor.
+	- Change its ID to the intended value.
+	- Repeat for every motor.
+	- Connect the full chain only after every motor has a unique ID.
 
 # Reference
 
@@ -1206,3 +1433,4 @@ if __name__ == "__main__":
     main()
 
 ```
+
