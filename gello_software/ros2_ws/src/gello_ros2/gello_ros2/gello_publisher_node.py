@@ -152,7 +152,7 @@ class GelloPublisherNode(Node):
         )
         self._joint_state_publisher = self.create_publisher(
             JointState,
-            "/joint_states",
+            "/gello/joint_states",
             10,
         )
 

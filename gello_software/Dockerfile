@@ -57,6 +57,10 @@ RUN apt-get update && apt-get install -y \
     libxxf86vm1 \
     && rm -rf /var/lib/apt/lists/*
 
+# setup bashrc
+RUN echo "source /opt/ros/humble/setup.bash" >> /root/.bashrc
+RUN echo "source /gello/ros2_ws/install/setup.bash" >> /root/.bashrc
+
 # Python dependencies
 COPY requirements.txt /gello/
 RUN pip install -r requirements.txt

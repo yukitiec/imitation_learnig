@@ -36,11 +36,17 @@ setup(
     description="ROS 2 interface for the GELLO UR5e controller.",
     license="MIT",
     entry_points={
-        "console_scripts": [
-            (
-                "gello_publisher = "
-                "gello_ros2.gello_publisher_node:main"
-            ),
-        ],
-    },
+		"console_scripts": [
+			# gello publisher
+			(
+				"gello_publisher = "
+				"gello_ros2.gello_publisher_node:main"
+			),
+			# mujoco-based test.
+			(
+				"mujoco_robot_control = "
+				"gello_ros2.mujoco_robot_control_node:main"
+			),
+		],
+	},
 )

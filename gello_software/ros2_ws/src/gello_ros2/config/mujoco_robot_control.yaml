@@ -1,0 +1,42 @@
+mujoco_robot_control:
+  ros__parameters:
+    xml_path: "/gello/third_party/mujoco_menagerie/universal_robots_ur5e/ur5e.xml"
+
+    command_topic: "/q_gello"
+
+    # MuJoCo physics update rate.
+    simulation_rate_hz: 500.0
+
+    # ROS state publication rate.
+    publish_rate_hz: 30.0
+
+    # Hold the last valid target after a communication interruption.
+    command_timeout_sec: 1.0
+
+    # Open the native MuJoCo GLFW viewer.
+    enable_viewer: true
+
+    print_joint_state: false
+
+    # Defined by the official MuJoCo Menagerie UR5e model.
+    end_effector_site: "attachment_site"
+
+    # Keep targets slightly inside the hard joint boundaries.
+    command_limit_margin: 0.01
+
+    # Set the values to the actual UR5e configuration when the GELLO is calibrated.
+    initial_joint_positions:
+      - 1.111
+      - -2.091
+      - 1.559
+      - -2.206
+      - 3.113
+      - 2.116
+
+    joint_names:
+      - shoulder_pan_joint
+      - shoulder_lift_joint
+      - elbow_joint
+      - wrist_1_joint
+      - wrist_2_joint
+      - wrist_3_joint

@@ -66,16 +66,30 @@ ls -l /dev/ttyUSB*
 
 # Get gello offset.
 # Place GELLO in the desired UR5e start configuration, then run:
+# Set the GELLO pose to match the initial pose.
+# Change the --start-joints to initial UR5e joint settings.
 #If use Gripper
 python scripts/gello_get_offset.py \
-  --port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTB8HNLG-if00-port0 \
-  --start-joints 0 0 0 0 0 0 \
+  --port /dev/ttyUSB0 \
+  --start-joints \
+  1.111 \
+  -2.091 \
+  1.559 \
+  -2.206 \
+  3.113 \
+  2.116 \
   --joint-signs 1 -1 -1 -1 1 1 \
   --gripper
 #If not use gripper,
 python scripts/gello_get_offset.py \
-  --port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTB8HNLG-if00-port0 \
-  --start-joints 0 0 0 0 0 0 \
+  --port /dev/ttyUSB0 \
+  --start-joints \
+  1.111 \
+  -2.091 \
+  1.559 \
+  -2.206 \
+  3.113 \
+  2.116 \
   --joint-signs 1 -1 -1 -1 1 1 \
   --no-gripper
 # Copy the reported offset to joint_offset in `ros2_ws/src/gello_ros2/config/gello_publisher.yaml`
@@ -86,6 +100,9 @@ source /gello/ros2_ws/install/setup.bash
 
 ros2 launch gello_ros2 gello_step1.launch.py
 # In other terminal
+docker ps
+docker exec -it gello_yuki bash
+
 source /opt/ros/humble/setup.bash
 source /gello/ros2_ws/install/setup.bash
 
@@ -105,9 +122,112 @@ ros2 topic hz /q_gello
 - drives MujocoRobotServer;
 - publishes /q_ur, /pose_ee, /f_ee, and /tau_ee;
 - exposes the UR5e state on /joint_states for URDF/RViz visualization.
+- data structure
 ```text
-At that point, the GELLO node and robot-control node should not both publish conflicting data to the same /joint_states topic. The Step 1.2 robot-control node should publish the authoritative simulated UR5e /joint_states, while the GELLO visualization topic can be renamed /gello/joint_states.
+GELLO hardware
+    |
+    v
+gello_publisher_node
+    |
+    +--> /q_gello          [6 joint-position targets]
+    +--> /gripper_gello    [published but not used]
+    +--> /gello/joint_states
+              |
+              v
+mujoco_robot_control_node
+    |
+    +--> MuJoCo UR5e
+    |
+    +--> /q_ur
+    +--> /pose_ee
+    +--> /f_ee
+    +--> /tau_ee
+    +--> /joint_states
 ```
+#### Setup
+```bash
+xhost +SI:localuser:root
+./run_gello.sh
+#build & source
+source /opt/ros/humble/setup.bash
+
+cd /gello/ros2_ws
+
+colcon build \
+  --symlink-install \
+  --packages-select gello_ros2
+
+source install/setup.bash
+
+#Confirm that the executable is registered
+ros2 pkg executables gello_ros2
+
+# Test the simulation node without GELLO first
+source /opt/ros/humble/setup.bash && source /gello/ros2_ws/install/setup.bash
+
+ros2 run gello_ros2 mujoco_robot_control
+# Error: Authorization required, but no authorization protocol specified
+#GLFWError: (65550) b'X11: Failed to open display :0'
+#ERROR: could not initialize GLFW
+#>>Troubleshooting2
+#```bah
+#xhost +SI:localuser:root
+#cd ~/batting_ws
+#./run_gello.sh
+
+
+# Check in another container
+docker exec -it gello_yuki bash
+source /opt/ros/humble/setup.bash && source /gello/ros2_ws/install/setup.bash
+# Publish a small test target
+ros2 topic pub --once /q_gello \
+  std_msgs/msg/Float64MultiArray \
+  "{data: [0.2, -0.3, 0.4, -0.2, 0.1, 0.0]}"
+
+#Inspect the result
+ros2 topic echo --once /q_ur
+ros2 topic echo --once /pose_ee
+# If work well, proceed with the main test
+
+#Place GELLO in the calibrated start pose before launching.
+source /opt/ros/humble/setup.bash && source /gello/ros2_ws/install/setup.bash
+#Display terminal 2 and 3
+docker exec -it gello_yuki bash
+source /opt/ros/humble/setup.bash && source /gello/ros2_ws/install/setup.bash
+
+ros2 launch gello_ros2 gello_step1.launch.py
+
+#In a second shell
+docker exec -it gello_yuki bash
+source /opt/ros/humble/setup.bash && source /gello/ros2_ws/install/setup.bash
+#confirm node
+ros2 node list
+#confirme topic
+ros2 topic list
+#confirm the connection graph
+ros2 node info /mujoco_robot_control
+#check rate
+ros2 topic hz /q_gello
+ros2 topic hz /q_ur
+ros2 topic hz /pose_ee
+
+# Evaluate tracking performance
+# Terminal 2:
+ros2 topic echo /q_gello
+#Terminal 3:
+ros2 topic echo /q_ur
+```
+
+### Step 3:
+Before Step 3 connects these targets to a physical UR5e, additional safeguards will be required:
+
+maximum joint-velocity limits;
+maximum joint-acceleration limits;
+start-pose agreement;
+emergency-stop handling;
+watchdog-based deceleration;
+explicit enable/disable state;
+separation between simulation and physical-robot launch configurations.
 
 ### Reference
 - If you use Frank (Not for UR user) 	: go to `gello_software/ros2/README.md`
@@ -196,7 +316,48 @@ chmod +x setup_ros2_directory.sh
 				- `gello_software/gello/cameras/realsense_camera.py`
 
 # Problem Shooting
-- Bytes are being received, but the SDK cannot parse them as a valid status packet
+## 1. Bytes are being received, but the SDK cannot parse them as a valid status packet
+### Check 1 : same ID is assigned to the Dynamixel motors
+- Check with Dynamixel Wizards for assigned ID
+- Mutually exclusive ID settings are necessary.
+
+- Change IDs using [DYNAMIXEL Wizard 2.0](https://docs.robotis.com/docs/software/dynamixel_wizard_2_0/introduction/)
+1. Turn off motor power.
+2. Connect only one motor to the U2D2.
+3. Turn on power.
+4. Open DYNAMIXEL Wizard 2.0.
+5. Exit Docker
+```bash
+exit
+```
+6. Scan with:
+	- Protocol 2.0
+	- Baud rate 57600
+	- Select the motor.
+	- Change its ID to the intended value.
+	- Repeat for every motor.
+	- Connect the full chain only after every motor has a unique ID.
+
+### Check 2 : authority for the docker image
+6. Give authority
+```bash
+sudo usermod -aG dialout "$USER"
+#verify the group
+getent group dialout
+#reboot
+sudo reboot
+#check group
+groups
+# check dialout is listed.
+# check the U2D2 device
+ls -l /dev/ttyUSB0
+# expected output : crw-rw---- 1 root dialout ... /dev/ttyUSB0
+# test whehter your user can open it
+test -r /dev/ttyUSB0 && test -w /dev/ttyUSB0 \
+&& echo "U2D2 permission OK" \
+|| echo "U2D2 permission denied"
+```
+
 ```bash
 python scripts/gello_get_offset.py   --port /dev/ttyUSB0   --start-joints 0 0 0 0 0 0   --joint-signs 1 -1 -1 -1 1 1   --gripper
 ### Output
@@ -370,41 +531,29 @@ lsof /dev/ttyUSB0 || true
 ls -l /dev/ttyUSB0
 python /tmp/scan_gello_ids.py
 ```
-- Mutually exclusive ID settings are necessary.
-- Change IDs using [DYNAMIXEL Wizard 2.0](https://docs.robotis.com/docs/software/dynamixel_wizard_2_0/introduction/)
-1. Turn off motor power.
-2. Connect only one motor to the U2D2.
-3. Turn on power.
-4. Open DYNAMIXEL Wizard 2.0.
-5. Exit Docker
+
+## Troubleshooting2
+- X11 authorization is failing
 ```bash
-exit
+Authorization required, but no authorization protocol specified
+GLFWError: (65550) b'X11: Failed to open display :0'
+ERROR: could not initialize GLFW
 ```
-6. Give authority
+- Investigate the authority
 ```bash
-sudo usermod -aG dialout "$USER"
-#verify the group
-getent group dialout
-#reboot
-sudo reboot
-#check group
-groups
-# check dialout is listed.
-# check the U2D2 device
-ls -l /dev/ttyUSB0
-# expected output : crw-rw---- 1 root dialout ... /dev/ttyUSB0
-# test whehter your user can open it
-test -r /dev/ttyUSB0 && test -w /dev/ttyUSB0 \
-  && echo "U2D2 permission OK" \
-  || echo "U2D2 permission denied"
+#Within a docker image
+echo $DISPLAY
+echo $XAUTHORITY
+#root@tk-Endeavor-MR8300-W:/gello/ros2_ws# echo $DISPLAY
+#:0
+#root@tk-Endeavor-MR8300-W:/gello/ros2_ws# echo $XAUTHORITY
+#
+
+#On the host machine
+xhost +SI:localuser:root
 ```
-6. Scan with:
-	- Protocol 2.0
-	- Baud rate 57600
-	- Select the motor.
-	- Change its ID to the intended value.
-	- Repeat for every motor.
-	- Connect the full chain only after every motor has a unique ID.
+
+
 
 # Reference
 
@@ -1433,4 +1582,3 @@ if __name__ == "__main__":
     main()
 
 ```
-

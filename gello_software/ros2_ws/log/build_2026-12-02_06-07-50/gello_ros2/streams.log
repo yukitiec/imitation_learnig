@@ -1,0 +1,19 @@
+[0.556s] Invoking command in '/gello/ros2_ws/build/gello_ros2': PYTHONPATH=/gello/ros2_ws/build/gello_ros2/prefix_override:/usr/lib/python3/dist-packages/colcon_core/task/python/colcon_distutils_commands:/gello/ros2_ws/install/gello_ros2/lib/python3.10/site-packages:${PYTHONPATH} /usr/bin/python3 -W ignore:setup.py install is deprecated -W ignore:easy_install command is deprecated setup.py develop --editable --build-directory /gello/ros2_ws/build/gello_ros2/build --no-deps symlink_data
+[0.714s] running develop
+[0.808s] running egg_info
+[0.808s] writing gello_ros2.egg-info/PKG-INFO
+[0.808s] writing dependency_links to gello_ros2.egg-info/dependency_links.txt
+[0.808s] writing entry points to gello_ros2.egg-info/entry_points.txt
+[0.808s] writing requirements to gello_ros2.egg-info/requires.txt
+[0.808s] writing top-level names to gello_ros2.egg-info/top_level.txt
+[0.809s] reading manifest file 'gello_ros2.egg-info/SOURCES.txt'
+[0.810s] writing manifest file 'gello_ros2.egg-info/SOURCES.txt'
+[0.811s] running build_ext
+[0.811s] Creating /gello/ros2_ws/install/gello_ros2/lib/python3.10/site-packages/gello-ros2.egg-link (link to .)
+[0.811s] Installing gello_publisher script to /gello/ros2_ws/install/gello_ros2/lib/gello_ros2
+[0.811s] Installing mujoco_robot_control script to /gello/ros2_ws/install/gello_ros2/lib/gello_ros2
+[0.811s] 
+[0.811s] Installed /gello/ros2_ws/build/gello_ros2
+[0.812s] running symlink_data
+[0.812s] symbolically linking /gello/ros2_ws/build/gello_ros2/config/mujoco_robot_control.yaml -> /gello/ros2_ws/install/gello_ros2/share/gello_ros2/config
+[0.827s] Invoked command in '/gello/ros2_ws/build/gello_ros2' returned '0': PYTHONPATH=/gello/ros2_ws/build/gello_ros2/prefix_override:/usr/lib/python3/dist-packages/colcon_core/task/python/colcon_distutils_commands:/gello/ros2_ws/install/gello_ros2/lib/python3.10/site-packages:${PYTHONPATH} /usr/bin/python3 -W ignore:setup.py install is deprecated -W ignore:easy_install command is deprecated setup.py develop --editable --build-directory /gello/ros2_ws/build/gello_ros2/build --no-deps symlink_data
