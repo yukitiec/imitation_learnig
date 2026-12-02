@@ -219,15 +219,167 @@ ros2 topic echo /q_ur
 ```
 
 ### Step 3:
-Before Step 3 connects these targets to a physical UR5e, additional safeguards will be required:
+- Additional **safeguards** will be required:
+- maximum joint-velocity limits;
+- maximum joint-acceleration limits;
+- start-pose agreement;
+- emergency-stop handling;
+- watchdog-based deceleration;
+- explicit enable/disable state;
+- separation between simulation and physical-robot launch configurations.
 
-maximum joint-velocity limits;
-maximum joint-acceleration limits;
-start-pose agreement;
-emergency-stop handling;
-watchdog-based deceleration;
-explicit enable/disable state;
-separation between simulation and physical-robot launch configurations.
+- Structure
+```text
+GELLO hardware
+    |
+    v
+gello_publisher
+    |
+    +--> /q_gello [rad]
+    +--> /gripper_gello [unused]
+              |
+              v
+gello_ur_safety_controller
+    |
+    +--> /robot_qdot_cmd [rad/s]
+              |
+              v
+URDriverNode
+    |
+    +--> speedJ()
+    +--> /q_robot
+    +--> /robot_ee_pose
+    +--> /robot_ee_twist
+    +--> /ur_ft
+```
+
+#### Impelementation Lists
+- **URDriverNode**
+	- sole RTDE owner;
+	- validates /robot_qdot_cmd;
+	- enforces an independent watchdog and final velocity limit;
+	- reads and publishes UR5e state;
+	- publishes manipulability;
+	- sends zero velocity after stale or invalid commands;
+	- calls speedStop() during shutdown or RTDE failure.
+
+- **GelloUrSafetyController**
+	- subscribes to /q_gello and /q_robot;
+	- checks initial alignment;
+	- calculates position-error-based joint velocity;
+	- limits velocity and acceleration;
+	- protects joint boundaries;
+	- detects likely GELLO drops from excessive leader velocity, acceleration, or discontinuity;
+	- latches an emergency-like software stop;
+	- requires explicit reset and rearming.
+
+- **Build and launch integration**
+	- build ur_rtde;
+	- ensure CMake can find it;
+	- test the command path without a physical robot;
+	- test the UR driver with zero velocity;
+	- enable single-joint teleoperation at low speed.
+
+#### File Structure
+```text
+ros2_ws/
+│
+├── src/
+│   │
+│   ├── gello_ros2/
+│   │   │
+│   │   ├── gello_ros2/
+│   │   │   ├── __init__.py
+│   │   │   ├── gello_publisher_node.py
+│   │   │   ├── mujoco_robot_control.py
+│   │   │   └── urdf_visualizer_node.py #TBD
+│   │   │
+│   │   ├── config/
+│   │   │   ├── gello_publisher.yaml
+│   │   │   └── mujoco_robot_control.yaml
+│   │   │
+│   │   ├── launch/
+│   │   │   ├── gello_step1.launch.py
+│   │   │   ├── gello_sim.launch.py
+│   │   │   └── gello_visualize.launch.py
+│   │   │
+│   │   ├── package.xml
+│   │   ├── setup.py
+│   │   └── resource/
+│   │
+│   └── ur_pkg/
+│       │
+│       ├── src/
+│       │   │
+│       │   ├── robot/
+│       │   │   ├── ur_custom.cpp (done)
+│       │   │   └── ik.cpp (done)
+│       │   │
+│       │   ├── ur_driver_node.cpp (done)
+│       │   │
+│       │   ├── gello_ur_safety_controller_node.cpp
+│       │   │
+│       │   ├── dashboard_logger_node.cpp
+│       │   │
+│       │   └── camera_sync_node.cpp
+│       │
+│       ├── include/
+│       │   └── ur_pkg/
+│       │       └── robot/
+│       │           ├── ur_custom.h (done)
+│       │           └── ik.h (done)
+│       │   └── common_include.h (done) -> need to update Dockerfile & CMakeLists.txt
+│       │
+│       ├── config/
+│       │   ├── ur_driver_gello.yaml (done)
+│       │   └── gello_ur_safety.yaml
+│       │
+│       ├── launch/
+│       │   ├── ur_driver.launch.py
+│       │   ├── gello_teleop.launch.py
+│       │   └── data_collection.launch.py
+│       │
+│       ├── package.xml
+│       └── CMakeLists.txt
+│
+└── install/
+```
+
+##### URDriverNode
+- **Publish**
+```text
+/q_robot
+/robot_ee_pose
+/robot_ee_twist
+/ur_ft
+/ur_manipulability
+/ur_driver_status
+```
+- **Subscribe**
+```text
+/robot_qdot_cmd
+/ur_driver/enable
+/ur_driver/software_stop
+```
+
+##### GelloUrSafetyController
+- latched software stop for a likely GELLO drop. 
+- A drop is inferred when any of these occurs:
+	- leader joint step exceeds 0.25 rad between received messages;
+	- leader inferred velocity exceeds 2.0 rad/s;
+	- leader inferred acceleration exceeds 20 rad/s²;
+	- tracking error exceeds 0.30 rad;
+	- GELLO or robot message becomes stale;
+	- nonfinite data is received;
+	- driver reports insufficient manipulability;
+	- joint position enters the configured hard-limit margin.
+- The stop publishes
+```text
+/robot_qdot_cmd = [0, 0, 0, 0, 0, 0]
+/ur_driver/software_stop = true
+```
+
+
 
 ### Reference
 - If you use Frank (Not for UR user) 	: go to `gello_software/ros2/README.md`

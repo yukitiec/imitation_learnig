@@ -1,0 +1,27 @@
+ur_driver_node:
+  ros__parameters:
+    #UR ip address which can be obtained from teach pendant.
+    robot_ip: "192.168.58.1"
+    rtde_frequency_hz: 500.0
+
+    # Independent final watchdog in the RTDE-owning process.
+    command_timeout_sec: 0.10
+
+    # speedJ acceleration argument [rad/s^2].
+    speedj_acceleration: 0.50
+
+    # Conservative initial testing limits [rad/s].
+    maximum_joint_velocity:
+      - 0.10
+      - 0.10
+      - 0.10
+      - 0.15
+      - 0.15
+      - 0.15
+
+    # Existing UR5e-specific manipulability values.
+    singularity_slow_threshold: 0.020
+    singularity_stop_threshold: 0.018
+
+    # Never begin physical motion automatically.
+    start_enabled: false
