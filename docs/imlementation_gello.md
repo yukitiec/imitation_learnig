@@ -254,10 +254,11 @@ URDriverNode
 ```
 
 ##### Setup
+########################### START FROM HERE ########################
 ```bash
-# start docker
-cd ~/batting_ws
-./run_gello.sh
+# Run four terminals of docker image, gello.
+# top-left is the main, and the other 3 is subterminal.
+cd ~/batting_ws && ./start_gello_tmux.sh
 
 # Build ROS package
 source /opt/ros/humble/setup.bash
@@ -274,7 +275,17 @@ source install/setup.bash
 ros2 pkg executables ur_pkg | grep -E 'ur_driver_node|gello_ur_safety_controller'
 ```
 
+- **Terminal settings**
+```bash
+sudo apt update && sudo apt install tmux
+chmod +x ~/batting_ws/start_gello_tmux.sh
+# Run four terminals of docker image, gello.
+# top-left is the main, and the other 3 is subterminal.
+cd ~/batting_ws && ./start_gello_tmux.sh
+```
+
 ###### Test A : Safety controller with synthetic data
+
 ```bash
 ## Start UR5e as `remote` mode.
 ros2 run ur_pkg gello_ur_safety_controller \
