@@ -146,7 +146,7 @@ mujoco_robot_control_node
 ```
 #### Setup
 ```bash
-xhost +SI:localuser:root
+cd ~/batting_ws
 ./run_gello.sh
 #build & source
 source /opt/ros/humble/setup.bash
@@ -253,6 +253,221 @@ URDriverNode
     +--> /ur_ft
 ```
 
+##### Setup
+```bash
+# start docker
+cd ~/batting_ws
+./run_gello.sh
+
+# Build ROS package
+source /opt/ros/humble/setup.bash
+
+cd /gello/ros2_ws
+
+colcon build \
+  --symlink-install \
+  --packages-select ur_pkg
+
+source install/setup.bash
+
+# verify the executable node
+ros2 pkg executables ur_pkg | grep -E 'ur_driver_node|gello_ur_safety_controller'
+```
+
+###### Test A : Safety controller with synthetic data
+```bash
+## Start UR5e as `remote` mode.
+ros2 run ur_pkg gello_ur_safety_controller \
+  --ros-args \
+  --params-file \
+  /gello/ros2_ws/src/ur_pkg/config/gello_ur_safety.yaml
+
+## Launch Docker image in another terminal.
+cd ~/batting_ws
+docker exec -it gello_yuki bash
+source /opt/ros/humble/setup.bash && source /gello/ros2_ws/install/setup.bash
+## publish aligned leader and robot states
+ros2 topic pub -r 100 /q_robot \
+  sensor_msgs/msg/JointState \
+  "{
+    name: [
+      shoulder_pan_joint,
+      shoulder_lift_joint,
+      elbow_joint,
+      wrist_1_joint,
+      wrist_2_joint,
+      wrist_3_joint
+    ],
+    position: [1.111, -2.091, 1.559, -2.206, 3.113, 2.116],
+    velocity: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  }"
+## GELLO
+ros2 topic pub -r 30 /q_gello \
+  std_msgs/msg/Float64MultiArray \
+  "{
+    data: [1.111, -2.091, 1.559, -2.206, 3.113, 2.116]
+  }"
+## Manipulability
+ros2 topic pub -r 20 /ur_manipulability \
+  std_msgs/msg/Float64 \
+  "{data: 0.05}"
+## Arm:
+ros2 service call /gello/arm \
+  std_srvs/srv/SetBool \
+  "{data: true}"
+## verify 0 output
+ros2 topic echo /robot_qdot_cmd
+```
+
+###### Test B : small position error
+```bash
+## Start UR5e as `remote` mode.
+ros2 run ur_pkg gello_ur_safety_controller \
+  --ros-args \
+  --params-file \
+  /gello/ros2_ws/src/ur_pkg/config/gello_ur_safety.yaml
+
+## Launch Docker image in another terminal.
+cd ~/batting_ws
+docker exec -it gello_yuki bash
+source /opt/ros/humble/setup.bash && source /gello/ros2_ws/install/setup.bash
+## Change GELLO joint 1 by 0.02 rad:
+ros2 topic pub -r 30 /q_gello \
+  std_msgs/msg/Float64MultiArray \
+  "{
+    data: [1.131, -2.091, 1.559, -2.206, 3.113, 2.116]
+  }"
+```
+
+###### Test C : Simulated GELLO Drop
+```bash
+## Start UR5e as `remote` mode.
+ros2 run ur_pkg gello_ur_safety_controller \
+  --ros-args \
+  --params-file \
+  /gello/ros2_ws/src/ur_pkg/config/gello_ur_safety.yaml
+
+## Launch Docker image in another terminal.
+cd ~/batting_ws
+docker exec -it gello_yuki bash
+source /opt/ros/humble/setup.bash && source /gello/ros2_ws/install/setup.bash
+## Publish a discontinuity
+ros2 topic pub --once /q_gello \
+  std_msgs/msg/Float64MultiArray \
+  "{
+    data: [2.0, -2.091, 1.559, -2.206, 3.113, 2.116]
+  }"
+## Expected output
+## ros2 topic echo /~
+## /robot_qdot_cmd = [0, 0, 0, 0, 0, 0]
+## /gello/control_status = STOP_LATCHED: ...
+## /ur_driver/software_stop = true
+
+# Reset
+ros2 service call /gello/reset_stop \
+  std_srvs/srv/Trigger \
+  "{}"
+```
+
+###### Test D : Real-world test
+```bash
+## check connection with UR5e
+## RPLACE IP ADDRESS with YOUR OWN.
+ping -c 3 192.168.58.1
+
+## First physical zero-velocity test 
+## Start UR5e as `remote` mode.
+ros2 run ur_pkg ur_driver_node \
+  --ros-args \
+  --params-file \
+  /gello/ros2_ws/src/ur_pkg/config/ur_driver_gello.yaml
+
+## Launch Docker image in another terminal.
+cd ~/batting_ws
+docker exec -it gello_yuki bash
+source /opt/ros/humble/setup.bash && source /gello/ros2_ws/install/setup.bash
+## topic check
+ros2 topic hz /q_robot
+ros2 topic echo --once /q_robot
+ros2 topic echo --once /ur_manipulability
+ros2 topic echo --once /ur_ft
+
+## Start GELLO and compare alignment
+## start the GELLO publisher
+ros2 launch gello_ros2 gello_step1.launch.py \
+  use_simulation:=false
+
+## In another terminal
+## Check the differencece : Each corresponding joint should initially differ by less than: 
+## 0.05 rad, approximately 2.9 degrees
+
+ros2 topic echo --once /q_gello
+ros2 topic echo --once /q_robot
+
+## Start and arm teleoperation
+## Start the bridge at the main terminal
+ros2 run ur_pkg gello_ur_safety_controller \
+  --ros-args \
+  --params-file \
+  /gello/ros2_ws/src/ur_pkg/config/gello_ur_safety.yaml
+
+## Check ros2 node list in another terminal
+ros2 node list
+## Verify the output is 0
+ros2 topic echo /robot_qdot_cmd
+
+## Arm the gello and then move one GELLO joint by only a few degrees.
+ros2 service call /gello/arm \
+  std_srvs/srv/SetBool \
+  "{data: true}"
+
+## In another terminal check the command
+## four split terminals (2*2) are necessary with the following three commands
+## Main terminal
+# start docker
+cd ~/batting_ws
+./run_gello.sh
+## Subterminals
+cd ~/batting_ws
+docker exec -it gello_yuki bash
+source /opt/ros/humble/setup.bash && source /gello/ros2_ws/install/setup.bash
+
+## In subterminals 
+ros2 topic echo /robot_qdot_cmd
+ros2 topic echo /q_robot
+ros2 topic echo /gello/control_status
+
+# Disarm the robot
+ros2 service call /gello/arm \
+  std_srvs/srv/SetBool \
+  "{data: false}"
+```
+
+####### (Optional but Recommended) Safety Check ; at least try Step 0.
+- Required stop tests before normal use
+- Perform each test at 0.10 rad/s or less:
+	0. Create GELLO discontinuity
+		- expected: drop detector latches stop.
+	1. Stop GELLO publisher
+	2. expected: zero velocity within 0.10 s, stop latched.
+	3. Stop safety controller
+		- expected: UR driver’s independent watchdog sends zero within 0.10 s.
+	4. Send NaN or malformed command
+		- expected: rejected and zeroed.
+	6. Approach configured joint limit
+		- expected: motion toward the limit becomes zero.
+	7. Cross 0.020 manipulability
+		- expected: velocity scales down.
+	8. Cross 0.018 manipulability
+		- expected: software stop latches.
+	9. Press the pendant emergency stop
+	10. verify the physical safety path independently of ROS.
+	11. Disconnect Ethernet
+		- expected: RTDE failure and no continued motion.
+	12. Restart after a software stop
+	13. reset must not automatically arm motion.
+
+
 #### Impelementation Lists
 - **URDriverNode**
 	- sole RTDE owner;
@@ -340,7 +555,7 @@ ros2_ws/
 │       │   └── data_collection.launch.py
 │       │
 │       ├── package.xml
-│       └── CMakeLists.txt
+│       └── CMakeLists.txt (Need to revise torch settings in DockerFile.)
 │
 └── install/
 ```
