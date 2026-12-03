@@ -400,61 +400,25 @@ cd ~/batting_ws && ./start_gello_tmux.sh
 ## RPLACE IP ADDRESS with YOUR OWN.
 ping -c 3 192.168.58.1
 
-## First physical zero-velocity test 
-## Start UR5e as `remote` mode.
-ros2 run ur_pkg ur_driver_node \
-  --ros-args \
-  --params-file \
-  /gello/ros2_ws/src/ur_pkg/config/ur_driver_gello.yaml
+# terminal 1 : run UR controller
+ros2 run ur_pkg ur_driver_node   --ros-args│root@tk-Endeavor-MR8300-W:/gello# ^C
+   --params-file   /gello/ros2_ws/src/ur_pkg/config/ur_driver_gello.yaml  
+#terminal 2 : run gello controller
+ros2 launch gello_ros2 gello_step1.launch.py   use_simulation:=false
+#terminal 3 : run UR safety controller for emergency
+ros2 run ur_pkg gello_ur_safety_controller --ros-args --params-file /gello/ros2_ws/src/ur_pkg/config/gello_ur_safety.yaml
+#terminal 4 : start gello-based ur controller if alignment is precise enough
+ros2 service call /gello/arm std_srvs/srv/SetBool "{data: true}"
 
-## Launch Docker image in another terminal.
-cd ~/batting_ws
-docker exec -it gello_yuki bash
-source /opt/ros/humble/setup.bash && source /gello/ros2_ws/install/setup.bash
-## topic check
-ros2 topic hz /q_robot
-ros2 topic echo --once /q_robot
-ros2 topic echo --once /ur_manipulability
-ros2 topic echo --once /ur_ft
-
-## Start GELLO and compare alignment
-## start the GELLO publisher
-ros2 launch gello_ros2 gello_step1.launch.py \
-  use_simulation:=false
-
-## In another terminal
-## Check the differencece : Each corresponding joint should initially differ by less than: 
-## 0.05 rad, approximately 2.9 degrees
-
-ros2 topic echo --once /q_gello
-ros2 topic echo --once /q_robot
-
-## Start and arm teleoperation
-## Start the bridge at the main terminal
-ros2 run ur_pkg gello_ur_safety_controller \
-  --ros-args \
-  --params-file \
-  /gello/ros2_ws/src/ur_pkg/config/gello_ur_safety.yaml
-
-## Check ros2 node list in another terminal
-ros2 node list
-## Verify the output is 0
-ros2 topic echo /robot_qdot_cmd
-
-## Arm the gello and then move one GELLO joint by only a few degrees.
-ros2 service call /gello/arm \
-  std_srvs/srv/SetBool \
-  "{data: true}"
-
-## In subterminals 
-ros2 topic echo /robot_qdot_cmd
-ros2 topic echo /q_robot
-ros2 topic echo /gello/control_status
-
-# Disarm the robot
+# Terminal 4 : Disarm the robot
 ros2 service call /gello/arm \
   std_srvs/srv/SetBool \
   "{data: false}"
+
+# if rebuild is necessary
+cd /gello/ros2_ws && source /opt/ros/humble/setup.bash
+colcon build --symlink-install --event-handlers console_direct+ 
+source install/setup.bash
 ```
 
 ####### (Optional but Recommended) Safety Check ; at least try Step 0.
