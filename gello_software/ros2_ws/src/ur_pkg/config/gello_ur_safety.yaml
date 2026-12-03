@@ -1,28 +1,44 @@
 gello_ur_safety_controller:
   ros__parameters:
     control_rate_hz: 100.0
-
-    # qdot = Kp * (q_gello - q_robot)
-    # P controller.
     position_gain: 1.5
 
-    # Initial-alignment and runtime tracking-error limits.
-    alignment_tolerance: 0.05
+    alignment_tolerance: 0.1
     maximum_tracking_error: 0.30
 
-    # GELLO drop/discontinuity detection.
-    maximum_gello_step: 0.25 # rad.
-    maximum_gello_velocity: 2.0 # 2.0 rad/s
-    maximum_gello_acceleration: 20.0 # 20.0 rad/s^2
+    # Watchdogs. /q_gello is approximately 30 Hz, so 0.15 s allows
+    # several missed samples while still stopping promptly.
+    gello_timeout_sec: 0.15
+    robot_timeout_sec: 0.10
+    manipulability_timeout_sec: 0.20
 
-    # Message watchdogs.
-    gello_timeout_sec: 0.10
-    robot_timeout_sec: 0.05
+    # Accept GELLO periods between 5 ms and 200 ms.
+    minimum_gello_dt_sec: 0.005
+    maximum_gello_dt_sec: 0.20
+
+    # At 30 Hz, 20 samples are approximately 0.67 seconds.
+    gello_warmup_samples: 20
+
+    # Exponential filter:
+    # v_filtered = alpha * v_raw + (1-alpha) * v_previous
+    gello_velocity_filter_alpha: 0.25
+
+    # Likely drop/discontinuity limits.
+    maximum_gello_step: 0.25
+    maximum_gello_velocity: 2.0
+    maximum_gello_acceleration: 20.0
+
+    # Prevent one noisy sample from latching a stop.
+    dynamic_violation_count_limit: 3
+
+    # Disable until /ur_manipulability has been characterized over
+    # representative safe and near-singular configurations.
+    enable_singularity_protection: false
+    require_manipulability_for_arming: false
 
     singularity_slow_threshold: 0.020
     singularity_stop_threshold: 0.018
 
-    # Conservative initial velocity limits [rad/s].
     maximum_velocity:
       - 0.10
       - 0.10
@@ -31,7 +47,6 @@ gello_ur_safety_controller:
       - 0.15
       - 0.15
 
-    # Conservative initial acceleration limits [rad/s^2].
     maximum_acceleration:
       - 0.50
       - 0.50
@@ -40,7 +55,7 @@ gello_ur_safety_controller:
       - 0.75
       - 0.75
 
-    # Replace these with workcell-specific safe limits.
+    # Replace these broad values with workcell-specific safe limits.
     joint_lower_limits:
       - -6.28318530718
       - -6.28318530718

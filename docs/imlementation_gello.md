@@ -72,24 +72,24 @@ ls -l /dev/ttyUSB*
 cd /gello && python3 scripts/gello_get_offset.py \
   --port /dev/ttyUSB0 \
   --start-joints \
-  1.111 \
-  -2.091 \
-  1.559 \
-  -2.206 \
-  3.113 \
-  2.116 \
+  3.15 \
+  0.0 \
+  0.0 \
+  -1.571 \
+  -4.722 \
+  1.573 \
   --joint-signs 1 -1 -1 -1 1 1 \
   --gripper
 #If not use gripper,
 python scripts/gello_get_offset.py \
   --port /dev/ttyUSB0 \
   --start-joints \
-  1.111 \
-  -2.091 \
-  1.559 \
-  -2.206 \
-  3.113 \
-  2.116 \
+  3.15 \
+  0.0 \
+  0.0 \
+  -1.571 \
+  -4.722 \
+  1.573 \
   --joint-signs 1 -1 -1 -1 1 1 \
   --no-gripper
 # Copy the reported offset to joint_offset in `ros2_ws/src/gello_ros2/config/gello_publisher.yaml`
@@ -285,9 +285,7 @@ cd ~/batting_ws && ./run_gello.sh
 # Build ROS package
 source /opt/ros/humble/setup.bash
 
-cd /gello/ros2_ws
-
-colcon build --symlink-install --packages-select ur_pkg
+cd /gello/ros2_ws && colcon build --symlink-install --packages-select ur_pkg
 
 source install/setup.bash
 
@@ -298,6 +296,11 @@ ros2 pkg executables ur_pkg | grep -E 'ur_driver_node|gello_ur_safety_controller
 ###### Test A : Safety controller with synthetic data
 
 ```bash
+# Run four terminals of docker image, gello.
+# top-left is the main, and the other 3 is subterminal.
+cd ~/batting_ws && ./start_gello_tmux.sh
+# But for bugging the following command will be better.
+cd ~/batting_ws && ./run_gello.sh
 ## Start UR5e as `remote` mode.
 ros2 run ur_pkg gello_ur_safety_controller \
   --ros-args \
@@ -305,8 +308,7 @@ ros2 run ur_pkg gello_ur_safety_controller \
   /gello/ros2_ws/src/ur_pkg/config/gello_ur_safety.yaml
 
 ## Launch Docker image in another terminal.
-cd ~/batting_ws
-docker exec -it gello_yuki bash
+cd ~/batting_ws && docker exec -it gello_yuki bash
 source /opt/ros/humble/setup.bash && source /gello/ros2_ws/install/setup.bash
 ## publish aligned leader and robot states
 ros2 topic pub -r 100 /q_robot \
@@ -442,17 +444,6 @@ ros2 topic echo /robot_qdot_cmd
 ros2 service call /gello/arm \
   std_srvs/srv/SetBool \
   "{data: true}"
-
-## In another terminal check the command
-## four split terminals (2*2) are necessary with the following three commands
-## Main terminal
-# start docker
-cd ~/batting_ws
-./run_gello.sh
-## Subterminals
-cd ~/batting_ws
-docker exec -it gello_yuki bash
-source /opt/ros/humble/setup.bash && source /gello/ros2_ws/install/setup.bash
 
 ## In subterminals 
 ros2 topic echo /robot_qdot_cmd
