@@ -19,11 +19,6 @@
 #include <assert.h>
 #include <iomanip>
 #include <complex>
-
-// cnpy
-#include "cnpy.h"
-// glog
-#include "glog/logging.h"
 // yaml-cpp
 #include "yaml-cpp/yaml.h"
 

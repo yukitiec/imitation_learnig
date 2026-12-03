@@ -1,1 +1,60 @@
-/gello/ros2_ws/build/gello_ros2/config/gello_publisher.yaml
+#gello_get_offset.py
+#"When the physical GELLO is placed in a known reference pose, 
+#what offset should each Dynamixel encoder use 
+#so that the reported joint values become the desired robot joint values?"
+
+gello_publisher:
+  ros__parameters:
+    #port id : ```bash
+    # ls /dev/serial/by-id ```
+    port: "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTB8HNLG-if00-port0"
+
+    publish_rate_hz: 30.0
+
+    joint_ids:
+      - 1
+      - 2
+      - 3
+      - 4
+      - 5
+      - 6
+
+    # Replace these values with the output of gello_get_offset.py.
+    joint_offsets:
+      - 3.142
+      - 1.571
+      - 4.712
+      - 0.0
+      - 3.142
+      - 3.142
+
+    joint_signs:
+      - 1
+      - -1
+      - -1
+      - -1
+      - 1
+      - 1
+
+    gripper_joint_id: 7
+    # Integer.
+    gripper_open_degrees: 297
+    gripper_closed_degrees: 255
+
+    # Six UR5e joints followed by the GELLO gripper value.
+    start_joints:
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+
+    joint_names:
+      - shoulder_pan_joint
+      - shoulder_lift_joint
+      - elbow_joint
+      - wrist_1_joint
+      - wrist_2_joint
+      - wrist_3_joint

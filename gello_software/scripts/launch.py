@@ -57,10 +57,21 @@ def run_docker_container():
         "/dev/serial/by-id:/dev/serial/by-id:ro",
 
         "-it",
+
         "gello:latest",
+
         "bash",
-        "-c",
-        "pip install -e third_party/DynamixelSDK/python && exec bash",
+
+        "-lc",
+
+        (
+            "python3 -c "
+            "\"from gello.agents.gello_agent import GelloAgent\" "
+            ">/dev/null 2>&1 "
+            "|| (cd /gello && python3 -m pip install -e .); "
+            "python3 -m pip install -e third_party/DynamixelSDK/python >/dev/null 2>&1; "
+            "exec bash"
+        ),
     ]
 
     #X11 authority

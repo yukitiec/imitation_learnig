@@ -69,7 +69,7 @@ ls -l /dev/ttyUSB*
 # Set the GELLO pose to match the initial pose.
 # Change the --start-joints to initial UR5e joint settings.
 #If use Gripper
-python scripts/gello_get_offset.py \
+cd /gello && python3 scripts/gello_get_offset.py \
   --port /dev/ttyUSB0 \
   --start-joints \
   1.111 \
@@ -157,6 +157,9 @@ colcon build \
   --symlink-install \
   --packages-select gello_ros2
 
+# If build process fails, delete the log and install directory first
+#  rm -rf build install log && colcon build --symlink-install
+
 source install/setup.bash
 
 #Confirm that the executable is registered
@@ -195,7 +198,7 @@ source /opt/ros/humble/setup.bash && source /gello/ros2_ws/install/setup.bash
 docker exec -it gello_yuki bash
 source /opt/ros/humble/setup.bash && source /gello/ros2_ws/install/setup.bash
 
-ros2 launch gello_ros2 gello_step1.launch.py
+cd /gello && ros2 launch gello_ros2 gello_step1.launch.py
 
 #In a second shell
 docker exec -it gello_yuki bash
@@ -254,36 +257,44 @@ URDriverNode
 ```
 
 ##### Setup
-########################### START FROM HERE ########################
+- **Terminal settings**
+```bash
+sudo apt update && sudo apt install tmux
+chmod +x ~/batting_ws/start_gello_tmux.sh
+
+nano ~/.tmux.conf
+# add this line in the file and save : set-hook -g client-resized "select-layout tiled"
+# Run four terminals of docker image, gello.
+# top-left is the main, and the other 3 is subterminal.
+cd ~/batting_ws && ./start_gello_tmux.sh
+# To switch among displays
+# Ctrl + b -> q : check the pane number
+# Ctrl+b -> ← 	: to the left pane
+# Ctrl+b -> →	: to the right pane
+# Ctrl+b -> ↑	: to the upper pane
+# Ctrl+b -> ↓	: to the lower pane
+```
+
 ```bash
 # Run four terminals of docker image, gello.
 # top-left is the main, and the other 3 is subterminal.
 cd ~/batting_ws && ./start_gello_tmux.sh
+# But for bugging the following command will be better.
+cd ~/batting_ws && ./run_gello.sh
 
 # Build ROS package
 source /opt/ros/humble/setup.bash
 
 cd /gello/ros2_ws
 
-colcon build \
-  --symlink-install \
-  --packages-select ur_pkg
+colcon build --symlink-install --packages-select ur_pkg
 
 source install/setup.bash
 
 # verify the executable node
 ros2 pkg executables ur_pkg | grep -E 'ur_driver_node|gello_ur_safety_controller'
 ```
-
-- **Terminal settings**
-```bash
-sudo apt update && sudo apt install tmux
-chmod +x ~/batting_ws/start_gello_tmux.sh
-# Run four terminals of docker image, gello.
-# top-left is the main, and the other 3 is subterminal.
-cd ~/batting_ws && ./start_gello_tmux.sh
-```
-
+########################### START FROM HERE ########################
 ###### Test A : Safety controller with synthetic data
 
 ```bash

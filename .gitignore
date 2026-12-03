@@ -41,7 +41,17 @@ third_party/i2rt/
 
 # 3D Model Files
 *.stl
+*.log
+*.rc
+*.ps1
+*.dsv
+*.cmake
+*.stamp
+gello_software/build/
+gello_software/log/
+gello_software/install/
 
-ros2_ws/build/
-ros2_ws/install/
-ros2_ws/log/
+gello_software/ros2_ws/build/
+gello_software/ros2_ws/install/
+gello_software/ros2_ws/log/
+

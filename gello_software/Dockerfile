@@ -59,6 +59,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-pip \
     python3-setuptools \
     python3-venv \
+	python-is-python3 \
     \
     libboost-system-dev \
     libboost-thread-dev \
@@ -291,6 +292,14 @@ COPY requirements.txt /tmp/gello-requirements.txt
 RUN python3 -m pip install --no-cache-dir \
     -r /tmp/gello-requirements.txt && \
     rm -f /tmp/gello-requirements.txt
+
+# =============================================================================
+# Install GELLO python package
+# =============================================================================
+
+COPY . /gello
+
+RUN python3 -m pip install --no-cache-dir -e /gello
 
 
 # =============================================================================

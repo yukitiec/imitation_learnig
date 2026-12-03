@@ -101,10 +101,10 @@ std::array<double, DOF> toArray(
 
 bool allFinite(const std::array<double, DOF> & values)
 {
-  return std::all_of(
-    values.begin(),
-    values.end(),
-    double value {return std::isfinite(value);});
+    return std::all_of(
+        values.begin(),
+        values.end(),
+        [](double value) { return std::isfinite(value); });
 }
 
 }  // namespace
