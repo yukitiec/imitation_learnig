@@ -17,7 +17,7 @@ def generate_launch_description() -> LaunchDescription:
 
 	#calibrated GELLO setup 
     gello_parameter_file = (
-        package_share / "config" / "gello_publisher.yaml"
+        package_share / "config" / "gello_publisher.yaml"	
     )
 	# Mujoco simulation setup.
     simulation_parameter_file = (

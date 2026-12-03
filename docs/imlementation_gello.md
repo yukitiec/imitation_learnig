@@ -78,7 +78,7 @@ cd /gello && python3 scripts/gello_get_offset.py \
   -1.571 \
   -4.722 \
   1.573 \
-  --joint-signs 1 -1 -1 -1 1 1 \
+  --joint-signs 1 1 -1 1 1 1 \
   --gripper
 #If not use gripper,
 python scripts/gello_get_offset.py \
@@ -395,6 +395,7 @@ ros2 service call /gello/reset_stop \
 
 ###### Test D : Real-world test
 ```bash
+cd ~/batting_ws && ./start_gello_tmux.sh
 ## check connection with UR5e
 ## RPLACE IP ADDRESS with YOUR OWN.
 ping -c 3 192.168.58.1

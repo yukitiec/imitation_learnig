@@ -21,34 +21,35 @@ gello_publisher:
 
     # Replace these values with the output of gello_get_offset.py.
     joint_offsets:
-      - 3.142
-      - 1.571
-      - 4.712
       - 0.0
-      - 3.142
-      - 3.142
+      - 4.712
+      - 4.712
+      - 10.996
+      - 9.425
+      - 7.854
 
+    # need to adjust one-by-one by comparing gello and ur motion.
     joint_signs:
       - 1
+      - 1
       - -1
-      - -1
-      - -1
+      - 1
       - 1
       - 1
 
     gripper_joint_id: 7
     # Integer.
-    gripper_open_degrees: 297
-    gripper_closed_degrees: 255
+    gripper_open_degrees: 298
+    gripper_closed_degrees: 256
 
     # Six UR5e joints followed by the GELLO gripper value.
     start_joints:
+      - 3.15
       - 0.0
       - 0.0
-      - 0.0
-      - 0.0
-      - 0.0
-      - 0.0
+      - -1.571
+      - -4.722
+      - 1.573
       - 1.0
 
     joint_names:
