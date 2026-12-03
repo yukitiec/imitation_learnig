@@ -445,7 +445,6 @@ source install/setup.bash
 	12. Restart after a software stop
 	13. reset must not automatically arm motion.
 
-
 #### Impelementation Lists
 - **URDriverNode**
 	- sole RTDE owner;
@@ -472,6 +471,43 @@ source install/setup.bash
 	- test the command path without a physical robot;
 	- test the UR driver with zero velocity;
 	- enable single-joint teleoperation at low speed.
+
+### Step 4 & 5 : Synchronize the image capturing and Dashboard for captured data
+- XIMEA and RealSense (cam_node)
+	- capture synchronized multiple images
+		- refer to ``
+		- two images will be captured.
+		- 60 fps are expected, but designate from .yaml file.
+		- `cam_publish_node.cpp` ; no depth is necessary, since I will not do camera calibration in this project.
+- Dashboard (visualizer node)
+	- real-time data display 
+		- UR5e & GELLO joint angular transition (figure-like  display ; x-axis=time, y-axis=angle [rad])
+		- UR5e end-effector force / torque (figure-like display ; ; x-axis=time, y-axis=force [N], torque [N $\cdot& m])
+		- captured images (horizontally arranged)
+		- these three information are displayed in a designated way
+		- this is mainly for showing the current progress properly in real-time.
+		- this will not be used for training, but for offline visual censorship, I want you to save data once the process had finished.
+		- reference : `cam_display_node.cpp` but raw image is sufficient, since no camera calibration is performed here.
+- Data Collection Platform (data_logger_node)
+	- I will use this human demonstration for imitation learning by
+		- [Action Chunking with Transformer(ACT)](https://github.com/tonyzhaozh/act)
+			- hugging face would be helpful for data management.
+		- [Touch Dreaming](https://humanoid-touch-dream.github.io/)
+
+	- data to log
+		- time # elapsed time from the first captured image. first time should be 0.
+		- /q_gello #GELLO joint angle
+		- /gripper_gello #gello gripper
+		- /q_robot #UR joint angle
+    	- /robot_ee_pose #UR end-effector pose (3D? or 6D?)
+    	- /robot_ee_twist # EE twist (7D? pos + quat.?)
+    	- /ur_ft # force and torque (6D)
+		- imgs (img1 and img2)
+		- image will be obtained at the lowest frame rate (60 fps is expected)
+		- all the data should be synchronized using timestamp in ROS or relevant timer, and each proprioception, force, and torque at the same time of image are saved. time from the initial image timing also save at the front
+		- I don't want you to loose any of images and other obtained data at the moment when the image is obtained.
+		- reference `data_logger_node.cpp`
+
 
 #### File Structure
 ```text
@@ -534,6 +570,30 @@ ros2_ws/
 │       │
 │       ├── package.xml
 │       └── CMakeLists.txt (Need to revise torch settings in DockerFile.)
+│   └── cam_pkg/
+│       │
+│       ├── src/
+│       │   │
+│       │   ├── display_node.cpp (need to implement)
+│       │   │
+│       │   ├── cam_publish_node.cpp (need to implement)
+│       │   │
+│       │   ├── data_logger_node.cpp (need to implement)
+│       │
+│       ├── include/
+│       │   └── cam_pkg/ 
+│       │       └── ximea/ (necessary files are implemented : done)
+│       │       ├── common_include.h # need update
+│       │       └── cam_publish_node.h # need update
+│       │
+│       ├── config/
+│       │   ├── data_collection.yaml #basic settings for data collection
+│       │
+│       ├── launch/
+│       │   ├── data_collection.launch.py (proper name and necessary launch file)
+│       │
+│       ├── package.xml
+│       └── CMakeLists.txt (Need to revise torch settings in DockerFile.)
 │
 └── install/
 ```
@@ -571,8 +631,6 @@ ros2_ws/
 /robot_qdot_cmd = [0, 0, 0, 0, 0, 0]
 /ur_driver/software_stop = true
 ```
-
-
 
 ### Reference
 - If you use Frank (Not for UR user) 	: go to `gello_software/ros2/README.md`
