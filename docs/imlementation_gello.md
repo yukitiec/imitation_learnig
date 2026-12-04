@@ -662,7 +662,9 @@ ros2 service call /gello/arm \
   "{data: false}"
 
 #terminal 5 : Dashboard, image capturing, logging
-ros2 launch cam_pkg data_collection.launch.py
+ros2 launch cam_pkg \
+  data_collection.launch.py \
+  config:=/gello/ros2_ws/src/cam_pkg/config/data_collection.yaml
 
 # if rebuild is necessary
 cd /gello/ros2_ws && source /opt/ros/humble/setup.bash
@@ -837,7 +839,7 @@ rosdep install \
   --skip-keys "ur_rtde" \
   -r \
   -y
-  
+
 # Build
 colcon build \
   --symlink-install \
@@ -859,7 +861,9 @@ camera_mode: "ximea"
 ```
 - launch
 ```bash
-ros2 launch cam_pkg data_collection.launch.py
+ros2 launch cam_pkg \
+  data_collection.launch.py \
+  config:=/gello/ros2_ws/src/cam_pkg/config/data_collection.yaml
 
 # verify
 ros2 topic hz \
