@@ -47,6 +47,10 @@ third_party/i2rt/
 *.dsv
 *.cmake
 *.stamp
+*.mp4
+*.json
+*.csv
+
 gello_software/build/
 gello_software/log/
 gello_software/install/

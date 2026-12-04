@@ -4,7 +4,7 @@ gello_ur_safety_controller:
     position_gain: 1.5
 
     alignment_tolerance: 0.15
-    maximum_tracking_error: 1.57
+    maximum_tracking_error: 3.14
 
     gello_timeout_sec: 0.15
     robot_timeout_sec: 0.10
@@ -19,7 +19,7 @@ gello_ur_safety_controller:
 
     maximum_gello_step: 0.8
     maximum_gello_velocity: 6.28
-    maximum_gello_acceleration: 30.0
+    maximum_gello_acceleration: 50.0
     dynamic_violation_count_limit: 3
 
     # Keep disabled until the actual metric has been characterized.
@@ -30,20 +30,20 @@ gello_ur_safety_controller:
     singularity_stop_threshold: 0.018
 
     maximum_velocity:
-      - 1.57
-      - 1.57
-      - 1.57
-      - 1.57
-      - 1.57
-      - 1.57
+      - 4.71
+      - 4.71
+      - 4.71
+      - 4.71
+      - 4.71
+      - 4.71
 
     maximum_acceleration:
-      - 2.2
-      - 2.2
-      - 2.2
-      - 2.2
-      - 2.2
-      - 2.2
+      - 6.28
+      - 6.28
+      - 6.28
+      - 6.28
+      - 6.28
+      - 6.28
 
     joint_lower_limits:
       - -6.28318530718

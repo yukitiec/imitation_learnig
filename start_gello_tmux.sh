@@ -1,224 +1,130 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
-SESSION="gello"
-WINDOW="0"
-CONTAINER_NAME="${GELLO_CONTAINER_NAME:-gello_yuki}"
+readonly SESSION="${GELLO_TMUX_SESSION:-gello}"
+readonly WINDOW_NAME="gello"
+readonly CONTAINER_NAME="${GELLO_CONTAINER_NAME:-gello_yuki}"
+readonly HOST_WORKSPACE="${GELLO_HOST_WORKSPACE:-${HOME}/batting_ws}"
+readonly RUN_SCRIPT="${HOST_WORKSPACE}/run_gello.sh"
+readonly ROS_SETUP="/opt/ros/humble/setup.bash"
+readonly WORKSPACE_SETUP="/gello/ros2_ws/install/setup.bash"
+readonly CONTAINER_TIMEOUT_SEC="${GELLO_CONTAINER_TIMEOUT_SEC:-60}"
 
-HOST_WORKSPACE="${HOME}/batting_ws"
-RUN_SCRIPT="${HOST_WORKSPACE}/run_gello.sh"
+log() {
+  printf '[start-gello-tmux] %s\n' "$*"
+}
 
-ROS_SETUP="/opt/ros/humble/setup.bash"
-WORKSPACE_SETUP="/gello/ros2_ws/install/setup.bash"
+fail() {
+  printf '[start-gello-tmux] ERROR: %s\n' "$*" >&2
+  exit 1
+}
 
-# Seconds to wait for the Docker container to become available.
-CONTAINER_TIMEOUT_SEC=60
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || fail "Required command not found: $1"
+}
 
-
-# =============================================================================
-# Validation
-# =============================================================================
-
-if ! command -v tmux >/dev/null 2>&1; then
-    echo "Error: tmux is not installed."
-    echo "Install it with: sudo apt-get install tmux"
-    exit 1
-fi
-
-if ! command -v docker >/dev/null 2>&1; then
-    echo "Error: docker is not installed or is not in PATH."
-    exit 1
-fi
-
-if [[ ! -x "${RUN_SCRIPT}" ]]; then
-    echo "Error: GELLO launch script is missing or not executable:"
-    echo "  ${RUN_SCRIPT}"
-    echo
-    echo "Fix with:"
-    echo "  chmod +x ${RUN_SCRIPT}"
-    exit 1
-fi
-
-
-# =============================================================================
-# Remove an old tmux session
-# =============================================================================
+require_command tmux
+require_command docker
+[[ -x "${RUN_SCRIPT}" ]] || fail "Launch script is missing or not executable: ${RUN_SCRIPT}"
+[[ "${CONTAINER_TIMEOUT_SEC}" =~ ^[0-9]+$ ]] || fail "GELLO_CONTAINER_TIMEOUT_SEC must be an integer"
 
 if tmux has-session -t "${SESSION}" 2>/dev/null; then
-    echo "Removing existing tmux session: ${SESSION}"
-    tmux kill-session -t "${SESSION}"
+  log "Removing existing tmux session: ${SESSION}"
+  tmux kill-session -t "${SESSION}"
 fi
 
-
-# =============================================================================
-# Create six panes
-#
-# The tiled layout normally becomes:
-#
-#   +----------------------+----------------------+
-#   | Pane 0               | Pane 1               |
-#   +----------------------+----------------------+
-#   | Pane 2               | Pane 3               |
-#   +----------------------+----------------------+
-#   | Pane 4               | Pane 5               |
-#   +----------------------+----------------------+
-#
-# Pane numbering can depend on tmux configuration, so all commands below use
-# the pane indices reported after applying the tiled layout.
-# =============================================================================
-
+# A detached tmux session otherwise starts with a small default geometry,
+# commonly 80x24. Six panes cannot always be created within that geometry,
+# which causes: "no space for new pane".
+# Give the detached window a large virtual size before splitting it.
 tmux new-session \
-    -d \
-    -s "${SESSION}" \
-    -n "gello"
+  -d \
+  -x 240 \
+  -y 60 \
+  -s "${SESSION}" \
+  -n "${WINDOW_NAME}"
 
-# Pane 0 -> panes 0 and 1.
-tmux split-window \
-    -h \
-    -p 50 \
-    -t "${SESSION}:${WINDOW}.0"
+readonly WINDOW_TARGET="${SESSION}:${WINDOW_NAME}"
 
-# Add four more panes.
-tmux split-window \
-    -v \
-    -t "${SESSION}:${WINDOW}.0"
+# Capture stable tmux pane IDs. Pane indices can be renumbered after splits,
+# whereas IDs such as %0 and %1 remain stable for the life of each pane.
+PANE_DOCKER="$(tmux display-message -p -t "${WINDOW_TARGET}.0" '#{pane_id}')"
+PANE_UR="$(tmux split-window -h -p 50 -t "${PANE_DOCKER}" -P -F '#{pane_id}')"
 
-tmux split-window \
-    -v \
-    -t "${SESSION}:${WINDOW}.1"
+# Split each column into three equal-height rows:
+# first 1/3 + 2/3, then divide the 2/3 pane in half.
+PANE_GELLO="$(tmux split-window -v -p 67 -t "${PANE_DOCKER}" -P -F '#{pane_id}')"
+PANE_SERVICES="$(tmux split-window -v -p 50 -t "${PANE_GELLO}" -P -F '#{pane_id}')"
 
-tmux split-window \
-    -v \
-    -t "${SESSION}:${WINDOW}.2"
+PANE_SAFETY="$(tmux split-window -v -p 67 -t "${PANE_UR}" -P -F '#{pane_id}')"
+PANE_CAMERA="$(tmux split-window -v -p 50 -t "${PANE_SAFETY}" -P -F '#{pane_id}')"
 
-tmux split-window \
-    -v \
-    -t "${SESSION}:${WINDOW}.3"
+# Keep accidental broadcast typing disabled.
+tmux set-window-option -t "${WINDOW_TARGET}" synchronize-panes off
 
-# Arrange the six panes as evenly as possible.
-tmux select-layout \
-    -t "${SESSION}:${WINDOW}" \
-    tiled
+# Show stable role labels on pane borders.
+tmux set-option -t "${SESSION}" pane-border-status top
+tmux set-option -t "${SESSION}" pane-border-format ' #{pane_index}: #{pane_title} '
 
-# Reapply equal sizing whenever the terminal is resized.
-tmux set-hook \
-    -t "${SESSION}" \
-    client-resized \
-    "select-layout -t ${SESSION}:${WINDOW} tiled"
+tmux select-pane -t "${PANE_DOCKER}" -T "Docker container"
+tmux select-pane -t "${PANE_UR}" -T "UR driver"
+tmux select-pane -t "${PANE_GELLO}" -T "GELLO publisher"
+tmux select-pane -t "${PANE_SAFETY}" -T "Safety controller"
+tmux select-pane -t "${PANE_SERVICES}" -T "Services / monitoring"
+tmux select-pane -t "${PANE_CAMERA}" -T "Camera / logger"
 
-# Prevent accidental input broadcast.
-tmux set-window-option \
-    -t "${SESSION}:${WINDOW}" \
-    synchronize-panes \
-    off
-
-# Enable pane-border labels.
-tmux set-option \
-    -t "${SESSION}" \
-    pane-border-status \
-    top
-
-tmux set-option \
-    -t "${SESSION}" \
-    pane-border-format \
-    " #{pane_index}: #{pane_title} "
-
-
-# =============================================================================
-# Pane 0: start the Docker container
-# =============================================================================
-
-tmux select-pane \
-    -t "${SESSION}:${WINDOW}.0" \
-    -T "Docker container"
-
+# Pane 0 owns the interactive docker run command.
 tmux send-keys \
-    -t "${SESSION}:${WINDOW}.0" \
-    "cd '${HOST_WORKSPACE}' && '${RUN_SCRIPT}'" \
-    C-m
+  -t "${PANE_DOCKER}" \
+  "cd '${HOST_WORKSPACE}' && exec '${RUN_SCRIPT}'" \
+  C-m
 
+# Prepare a shell-safe command for all panes that enter the running container.
+# ROS-generated setup files can reference unset variables, so nounset is
+# disabled while they are sourced.
+read -r -d '' CONTAINER_COMMAND <<EOF || true
+set -eo pipefail
 
-# =============================================================================
-# Panes 1-5: wait for the container, enter it, and source ROS
-# =============================================================================
-
-CONTAINER_COMMAND=$(cat <<EOF
 echo "Waiting for Docker container: ${CONTAINER_NAME}"
-
 deadline=\$((SECONDS + ${CONTAINER_TIMEOUT_SEC}))
 
-until docker inspect \
-    --format '{{.State.Running}}' \
-    '${CONTAINER_NAME}' \
-    2>/dev/null | grep -q '^true\$'
-do
-    if (( SECONDS >= deadline )); then
-        echo "Error: timed out waiting for ${CONTAINER_NAME}"
-        exec bash
-    fi
-
-    sleep 1
+until [[ "\$(docker inspect --format '{{.State.Running}}' '${CONTAINER_NAME}' 2>/dev/null || true)" == "true" ]]; do
+  if (( SECONDS >= deadline )); then
+    echo "Error: timed out after ${CONTAINER_TIMEOUT_SEC}s waiting for ${CONTAINER_NAME}" >&2
+    exec bash
+  fi
+  sleep 1
 done
 
 echo "Entering ${CONTAINER_NAME}..."
-
-docker exec -it \
-    '${CONTAINER_NAME}' \
-    bash -lc '
-        source "${ROS_SETUP}"
-
-        if [[ -f "${WORKSPACE_SETUP}" ]]; then
-            source "${WORKSPACE_SETUP}"
-        else
-            echo "Warning: ROS workspace has not been built:"
-            echo "  ${WORKSPACE_SETUP}"
-        fi
-
-        cd /gello
-        exec bash
-    '
+exec docker exec -it '${CONTAINER_NAME}' bash -lc '
+  set -eo pipefail
+  set +u
+  source "${ROS_SETUP}"
+  if [[ -f "${WORKSPACE_SETUP}" ]]; then
+    source "${WORKSPACE_SETUP}"
+  else
+    echo "Warning: ROS workspace setup is missing: ${WORKSPACE_SETUP}" >&2
+  fi
+  set -u
+  cd /gello
+  exec bash
+'
 EOF
-)
 
-for pane in 1 2 3 4 5; do
-    tmux send-keys \
-        -t "${SESSION}:${WINDOW}.${pane}" \
-        "${CONTAINER_COMMAND}" \
-        C-m
+for pane_id in \
+  "${PANE_UR}" \
+  "${PANE_GELLO}" \
+  "${PANE_SAFETY}" \
+  "${PANE_SERVICES}" \
+  "${PANE_CAMERA}"
+do
+  tmux send-keys -t "${pane_id}" "${CONTAINER_COMMAND}" C-m
 done
 
+# Select the UR-driver pane as the initial working pane.
+tmux select-pane -t "${PANE_UR}"
 
-# =============================================================================
-# Pane titles
-# =============================================================================
-
-tmux select-pane \
-    -t "${SESSION}:${WINDOW}.1" \
-    -T "UR driver"
-
-tmux select-pane \
-    -t "${SESSION}:${WINDOW}.2" \
-    -T "GELLO publisher"
-
-tmux select-pane \
-    -t "${SESSION}:${WINDOW}.3" \
-    -T "Safety controller"
-
-tmux select-pane \
-    -t "${SESSION}:${WINDOW}.4" \
-    -T "Services and monitoring"
-
-tmux select-pane \
-    -t "${SESSION}:${WINDOW}.5" \
-    -T "Camera and logger"
-
-
-# =============================================================================
-# Select the UR-driver pane and attach
-# =============================================================================
-
-tmux select-pane \
-    -t "${SESSION}:${WINDOW}.1"
-
-tmux attach-session \
-    -t "${SESSION}"
+log "Created a 2-column x 3-row tmux workspace in session '${SESSION}'."
+log "Attach later with: tmux attach-session -t ${SESSION}"
+exec tmux attach-session -t "${SESSION}"

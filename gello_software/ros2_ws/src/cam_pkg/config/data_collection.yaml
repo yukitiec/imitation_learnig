@@ -50,7 +50,7 @@ data_logger_node:
     output_root: "/gello/datasets"
 
     # change
-    episode_name: "episode_000000"  # data_collection_episode name
+    episode_name: "episode_000001"  # data_collection_episode name
 
     # Maximum permitted state-to-image timestamp difference.
     max_state_age_sec: 0.050
@@ -73,9 +73,9 @@ display_node:
   ros__parameters:
 
     # change
-    dashboard_video: "/gello/datasets/episode_000000/dashboard.mp4"
+    dashboard_video: "/gello/datasets/episode_000001/dashboard.mp4"
 
-    dashboard_fps: 20
+    dashboard_fps: 30
 
     # At 20 dashboard FPS, 300 samples display approximately 15 seconds.
     history_samples: 300

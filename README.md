@@ -17,6 +17,9 @@ ROS2		: 	humble
 
 ## Quick setup
 
+### Quick run
+**Check `docs/start_data_collection.md`**
+
 ### 1. GELLO
 #### Environemtal Setup
 ```bash

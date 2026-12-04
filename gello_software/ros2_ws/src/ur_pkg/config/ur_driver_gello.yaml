@@ -4,15 +4,15 @@ ur_driver_node:
     rtde_frequency_hz: 500.0
 
     command_timeout_sec: 0.10
-    speedj_acceleration: 2.2
+    speedj_acceleration: 6.28
 
     maximum_joint_velocity:
-      - 1.57
-      - 1.57
-      - 1.57
-      - 1.57
-      - 1.57
-      - 1.57
+      - 4.71
+      - 4.71
+      - 4.71
+      - 4.71
+      - 4.71
+      - 4.71
 
     start_enabled: false
 
@@ -26,9 +26,9 @@ ur_driver_node:
     initial_move_tolerance: 0.02
 
     init_joints:
-      - 3.15
       - 0.0
       - 0.0
-      - -1.571
+      - 0.0
+      - 4.712
       - -4.722
-      - 1.573
+      - -1.571
