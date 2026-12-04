@@ -3,8 +3,8 @@ gello_ur_safety_controller:
     control_rate_hz: 100.0
     position_gain: 1.5
 
-    alignment_tolerance: 0.15
-    maximum_tracking_error: 3.14
+    alignment_tolerance: 0.15 # gello-ur5e initial configuration alignment.
+    maximum_tracking_error: 4.71 # (0,2pi)
 
     gello_timeout_sec: 0.15
     robot_timeout_sec: 0.10
@@ -15,9 +15,9 @@ gello_ur_safety_controller:
 
     gello_warmup_samples: 20
     #EMA
-    gello_velocity_filter_alpha: 0.6
+    gello_velocity_filter_alpha: 0.75
 
-    maximum_gello_step: 0.8
+    maximum_gello_step: 1.0
     maximum_gello_velocity: 6.28
     maximum_gello_acceleration: 50.0
     dynamic_violation_count_limit: 3

@@ -292,7 +292,7 @@ private:
     if (
       !std::isfinite(maximum_tracking_error_) ||
       maximum_tracking_error_ <= alignment_tolerance_ ||
-      maximum_tracking_error_ > PI)
+      maximum_tracking_error_ > 2.0*PI)
     {
       throw std::invalid_argument(
               "maximum_tracking_error must exceed "
