@@ -51,7 +51,7 @@ chmod +x setup_gello_venv.sh
 # Allow Docker to acess X11
 xhost +SI:localuser:root
 chmod +x run_gello.sh
-./run_gello.sh
+cd ~/batting_ws && ./run_gello.sh
 # If error is yielded here, go to section of problem shootings.
 
 # Rebuild Docker
