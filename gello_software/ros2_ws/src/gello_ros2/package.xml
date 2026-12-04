@@ -3,21 +3,25 @@
   <name>gello_ros2</name>
   <version>0.1.0</version>
 
-  <description>
-    ROS 2 interface for the GELLO-based UR5e controller.
-  </description>
+  <description>ROS 2 interface for the GELLO UR5e controller.</description>
 
-  <maintainer email="kawawaki-yuki628@g.ecc.u-tokyo.ac.jp">yukitiec</maintainer>
+  <maintainer email="kawawaki-yuki628@g.ecc.u-tokyo.ac.jp">
+    yukitiec
+  </maintainer>
+
   <license>MIT</license>
 
-  <buildtool_depend>ament_python</buildtool_depend>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
 
-  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
-  <exec_depend>rclpy</exec_depend>
-  <exec_depend>sensor_msgs</exec_depend>
-  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
 
   <export>
     <build_type>ament_python</build_type>

@@ -2,38 +2,83 @@
 # episode_name: "episode_000000"
 # dashboard_video: "/gello/datasets/episode_000000/dashboard.mp4"
 
+
 cam_publish_node:
   ros__parameters:
+
+    # Select one camera system:
+    #   "ximea"     : synchronized left and right XIMEA cameras
+    #   "realsense" : RGB and depth images from one RealSense camera
+    #
+    # XIMEA and RealSense are not used simultaneously.
     camera_mode: "ximea"  # ximea or realsense
+
+    # Requested XIMEA frame rate.
+    #
+    # In RealSense mode, the RGB/depth profile is configured by
+    # data_collection.launch.py.
     capture_fps: 60
+
+    # Queue used for paired camera data.
     sync_queue_size: 120
-    max_sync_error_sec: 0.012 # 0.012 s 
+
+    # Maximum permitted RGB-depth timestamp difference in RealSense mode.
+    #
+    # This parameter is not used to software-synchronize the two XIMEA
+    # cameras. XIMEA synchronization uses the leader/follower arrangement.
+    max_sync_error_sec: 0.012  # 0.012 s
+
 
     # Used only in ximea mode.
     ximea.width: 1024
     ximea.height: 1024
     ximea.exposure_us: 14000
-    ximea.gain: 20 # maximum would be 20.
-    ximea.binning: false # downsample images.
-    ximea.leader_serial: "30957651" #
+    ximea.gain: 20  # maximum would be 20.
+    ximea.binning: false  # downsample images.
+    ximea.leader_serial: "30957651"
     ximea.follower_serial: "30958851"
+
 
     # Used only in realsense mode.
     realsense.rgb_topic: "/camera/camera/color/image_raw"
     realsense.depth_topic: "/camera/camera/depth/image_rect_raw"
 
+
 data_logger_node:
   ros__parameters:
+
     output_root: "/gello/datasets"
-    episode_name: "episode_000000" #data_collection_episode name
+
+    # change
+    episode_name: "episode_000000"  # data_collection_episode name
 
     # Maximum permitted state-to-image timestamp difference.
     max_state_age_sec: 0.050
-    jpeg_quality: 95 # for rgb image. png for depth to maintain the integer 
-    flush_every_n_frames: 30 # every 30 frames.
+
+    # RGB is saved with this JPEG quality.
+    #
+    # XIMEA images and RealSense depth images are saved as PNG.
+    jpeg_quality: 95  # for rgb image. png for depth to maintain the integer
+
+    # Flush data.csv after this many frames.
+    flush_every_n_frames: 30  # every 30 frames.
+
+    # Maximum number of recent samples retained for every state stream.
+    #
+    # At 500 Hz, 2000 samples cover approximately four seconds.
+    maximum_buffer_samples: 2000
+
 
 display_node:
   ros__parameters:
+
+    # change
     dashboard_video: "/gello/datasets/episode_000000/dashboard.mp4"
+
     dashboard_fps: 20
+
+    # At 20 dashboard FPS, 300 samples display approximately 15 seconds.
     history_samples: 300
+
+    # Set false when running without X11 display access.
+    show_window: true

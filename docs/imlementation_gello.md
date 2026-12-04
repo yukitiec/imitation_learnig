@@ -830,11 +830,14 @@ rm -rf \
   build/cam_pkg \
   install/cam_pkg
 # Resolve dependencies
+# UR is installed and built manually, so skip in rosdep
 rosdep install \
   --from-paths src \
   --ignore-src \
+  --skip-keys "ur_rtde" \
   -r \
   -y
+  
 # Build
 colcon build \
   --symlink-install \

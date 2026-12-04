@@ -175,29 +175,102 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # =============================================================================
 
 RUN set -eux; \
-    mkdir -p /tmp/ximea /opt/XIMEA/include /opt/XIMEA/samples/_libs; \
-    wget -O /tmp/ximea_sdk.tgz "${XIMEA_SDK_URL}"; \
-    tar -xzf /tmp/ximea_sdk.tgz -C /tmp/ximea; \
-    package_dir="$(find /tmp/ximea -maxdepth 2 -type d -name package | head -n 1)"; \
-    if [ -z "${package_dir}" ]; then package_dir=/tmp/ximea; fi; \
-    header="$(find "${package_dir}" -type f -name xiApi.h | head -n 1)"; \
-    library="$(find "${package_dir}" -type f \( -name 'libm3api.so' -o -name 'libm3api.so.*' \) | sort | tail -n 1)"; \
-    wrapper_header="$(find "${package_dir}" -type f -name xiApiPlusOcv.hpp | head -n 1)"; \
-    wrapper_source="$(find "${package_dir}" -type f -name xiApiPlusOcv.cpp | head -n 1)"; \
+    mkdir -p \
+      /tmp/ximea \
+      /opt/XIMEA/include/m3api \
+      /opt/XIMEA/samples/_libs/xiAPIplusOpenCV; \
+    wget \
+      -O /tmp/ximea_sdk.tgz \
+      "${XIMEA_SDK_URL}"; \
+    tar \
+      -xzf /tmp/ximea_sdk.tgz \
+      -C /tmp/ximea; \
+    \
+    package_dir="$(find /tmp/ximea \
+      -maxdepth 3 \
+      -type d \
+      -name package \
+      | head -n 1)"; \
+    \
+    if [ -z "${package_dir}" ]; then \
+      package_dir="/tmp/ximea"; \
+    fi; \
+    \
+    header="$(find "${package_dir}" \
+      -type f \
+      -path '*/m3api/xiApi.h' \
+      | head -n 1)"; \
+    \
+    if [ -z "${header}" ]; then \
+      header="$(find "${package_dir}" \
+        -type f \
+        -name xiApi.h \
+        | head -n 1)"; \
+    fi; \
+    \
+    header_dir="$(dirname "${header}")"; \
+    \
+    library="$(find "${package_dir}" \
+      -type f \
+      \( \
+        -name 'libm3api.so' \
+        -o \
+        -name 'libm3api.so.*' \
+      \) \
+      | sort \
+      | tail -n 1)"; \
+    \
+    wrapper_header="$(find "${package_dir}" \
+      -type f \
+      -name xiApiPlusOcv.hpp \
+      | head -n 1)"; \
+    \
+    wrapper_source="$(find "${package_dir}" \
+      -type f \
+      -name xiApiPlusOcv.cpp \
+      | head -n 1)"; \
+    \
     test -n "${header}"; \
     test -n "${library}"; \
     test -n "${wrapper_header}"; \
     test -n "${wrapper_source}"; \
-    cp -a "$(dirname "${header}")"/. /opt/XIMEA/include/; \
-    cp -a "${library}" /usr/lib/libm3api.so; \
-    mkdir -p /opt/XIMEA/samples/_libs/xiAPIplusOpenCV; \
-    cp -a "$(dirname "${wrapper_header}")"/. /opt/XIMEA/samples/_libs/xiAPIplusOpenCV/; \
+    \
+    cp -a \
+      "${header_dir}/." \
+      /opt/XIMEA/include/m3api/; \
+    \
+    ln -sf \
+      /opt/XIMEA/include/m3api/xiApi.h \
+      /opt/XIMEA/include/xiApi.h; \
+    \
+    cp -a \
+      "${library}" \
+      /usr/lib/libm3api.so; \
+    \
+    cp -a \
+      "$(dirname "${wrapper_header}")/." \
+      /opt/XIMEA/samples/_libs/xiAPIplusOpenCV/; \
+    \
     ldconfig; \
-    test -f /opt/XIMEA/include/xiApi.h; \
-    test -f /usr/lib/libm3api.so; \
-    test -f /opt/XIMEA/samples/_libs/xiAPIplusOpenCV/xiApiPlusOcv.hpp; \
-    test -f /opt/XIMEA/samples/_libs/xiAPIplusOpenCV/xiApiPlusOcv.cpp; \
-    rm -rf /tmp/ximea /tmp/ximea_sdk.tgz
+    \
+    test -f \
+      /opt/XIMEA/include/m3api/xiApi.h; \
+    \
+    test -f \
+      /opt/XIMEA/include/xiApi.h; \
+    \
+    test -f \
+      /usr/lib/libm3api.so; \
+    \
+    test -f \
+      /opt/XIMEA/samples/_libs/xiAPIplusOpenCV/xiApiPlusOcv.hpp; \
+    \
+    test -f \
+      /opt/XIMEA/samples/_libs/xiAPIplusOpenCV/xiApiPlusOcv.cpp; \
+    \
+    rm -rf \
+      /tmp/ximea \
+      /tmp/ximea_sdk.tgz
 
 # =============================================================================
 # Build and install ur_rtde
@@ -242,7 +315,7 @@ RUN set -eux; \
     cmake --build /tmp/verify_ur_rtde/build; \
     rm -rf /tmp/verify_ur_rtde; \
     printf '%s\n' \
-      '#include <xiApi.h>' \
+	  '#include <m3api/xiApi.h>' \
       'int main() { return XI_OK == 0 ? 0 : 1; }' \
       > /tmp/verify_ximea.cpp; \
     c++ -std=c++17 /tmp/verify_ximea.cpp \

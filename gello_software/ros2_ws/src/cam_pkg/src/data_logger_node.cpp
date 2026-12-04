@@ -1,192 +1,303 @@
 #include <rclcpp/rclcpp.hpp>
+
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/twist_stamped.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
-#include <geometry_msgs/msg/pose_stamped.hpp>
-#include <geometry_msgs/msg/twist_stamped.hpp>
+
 #include <cv_bridge/cv_bridge.h>
 #include <opencv2/opencv.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
 #include "cam_pkg/msg/synchronized_images.hpp"
 
+namespace fs = std::filesystem;
 
-namespace fs=std::filesystem;
-struct S{
-	rclcpp::Time t;
-	std::vector<double>v;
+namespace cam_pkg
+{
+namespace
+{
+constexpr std::size_t DOF = 6;
+
+struct TimedSample
+{
+  rclcpp::Time stamp;
+  std::vector<double> values;
 };
+}  // namespace
 
-class Logger:public rclcpp::Node{
+class DataLoggerNode : public rclcpp::Node
+{
 public:
+  DataLoggerNode()
+  : Node("data_logger_node")
+  {
+    output_root_ = declare_parameter<std::string>("output_root", "/gello/datasets");
+    episode_name_ = declare_parameter<std::string>("episode_name", "episode_000000");
+    maximum_state_age_sec_ = declare_parameter<double>("max_state_age_sec", 0.050);
+    jpeg_quality_ = declare_parameter<int>("jpeg_quality", 95);
+    flush_every_n_frames_ = declare_parameter<int>("flush_every_n_frames", 30);
+    maximum_buffer_samples_ = declare_parameter<int>("maximum_buffer_samples", 2000);
 
-//constructor
-Logger():Node("data_logger_node"){
-	root_=declare_parameter<std::string>("output_root","/gello/datasets");
-	episode_=declare_parameter<std::string>("episode_name","episode_000000");
-	age_=declare_parameter<double>("max_state_age_sec",.05);
-	quality_=declare_parameter<int>("jpeg_quality",95);
-	flush_=declare_parameter<int>("flush_every_n_frames",30);
-	
-	dir_=fs::path(root_)/episode_;
-	fs::create_directories(dir_/"images"/"image1");
-	fs::create_directories(dir_/"images"/"image2");
-	csv_.open(dir_/"data.csv");
-	if (!csv_)
-		throw std::runtime_error("Cannot create data.csv");
-	header();
-	auto q=rclcpp::SensorDataQoS().keep_last(1000);
+    if (maximum_state_age_sec_ <= 0.0 || jpeg_quality_ < 1 || jpeg_quality_ > 100 ||
+      flush_every_n_frames_ < 1 || maximum_buffer_samples_ < 2)
+    {
+      throw std::invalid_argument("Invalid data logger parameter");
+    }
 
-	//subscriber
-	pair_=create_subscription<cam_pkg::msg::SynchronizedImages>(
-		"/camera/synchronized_images",rclcpp::QoS(120).reliable(),[this](auto m){pair(m);}
-	);
-	//propioception
-	qg_=create_subscription<std_msgs::msg::Float64MultiArray>(
-		"/q_gello",q,[this](auto m){push(qgs_,m->data,now());}
-	);
-	gr_=create_subscription<std_msgs::msg::Float64>(
-		"/gripper_gello",q,[this](auto m){push(grs_,{m->data},now());}
-	);
-	qr_=create_subscription<sensor_msgs::msg::JointState>(
-		"/q_robot",q,[this](auto m){push(qrs_,m->position,rclcpp::Time(m->header.stamp));}
-	);
-	pose_=create_subscription<geometry_msgs::msg::PoseStamped>(
-		"/robot_ee_pose",q,
-		[this](auto m){push(ps_,{
-			m->pose.position.x,m->pose.position.y,m->pose.position.z,
-			m->pose.orientation.x,m->pose.orientation.y,m->pose.orientation.z,m->pose.orientation.w},
-			rclcpp::Time(m->header.stamp));
-		}
-	);
-	twist_=create_subscription<geometry_msgs::msg::TwistStamped>(
-		"/robot_ee_twist",q,
-		[this](auto m){push(ts_,{
-			m->twist.linear.x,m->twist.linear.y,m->twist.linear.z,
-			m->twist.angular.x,m->twist.angular.y,m->twist.angular.z},
-			rclcpp::Time(m->header.stamp));
-		}
-	);
-	//force/torque
-	ft_=create_subscription<std_msgs::msg::Float64MultiArray>("/ur_ft",q,
-		[this](auto m){push(fts_,m->data,now());});
-}
+    episode_directory_ = fs::path(output_root_) / episode_name_;
+    image1_directory_ = episode_directory_ / "images" / "image1";
+    image2_directory_ = episode_directory_ / "images" / "image2";
+    if (fs::exists(episode_directory_ / "data.csv")) {
+      throw std::runtime_error("Episode already exists: " + episode_directory_.string());
+    }
+    fs::create_directories(image1_directory_);
+    fs::create_directories(image2_directory_);
 
-//destructor
-~Logger(){
-	if (csv_){
-		csv_.flush();
-		csv_.close();
-	}
-	std::ofstream f(dir_/"metadata.json");
-	f<<"{\n  \"frames\": "<<count_<<",\n  \"time_origin\": \"first synchronized camera pair\"\n}\n";
-}
+    csv_.open(episode_directory_ / "data.csv", std::ios::out);
+    if (!csv_.is_open()) {
+      throw std::runtime_error("Could not create data.csv");
+    }
+    writeHeader();
+
+    const auto sensor_qos = rclcpp::SensorDataQoS().keep_last(1000);
+    pair_subscription_ = create_subscription<cam_pkg::msg::SynchronizedImages>(
+      "/camera/synchronized_images", rclcpp::QoS(120).reliable(),
+      [this](const cam_pkg::msg::SynchronizedImages::SharedPtr message) {
+        pairCallback(message);
+      });
+    gello_subscription_ = create_subscription<std_msgs::msg::Float64MultiArray>(
+      "/q_gello", sensor_qos,
+      [this](const std_msgs::msg::Float64MultiArray::SharedPtr message) {
+        pushSample(gello_samples_, message->data, now());
+      });
+    gripper_subscription_ = create_subscription<std_msgs::msg::Float64>(
+      "/gripper_gello", sensor_qos,
+      [this](const std_msgs::msg::Float64::SharedPtr message) {
+        pushSample(gripper_samples_, {message->data}, now());
+      });
+    robot_subscription_ = create_subscription<sensor_msgs::msg::JointState>(
+      "/q_robot", sensor_qos,
+      [this](const sensor_msgs::msg::JointState::SharedPtr message) {
+        pushSample(robot_samples_, message->position, rclcpp::Time(message->header.stamp));
+      });
+    pose_subscription_ = create_subscription<geometry_msgs::msg::PoseStamped>(
+      "/robot_ee_pose", sensor_qos,
+      [this](const geometry_msgs::msg::PoseStamped::SharedPtr message) {
+        pushSample(pose_samples_, {
+          message->pose.position.x, message->pose.position.y, message->pose.position.z,
+          message->pose.orientation.x, message->pose.orientation.y,
+          message->pose.orientation.z, message->pose.orientation.w},
+          rclcpp::Time(message->header.stamp));
+      });
+    twist_subscription_ = create_subscription<geometry_msgs::msg::TwistStamped>(
+      "/robot_ee_twist", sensor_qos,
+      [this](const geometry_msgs::msg::TwistStamped::SharedPtr message) {
+        pushSample(twist_samples_, {
+          message->twist.linear.x, message->twist.linear.y, message->twist.linear.z,
+          message->twist.angular.x, message->twist.angular.y, message->twist.angular.z},
+          rclcpp::Time(message->header.stamp));
+      });
+    force_subscription_ = create_subscription<std_msgs::msg::Float64MultiArray>(
+      "/ur_ft", sensor_qos,
+      [this](const std_msgs::msg::Float64MultiArray::SharedPtr message) {
+        pushSample(force_samples_, message->data, now());
+      });
+
+    RCLCPP_INFO(get_logger(), "Recording episode to %s", episode_directory_.c_str());
+  }
+
+  ~DataLoggerNode() override
+  {
+    if (csv_.is_open()) {
+      csv_.flush();
+      csv_.close();
+    }
+    writeMetadata();
+  }
 
 private:
-//push timestamp & data at the moment when the image is captured.
-void push(std::deque<S>&q,const std::vector<double>&v,const rclcpp::Time&t){
-	std::lock_guard<std::mutex> l(mu_);
-	q.push_back({t,v});
-	while (q.size()>2000)
-		q.pop_front();
-}
+  void pushSample(
+    std::deque<TimedSample> & queue,
+    const std::vector<double> & values,
+    const rclcpp::Time & stamp)
+  {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    queue.push_back({stamp, values});
+    while (queue.size() > static_cast<std::size_t>(maximum_buffer_samples_)) {
+      queue.pop_front();
+    }
+  }
 
-std::vector<double> near(const std::deque<S>&q,const rclcpp::Time&t,size_t n){
-	std::vector<double>x(n,NAN);
-	if (q.empty())
-		return x;
-	
-	auto i=std::min_element(q.begin(),q.end(),
-		[&](auto&a,auto&b){
-			return std::abs((a.t-t).seconds())<std::abs((b.t-t).seconds());
-		}
-	);
-	
-	if (std::abs((i->t-t).seconds())>age_ || i->v.size()<n)
-		return x;
-	
-	return {i->v.begin(),i->v.begin()+n};
-}
+  std::vector<double> nearestSample(
+    const std::deque<TimedSample> & queue,
+    const rclcpp::Time & target,
+    std::size_t required_size) const
+  {
+    std::vector<double> missing(required_size, std::numeric_limits<double>::quiet_NaN());
+    if (queue.empty()) {
+      return missing;
+    }
+    const auto iterator = std::min_element(
+      queue.begin(), queue.end(),
+      [&target](const TimedSample & left, const TimedSample & right) {
+        return std::abs((left.stamp - target).seconds()) <
+               std::abs((right.stamp - target).seconds());
+      });
+    if (std::abs((iterator->stamp - target).seconds()) > maximum_state_age_sec_ ||
+      iterator->values.size() < required_size)
+    {
+      return missing;
+    }
+    return std::vector<double>(
+      iterator->values.begin(), iterator->values.begin() +
+      static_cast<std::ptrdiff_t>(required_size));
+  }
 
-std::string id(uint64_t n){
-	std::ostringstream o;
-	o<<std::setw(10)<<std::setfill('0')<<n;
-	return o.str();
-}
+  void pairCallback(const cam_pkg::msg::SynchronizedImages::SharedPtr message)
+  {
+    try {
+      std::vector<double> q_gello, gripper, q_robot, pose, twist, wrench;
+      const rclcpp::Time stamp(message->header.stamp);
+      {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        q_gello = nearestSample(gello_samples_, stamp, DOF);
+        gripper = nearestSample(gripper_samples_, stamp, 1);
+        q_robot = nearestSample(robot_samples_, stamp, DOF);
+        pose = nearestSample(pose_samples_, stamp, 7);
+        twist = nearestSample(twist_samples_, stamp, DOF);
+        wrench = nearestSample(force_samples_, stamp, DOF);
+      }
 
-void vec(const std::vector<double>&v){
-	for (double x:v)
-		csv_<<x<<',';
-}
+      if (!started_) {
+        first_stamp_ = stamp;
+        started_ = true;
+      }
 
-void pair(const cam_pkg::msg::SynchronizedImages::SharedPtr&m){
-	std::lock_guard<std::mutex>l(mu_);
-	rclcpp::Time t(m->header.stamp);
-	if (!started_){
-		t0_=t;
-		started_=true;
-	}
-	
-	auto a=near(qgs_,t,6),b=near(grs_,t,1),c=near(qrs_,t,6),d=near(ps_,t,7),e=near(ts_,t,6),f=near(fts_,t,6);
+      const std::string index = paddedIndex(message->frame_index);
+      const bool realsense = message->source == "realsense";
+      const fs::path relative1 = fs::path("images/image1") /
+        (index + (realsense ? ".jpg" : ".png"));
+      const fs::path relative2 = fs::path("images/image2") / (index + ".png");
 
-  	std::string k=id(m->frame_index), ext1=m->source=="realsense"?".jpg":".png", ext2=m->source=="realsense"?".png":".png";
-	fs::path p1=fs::path("images/image1")/(k+ext1), p2=fs::path("images/image2")/(k+ext2);
-  	auto i1=cv_bridge::toCvCopy(m->image1,m->image1.encoding)->image, i2=cv_bridge::toCvCopy(m->image2,m->image2.encoding)->image;
-	std::vector<int> jp={cv::IMWRITE_JPEG_QUALITY,quality_};
-	
-	if (
-		!cv::imwrite((dir_/p1).string(),i1,jp) || 
-		!cv::imwrite((dir_/p2).string(),i2)
-	)
-		throw std::runtime_error("Image write failed");
-  	
-	//write data in csv file.
-	csv_<<std::fixed<<std::setprecision(9)<<(t-t0_).seconds()<<','<<m->frame_index<<','<<t.nanoseconds()<<','<<m->source<<','<<m->image1_name<<','<<m->image2_name<<','<<m->synchronization_error_sec<<',';
-	vec(a); vec(b); vec(c); vec(d); vec(e); vec(f);
-	csv_<<p1.string()<<','<<p2.string()<<'\n';count_++;if(count_%flush_==0)csv_.flush();
-}
+      const cv::Mat image1 = cv_bridge::toCvCopy(
+        message->image1, message->image1.encoding)->image;
+      const cv::Mat image2 = cv_bridge::toCvCopy(
+        message->image2, message->image2.encoding)->image;
+      const std::vector<int> jpeg_parameters = {cv::IMWRITE_JPEG_QUALITY, jpeg_quality_};
 
-//header of csv file
-void header(){
-	csv_<<"time,frame_index,stamp_ns,camera_source,image1_name,image2_name,sync_error_sec,";
-	for (int i=0;i<6;i++)
-		csv_<<"q_gello_"<<i<<',';csv_<<"gripper_gello,";
-	
-	for (int i=0;i<6;i++)
-		csv_<<"q_robot_"<<i<<',';
-	
-	csv_<<"ee_x,ee_y,ee_z,ee_qx,ee_qy,ee_qz,ee_qw,ee_vx,ee_vy,ee_vz,ee_wx,ee_wy,ee_wz,fx,fy,fz,tx,ty,tz,image1_path,image2_path\n";
-}
+      if (!cv::imwrite((episode_directory_ / relative1).string(), image1, jpeg_parameters) ||
+        !cv::imwrite((episode_directory_ / relative2).string(), image2))
+      {
+        throw std::runtime_error("Image write failed for frame " + index);
+      }
 
-//class variables
-std::string root_,episode_;
-fs::path dir_;
-std::ofstream csv_;
-std::mutex mu_;
-double age_;
-int quality_,flush_;
-bool started_{false};
-rclcpp::Time t0_{0,0,RCL_ROS_TIME};
-uint64_t count_{0};
-std::deque<S> qgs_,grs_,qrs_,ps_,ts_,fts_;
+      csv_ << std::fixed << std::setprecision(9)
+           << (stamp - first_stamp_).seconds() << ','
+           << message->frame_index << ',' << stamp.nanoseconds() << ','
+           << message->source << ',' << message->image1_name << ','
+           << message->image2_name << ',' << message->synchronization_error_sec << ',';
+      writeVector(q_gello); writeVector(gripper); writeVector(q_robot);
+      writeVector(pose); writeVector(twist); writeVector(wrench);
+      csv_ << relative1.string() << ',' << relative2.string() << '\n';
 
-//subscriber
-rclcpp::Subscription<cam_pkg::msg::SynchronizedImages>::SharedPtr pair_;
-rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr qg_,ft_;
-rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr gr_;
-rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr qr_;
-rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_;
-rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr twist_;
+      ++frame_count_;
+      if (frame_count_ % static_cast<std::uint64_t>(flush_every_n_frames_) == 0) {
+        csv_.flush();
+      }
+    } catch (const std::exception & exception) {
+      RCLCPP_FATAL(get_logger(), "Data logging failed: %s", exception.what());
+      rclcpp::shutdown();
+    }
+  }
 
-};//data logger class
+  void writeVector(const std::vector<double> & values)
+  {
+    for (const double value : values) {
+      csv_ << value << ',';
+    }
+  }
 
-int main(int argc,char**argv){
-	rclcpp::init(argc,argv);
-	rclcpp::spin(std::make_shared<Logger>());
-	rclcpp::shutdown();
+  std::string paddedIndex(std::uint64_t index) const
+  {
+    std::ostringstream stream;
+    stream << std::setw(10) << std::setfill('0') << index;
+    return stream.str();
+  }
+
+  void writeHeader()
+  {
+    csv_ << "time,frame_index,stamp_ns,camera_source,image1_name,image2_name,sync_error_sec,";
+    for (std::size_t index = 0; index < DOF; ++index) {
+      csv_ << "q_gello_" << index << ',';
+    }
+    csv_ << "gripper_gello,";
+    for (std::size_t index = 0; index < DOF; ++index) {
+      csv_ << "q_robot_" << index << ',';
+    }
+    csv_ << "ee_x,ee_y,ee_z,ee_qx,ee_qy,ee_qz,ee_qw,"
+         << "ee_vx,ee_vy,ee_vz,ee_wx,ee_wy,ee_wz,"
+         << "fx,fy,fz,tx,ty,tz,image1_path,image2_path\n";
+  }
+
+  void writeMetadata() const
+  {
+    if (episode_directory_.empty()) {
+      return;
+    }
+    std::ofstream metadata(episode_directory_ / "metadata.json");
+    if (metadata.is_open()) {
+      metadata << "{\n"
+               << "  \"frames\": " << frame_count_ << ",\n"
+               << "  \"time_origin\": \"first synchronized camera pair\",\n"
+               << "  \"pose_format\": \"xyz+quaternion_xyzw\",\n"
+               << "  \"twist_format\": \"linear_xyz+angular_xyz\"\n"
+               << "}\n";
+    }
+  }
+
+  std::string output_root_;
+  std::string episode_name_;
+  fs::path episode_directory_, image1_directory_, image2_directory_;
+  double maximum_state_age_sec_{0.05};
+  int jpeg_quality_{95}, flush_every_n_frames_{30}, maximum_buffer_samples_{2000};
+  std::ofstream csv_;
+  std::mutex data_mutex_;
+  bool started_{false};
+  rclcpp::Time first_stamp_{0, 0, RCL_ROS_TIME};
+  std::uint64_t frame_count_{0};
+  std::deque<TimedSample> gello_samples_, gripper_samples_, robot_samples_;
+  std::deque<TimedSample> pose_samples_, twist_samples_, force_samples_;
+  rclcpp::Subscription<cam_pkg::msg::SynchronizedImages>::SharedPtr pair_subscription_;
+  rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr gello_subscription_;
+  rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr gripper_subscription_;
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr robot_subscription_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_subscription_;
+  rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr twist_subscription_;
+  rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr force_subscription_;
+};
+}  // namespace cam_pkg
+
+int main(int argc, char ** argv)
+{
+  rclcpp::init(argc, argv);
+  rclcpp::spin(std::make_shared<cam_pkg::DataLoggerNode>());
+  rclcpp::shutdown();
+  return 0;
 }
