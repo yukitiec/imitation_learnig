@@ -508,6 +508,413 @@ source install/setup.bash
 		- I don't want you to loose any of images and other obtained data at the moment when the image is obtained.
 		- reference `data_logger_node.cpp`
 
+#### Logged data
+```text
+time
+frame_index
+stamp_ns
+camera_source
+image1_name
+image2_name
+sync_error_sec
+
+q_gello[6]
+gripper_gello[1]
+q_robot[6]
+
+robot_ee_pose[7]
+robot_ee_twist[6]
+ur_ft[6]
+
+image1_path
+image2_path
+```
+- pose: 	[x, y, z, qx, qy, qz, qw]
+- twist: 	[vx, vy, vz, wx, wy, wz]
+- force/torque: [fx, fy, fz, tx, ty, tz]
+- time : first camera pair defines 0.
+	- time = current_pair_timestamp - first_pair_timestamp
+
+- Dataset directories
+- XIMEA version
+```text
+episode_000001/
+├── data.csv
+├── metadata.json
+├── dashboard.mp4
+└── images/
+    ├── image1/             # XIMEA left
+    │   ├── 0000000000.png
+    │   └── ...
+    └── image2/             # XIMEA right
+        ├── 0000000000.png
+        └── ...
+```
+- RealSense version
+```text
+episode_000002/
+├── data.csv
+├── metadata.json
+├── dashboard.mp4
+└── images/
+    ├── image1/             # RGB
+    │   ├── 0000000000.jpg
+    │   └── ...
+    └── image2/             # depth
+        ├── 0000000000.png
+        └── ...
+```
+
+#### Detail structure within cam_pkg
+```text
+cam_pkg/
+├── CMakeLists.txt (done)
+├── package.xml (done)
+│
+├── msg/ (done)
+│   └── SynchronizedImages.msg
+│
+├── include/
+│   └── cam_pkg/ (done)
+│       └── cam_publish_node.h
+│
+├── src/
+│   ├── cam_publish_node.cpp (done)
+│   ├── data_logger_node.cpp (done)
+│   └── display_node.cpp (done)
+│
+├── config/
+│   └── data_collection.yaml (done)
+│
+├── launch/
+│   └── data_collection.launch.py (done)
+│
+└── scripts/
+    └── validate_episode.py (done)
+```
+
+#### Procedure
+##### Camera selection
+`cam_pkg/config/data_collection.yaml`
+- In ximea camera, **two cameras** are necessary.
+	- `image1_name` = `left`
+	- `image2_name` = `right`
+```yaml
+cam_publish_node:
+  ros__parameters:
+    camera_mode: "ximea"
+```
+- In RealSense
+	- RGB and depth are enabled;
+	- the RGB and depth streams become one paired dataset sample.
+	- `image1_name` = `rgb`
+	- `image2_name` = `depth`
+
+```yaml
+cam_publish_node:
+  ros__parameters:
+    camera_mode: "realsense"
+```
+
+###### TODO before each episode
+- Change both episode paths before each demonstration in `cam_pkg/config/data_collection.yaml`
+```yaml
+episode_name: "episode_000001"
+dashboard_video: "/gello/datasets/episode_000001/dashboard.mp4"
+```
+- start
+```bash
+cd ~/batting_ws && ./start_gello_tmux.sh
+## check connection with UR5e
+## RPLACE IP ADDRESS with YOUR OWN.
+ping -c 3 192.168.58.1
+
+# terminal 1 : run UR controller
+ros2 run ur_pkg ur_driver_node \
+  --ros-args \
+  --params-file \
+  /gello/ros2_ws/src/ur_pkg/config/ur_driver_gello.yaml
+
+#terminal 2 : run gello controller
+ros2 launch gello_ros2 gello_step1.launch.py \
+  use_simulation:=false
+
+#terminal 3 : run UR safety controller for emergency
+ros2 run ur_pkg gello_ur_safety_controller \
+  --ros-args \
+  --params-file \
+  /gello/ros2_ws/src/ur_pkg/config/gello_ur_safety.yaml
+
+#terminal 4 : start gello-based ur controller if alignment is precise enough
+# Reset if required
+ros2 service call /gello/reset_stop \
+  std_srvs/srv/Trigger \
+  "{}"
+
+# Arm
+ros2 service call /gello/arm \
+  std_srvs/srv/SetBool \
+  "{data: true}"
+
+# Disarm
+ros2 service call /gello/arm \
+  std_srvs/srv/SetBool \
+  "{data: false}"
+
+#terminal 5 : Dashboard, image capturing, logging
+ros2 launch cam_pkg data_collection.launch.py
+
+# if rebuild is necessary
+cd /gello/ros2_ws && source /opt/ros/humble/setup.bash
+colcon build --symlink-install --event-handlers console_direct+ 
+source install/setup.bash
+```
+- **End an episode**
+- Disarm teleoperation in Terminal 4.
+- Stop Terminal 5 with Ctrl+C.
+- Wait until the dashboard video and CSV close.
+- Inspect the episode.
+```bash
+python3 \
+  /gello/ros2_ws/src/cam_pkg/scripts/validate_episode.py \
+  /gello/datasets/episode_000001
+#{
+#  "episode": "/gello/datasets/episode_000001",
+#  "frames": 1800,
+#  "source": "ximea",
+#  "valid": true
+#}
+
+# Check the count of csv samples, image 1 and image 2
+awk 'END {print NR - 1}' \
+  /gello/datasets/episode_000001/data.csv
+find \
+  /gello/datasets/episode_000001/images/image1 \
+  -type f \
+  | wc -l
+find \
+  /gello/datasets/episode_000001/images/image2 \
+  -type f \
+  | wc -l
+
+# check missing robot data
+grep -i nan \
+  /gello/datasets/episode_000001/data.csv \
+  | head
+```
+- Assign a new episode name before restarting.
+
+###### ACT and Hugging Face Preparation
+For ximea mode
+```text
+observation.images.left
+observation.images.right
+```
+For RealSense mode
+```text
+observation.images.rgb
+observation.images.depth
+```
+
+- state
+```text
+observation.state:
+    q_robot[6]
+    gripper state[1]
+
+action:
+    q_gello[6]
+    gripper_gello[1]
+```
+- additional observations
+```text
+ee_pose[7]
+ee_twist[6]
+ft[6]
+```
+
+#### Setup
+- build docker image
+```bash
+cd ~/batting_ws/gello_software
+
+chmod +x \
+  scripts/launch.py \
+  scripts/container_entrypoint.sh
+
+docker build \
+  --progress=plain \
+  -t gello:latest \
+  .
+
+#verify the image
+docker image inspect gello:latest \
+  --format '{{json .Config.Entrypoint}}'
+
+#Expected: ["/usr/local/bin/gello-container-entrypoint"]
+
+# device check
+# GELLO serial device
+ls -l /dev/serial/by-id
+# usb camera
+lsusb
+# docker gpu access
+nvidia-smi
+docker run --rm \
+  --runtime=nvidia \
+  nvidia/cuda:11.8.0-base-ubuntu22.04 \
+  nvidia-smi
+
+# x11
+echo "${XAUTHORITY:-$HOME/.Xauthority}"
+# if not permitted
+xhost +si:localuser:root
+
+# launch the container
+cd ~/batting_ws && ./start_gello_tmux.sh
+# or for building
+cd ~/batting_ws && ./run_gello.sh
+```
+
+- Post-build verification 
+- **XIMEA**
+```bash
+test -f /opt/XIMEA/include/xiApi.h
+test -f /usr/lib/libm3api.so
+
+test -f \
+  /opt/XIMEA/samples/_libs/xiAPIplusOpenCV/xiApiPlusOcv.hpp
+
+test -f \
+  /opt/XIMEA/samples/_libs/xiAPIplusOpenCV/xiApiPlusOcv.cpp
+
+# check dynamic linkage
+ldconfig -p | grep m3api
+```
+- **RealSense**
+```bash
+source /opt/ros/humble/setup.bash
+
+ros2 pkg prefix realsense2_camera
+ros2 pkg prefix realsense2_description
+
+#check hardware
+rs-enumerate-devices
+```
+
+- **OpenCV**
+```sh
+pkg-config \
+  --modversion \
+  opencv4
+```
+- **YAML**
+```sh
+python3 -c \
+"import yaml; print(yaml.__version__)"
+```
+- UR RTDE
+```sh
+test -f \
+  /usr/local/include/ur_rtde/rtde_control_interface.h
+
+ldconfig -p | grep rtde
+```
+
+- Inside the docker, build ROS workspace
+```bash
+cd /gello/ros2_ws && source /opt/ros/humble/setup.bash
+
+# Clean only the updated camera package first
+rm -rf \
+  build/cam_pkg \
+  install/cam_pkg
+# Resolve dependencies
+rosdep install \
+  --from-paths src \
+  --ignore-src \
+  -r \
+  -y
+# Build
+colcon build \
+  --symlink-install \
+  --packages-select cam_pkg ur_pkg gello_ros2 \
+  --event-handlers console_direct+
+
+# source
+source /gello/ros2_ws/install/setup.bash
+
+# verify
+ros2 pkg prefix cam_pkg
+ros2 interface show \
+  cam_pkg/msg/SynchronizedImages
+```
+
+- **dual XIMEA mode**
+```yaml
+camera_mode: "ximea"
+```
+- launch
+```bash
+ros2 launch cam_pkg data_collection.launch.py
+
+# verify
+ros2 topic hz \
+  /camera/synchronized_images
+
+#chek the realsense was not started
+ros2 node list | grep realsense
+```
+- **RealSense mode**
+```yaml
+camera_mode: "realsense"
+```
+```bash
+ros2 launch cam_pkg data_collection.launch.py
+
+#verify
+ros2 topic hz \
+  /camera/camera/color/image_raw
+
+ros2 topic hz \
+  /camera/camera/depth/image_rect_raw
+
+ros2 topic hz \
+  /camera/synchronized_images
+```
+
+
+
+#### XIMEA mode
+```text
+XIMEA leader ─────┐
+                  ├── hardware-synchronized capture
+XIMEA follower ───┘
+                          │
+                          ▼
+            /camera/synchronized_images
+          image1 = left, image2 = right
+                          │
+                ┌─────────┴─────────┐
+                ▼                   ▼
+        data_logger_node      display_node
+```
+
+#### ReaslSense mode
+
+```text
+RealSense RGB ────┐
+                  ├── RGB-depth pairing
+RealSense depth ──┘
+                          │
+                          ▼
+            /camera/synchronized_images
+          image1 = rgb, image2 = depth
+                          │
+                ┌─────────┴─────────┐
+                ▼                   ▼
+        data_logger_node      display_node
+```
 
 #### File Structure
 ```text
@@ -592,8 +999,8 @@ ros2_ws/
 │       ├── launch/
 │       │   ├── data_collection.launch.py (proper name and necessary launch file)
 │       │
-│       ├── package.xml
-│       └── CMakeLists.txt (Need to revise torch settings in DockerFile.)
+│       ├── package.xml (done)
+│       └── CMakeLists.txt (done)
 │
 └── install/
 ```

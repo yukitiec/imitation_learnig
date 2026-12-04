@@ -86,11 +86,11 @@ RUN curl -fsSL \
     https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
     -o /usr/share/keyrings/ros-archive-keyring.gpg && \
     echo \
-    "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu $(. /etc/os-release && echo "${UBUNTU_CODENAME}") main" \
+    "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu $(. /etc/os-release && echo \"${UBUNTU_CODENAME}\") main" \
     > /etc/apt/sources.list.d/ros2.list
 
 # =============================================================================
-# ROS 2 packages, camera transport, synchronization, and RealSense wrapper
+# ROS 2 Humble, image pipeline, synchronization, and RealSense wrapper
 # =============================================================================
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -172,10 +172,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # =============================================================================
 # XIMEA xiAPI userspace SDK
-#
-# The container needs libm3api, xiAPI headers, and xiAPIplusOpenCV sources.
-# USB device access and udev behavior are supplied at runtime by the host and
-# the --privileged /dev/bus/usb mapping.
 # =============================================================================
 
 RUN set -eux; \
@@ -208,9 +204,7 @@ RUN set -eux; \
 # =============================================================================
 
 RUN set -eux; \
-    git clone --recursive \
-      https://gitlab.com/sdurobotics/ur_rtde.git \
-      /tmp/ur_rtde; \
+    git clone --recursive https://gitlab.com/sdurobotics/ur_rtde.git /tmp/ur_rtde; \
     cd /tmp/ur_rtde; \
     git checkout "${UR_RTDE_REF}"; \
     git submodule update --init --recursive; \
@@ -252,16 +246,13 @@ RUN set -eux; \
       'int main() { return XI_OK == 0 ? 0 : 1; }' \
       > /tmp/verify_ximea.cpp; \
     c++ -std=c++17 /tmp/verify_ximea.cpp \
-      -I/opt/XIMEA/include \
-      -L/usr/lib -lm3api \
+      -I/opt/XIMEA/include -L/usr/lib -lm3api \
       -o /tmp/verify_ximea; \
     /tmp/verify_ximea; \
     rm -f /tmp/verify_ximea.cpp /tmp/verify_ximea
 
 # =============================================================================
-# Python packaging tools
-#
-# Pin setuptools for compatibility with ROS 2 Humble ament_python/colcon.
+# Python packaging and GELLO dependencies
 # =============================================================================
 
 RUN python3 -m pip install --no-cache-dir --upgrade \
@@ -269,61 +260,45 @@ RUN python3 -m pip install --no-cache-dir --upgrade \
     "setuptools==68.2.2" \
     wheel
 
-# =============================================================================
-# GELLO Python dependencies
-# =============================================================================
-
 COPY requirements.txt /tmp/gello-requirements.txt
-
 RUN python3 -m pip install --no-cache-dir \
     -r /tmp/gello-requirements.txt && \
     rm -f /tmp/gello-requirements.txt
 
-# =============================================================================
-# GELLO source and editable Python installation
-#
-# At runtime /gello may be replaced by a bind mount. The launch command should
-# still run `python3 -m pip install -e /gello` after mounting, as already used
-# by scripts/launch.py, so the editable metadata points to the mounted source.
-# =============================================================================
-
+# Keep the immutable image usable without a bind mount. At normal runtime,
+# scripts/launch.py mounts the host checkout at /gello and refreshes the
+# editable installation against that mounted source.
 COPY . /gello
-
 RUN python3 -m pip install --no-cache-dir -e /gello
 
-# =============================================================================
-# DynamixelSDK Python package
-# =============================================================================
-
 COPY third_party/DynamixelSDK/python /opt/DynamixelSDK/python
-
 RUN python3 -m pip install --no-cache-dir /opt/DynamixelSDK/python
 
 # =============================================================================
-# Runtime directories and shell initialization
+# Runtime bootstrap
 # =============================================================================
 
-RUN mkdir -p /gello/datasets && \
-    printf '%s\n' \
-      '' \
-      '# ROS 2 Humble' \
-      'source /opt/ros/humble/setup.bash' \
-      '' \
-      '# GELLO ROS 2 workspace, if already built' \
-      'if [ -f /gello/ros2_ws/install/setup.bash ]; then' \
-      '  source /gello/ros2_ws/install/setup.bash' \
-      'fi' \
-      '' \
-      '# GELLO Python source' \
-      'export PYTHONPATH="/gello:/gello/third_party/oculus_reader:${PYTHONPATH:-}"' \
-      '' \
-      '# Local CMake libraries, including ur_rtde' \
-      'export CMAKE_PREFIX_PATH="/usr/local:${CMAKE_PREFIX_PATH:-}"' \
-      'export LD_LIBRARY_PATH="/usr/local/lib:/usr/local/lib/x86_64-linux-gnu:/usr/lib:${LD_LIBRARY_PATH:-}"' \
-      >> /root/.bashrc
+COPY scripts/container_entrypoint.sh /usr/local/bin/gello-container-entrypoint
+RUN chmod 0755 /usr/local/bin/gello-container-entrypoint && \
+    mkdir -p /gello/datasets
+
+RUN printf '%s\n' \
+    '' \
+    '# ROS 2 Humble' \
+    'source /opt/ros/humble/setup.bash' \
+    '' \
+    '# GELLO workspace, if built' \
+    'if [ -f /gello/ros2_ws/install/setup.bash ]; then' \
+    '  source /gello/ros2_ws/install/setup.bash' \
+    'fi' \
+    '' \
+    'export PYTHONPATH="/gello:/gello/third_party/oculus_reader:${PYTHONPATH:-}"' \
+    'export CMAKE_PREFIX_PATH="/usr/local:${CMAKE_PREFIX_PATH:-}"' \
+    'export LD_LIBRARY_PATH="/usr/local/lib:/usr/local/lib/x86_64-linux-gnu:/usr/lib:${LD_LIBRARY_PATH:-}"' \
+    >> /root/.bashrc
 
 # =============================================================================
-# Build-time verification of ROS camera packages and Python launch dependency
+# Build-time verification
 # =============================================================================
 
 RUN bash -lc 'source /opt/ros/humble/setup.bash && \
@@ -332,9 +307,6 @@ RUN bash -lc 'source /opt/ros/humble/setup.bash && \
     ros2 pkg prefix realsense2_camera && \
     python3 -c "import yaml; print(\"PyYAML OK\")"'
 
-# =============================================================================
-# Runtime defaults
-# =============================================================================
-
 WORKDIR /gello
-CMD ["/bin/bash"]
+ENTRYPOINT ["/usr/local/bin/gello-container-entrypoint"]
+CMD ["bash"]
