@@ -7,6 +7,7 @@
 # large files
 *.png
 *.gif
+*.mp4
 
 # mac
 *.DS_Store
@@ -47,9 +48,10 @@ third_party/i2rt/
 *.dsv
 *.cmake
 *.stamp
-*.mp4
 *.json
 *.csv
 
 external/
+.cache/
+datasets/
 

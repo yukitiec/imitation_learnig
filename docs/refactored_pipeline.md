@@ -143,7 +143,7 @@ CUDA 11.8 wheels
 - I will start from **Phase 0** to **Phase 7** one by one.
 
 **Phase 0**
-- Step 0 Docker image creation.
+- (DONE) Step 0 Docker image creation.
 `Dockerfile` 
 `.docker_ignore` 
 `scripts/container_entrypoint.sh` 
@@ -343,8 +343,6 @@ $$
 \sigma_i = \sqrt{ \frac{1}{M-1} \sum_m \left( \dot q_i^{(m)}-\mu_i \right)^2 }
 $$
 - Start with cautionus uncertainty of $σ_i > 0.03 rad/s$.
-
-
 
 **Phase 3**
 - Step 5  Deploy ACT in ROS 2 with the robot physically disabled
@@ -735,6 +733,547 @@ colcon build \
 #source
 source /workspace/install/setup.bash
 ```
+
+## Phase 1 & 2
+- Step 1  Freeze and validate raw demonstrations
+	- Expected LeRobot Datasets
+- Step 2  Convert raw episodes to LeRobotDataset
+- Step 3  Train ACT
+- image will be downsampled from 1024-by-1024 to 512-by-512.
+	- or maybe adjusted to 
+	- Common capture sizes: 640×480 is a standard baseline across RGB cameras for overhead and workspace views, while some setups use 360×640 across dual overhead and wrist/gripper feeds
+- Step 4  Evaluate ACT offline
+
+### Setup
+#### Place raw episodes
+```text
+~/imitation_ws/datasets/raw/
+├── episode_000001/
+│   ├── data.csv
+│   ├── metadata.json
+│   ├── dashboard.mp4
+│   └── images/
+│       ├── image1/
+│       └── image2/
+├── episode_000002/
+└── ...
+```
+```text
+mkdir -p \
+  ~/imitation_ws/datasets/raw
+
+cp -r \
+  /path/to/episode_000001 \
+  ~/imitation_ws/datasets/raw/
+```
+#### Procedure to build
+```bash
+# build act_pkg
+# For training
+python3 scripts/launch.py training -- \
+  python3 -c \
+  "import act_pkg; print(act_pkg.__file__)"
+# expected : /workspace/src/act_pkg/act_pkg/__init__.py
+cd ~/imitation_ws && python3 scripts/launch.py training
+# expected output:
+# Workspace: /home/<usr>/imitation_ws
+# Mode: training
+# Image: imitation-training:latest
+# Container: imitation_training_yuki
+# GPU: enabled
+
+# CPU version
+cd ~/imitation_ws && python3 scripts/launch.py \
+  training \
+  --no-gpu
+
+# For runtime
+python3 scripts/launch.py runtime
+cd /workspace && set +u && source /opt/ros/humble/setup.bash && set -u
+colcon build \
+  --symlink-install \
+  --packages-select act_pkg
+```
+
+##### 1.1 Validate raw demonstrations
+- `act_pkg/act_pkg/dataset_converter.py`
+- The converter validates each episode before creating the LeRobot dataset.
+	- data.csv exists and is not empty;
+	- all required columns exist;
+	- first elapsed time is approximately zero;
+	- elapsed time is strictly increasing;
+	- frame indices are contiguous from zero;
+	- both image files exist for every row;
+	- at least three samples exist;
+	- timestamps are finite;
+	- no nonpositive interval is accepted;
+	- output is not overwritten unless explicitly enabled.
+- Each converted episode report includes:
+	- frame count
+	- median measured frame rate
+	- maximum frame gap
+	- velocity-clipping fraction
+	- SHA-256 of data.csv
+
+- Run Validation
+```bash
+# convert both training and validation
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  act_runner convert \
+  --config \
+  /workspace/src/act_pkg/config/dataset.yaml \
+  --split all
+# This produces
+#datasets/lerobot/
+#├── ur5e_batting_ximea_train/
+#│   └── conversion_report.json
+#│
+#├── ur5e_batting_ximea_validation/
+#│   └── conversion_report.json
+#│
+#└── conversion_summary.json
+# convert only training
+python3 scripts/launch.py training -- \
+  act_runner convert \
+  --config \
+  /workspace/src/act_pkg/config/dataset.yaml \
+  --split train
+#convert only validation
+python3 scripts/launch.py training -- \
+  act_runner convert \
+  --config \
+  /workspace/src/act_pkg/config/dataset.yaml \
+  --split validation
+
+# Verify the split outputs
+# train
+python3 scripts/launch.py training -- \
+  python3 -m json.tool \
+  /workspace/datasets/lerobot/ur5e_batting_ximea_train/conversion_report.json
+# validation
+python3 scripts/launch.py training -- \
+  python3 -m json.tool \
+  /workspace/datasets/lerobot/ur5e_batting_ximea_validation/conversion_report.json
+# summary
+python3 scripts/launch.py training -- \
+  python3 -m json.tool \
+  /workspace/datasets/lerobot/conversion_summary.json
+```
+
+##### 1.2 Inspect the converted dataset
+- Expected output of 1.1
+```text
+datasets/lerobot/
+├── ur5e_batting_ximea_train/
+│   └── conversion_report.json
+│
+├── ur5e_batting_ximea_validation/
+│   └── conversion_report.json
+│
+└── conversion_summary.json
+```
+```bash
+python3 scripts/launch.py training -- \
+  python3 -m json.tool \
+  /workspace/datasets/lerobot/ur5e_batting_ximea/conversion_report.json
+
+# Example
+{
+  "repo_id": "local/ur5e_batting_ximea",
+  "source_action": "centered finite difference of q_robot with wrapped angles",
+  "episodes": [
+    {
+      "name": "episode_000001",
+      "frames": 1800,
+      "measured_fps": 59.9,
+      "max_gap_sec": 0.021,
+      "clipped_fraction": 0.002
+    }
+  ]
+}
+# Investigate the episode if
+# measured_fps < 55 Hz
+# max_gap_sec > 0.05 s
+# clipped_fraction > 0.05
+```
+
+####### Train/validation split
+- 20 to 30 demonstrations for pipeline development
+- 50 to 100 for an initial physical baseline
+- Split by episode, not by frame.
+- 80% for training, 20% for validation
+
+- For 5 ensemble models, keep the same train/validation episode split and change only
+- **model initialization seed**
+- **data shuffling seed**
+
+- The current converter combines all episodes into one local 
+- LeRobot dataset. Depending on your pinned LeRobot version,
+- use its episode-aware splitting tools or create separate converted roots:
+```text
+datasets/lerobot/ur5e_batting_train
+datasets/lerobot/ur5e_batting_validation
+```
+
+##### Step 2.3 : ACT training
+- call LeRobot's training wrapper
+```text
+lerobot-train
+```
+- manages the **policy, dataset, optimizer, checkpoints, and policy configuration**. 
+- Current LeRobot documentation uses this CLI-based training pattern.
+
+- Check available CLI options
+```bash
+python3 scripts/launch.py training -- \
+  lerobot-train \
+  --help
+## Expected flags
+dataset.repo_id
+dataset.root
+policy.type
+policy.chunk_size
+policy.n_action_steps
+batch_size
+steps
+log_freq
+save_freq
+output_dir
+job_name
+seed
+device
+```
+- Run training
+```bash
+# run training
+# dry run
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  act_runner train \
+  --config \
+  /workspace/src/act_pkg/config/train_act.yaml \
+  --dry-run
+## expected output
+## --dataset.repo_id=local/ur5e_batting_ximea_train
+## --dataset.root=/workspace/datasets/lerobot/ur5e_batting_ximea_train
+
+# inspect the output
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  python3 -m json.tool \
+  /workspace/outputs/act/batting_v1/seed_0/training_manifest.json
+## {
+##  "training_dataset_repo_id": "local/ur5e_batting_ximea_train",
+##  "training_dataset_root": "/workspace/datasets/lerobot/ur5e_batting_ximea_train"
+## }
+
+# normal running.
+# When training fail, remove the failed output
+# rm -rf \
+#  ~/imitation_ws/outputs/act/batting_v1/seed_1
+# override the seed.
+# if overwrite the json file
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  act_runner train \
+  --config \
+  /workspace/src/act_pkg/config/train_act.yaml \
+  --seed 2 \
+  --overwrite
+
+# Not overwrite the existing file
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  act_runner train \
+  --config \
+  /workspace/src/act_pkg/config/train_act.yaml \
+  --seed 2 
+
+## Check GPU usage on host machine
+watch -n 1 nvidia-smi
+# batch_size: 16
+# steps: 100000
+```
+- Train the three-model ensemble
+```text
+# Seeds
+0, 1, 2
+```
+- Command
+```bash
+for seed in 0 1 2
+do
+  python3 scripts/launch.py training -- \
+    act_runner train \
+    --config \
+    /workspace/src/act_pkg/config/train_act.yaml \
+    --seed "${seed}"
+done
+# Expected outputs
+outputs/act/batting_v1/
+├── seed_0/
+├── seed_1/
+├── seed_2/
+```
+- Check training stats in wandb
+```bash
+
+# Authentication
+python3 scripts/launch.py training -- \
+  python3 - <<'PY'
+import os
+import wandb
+
+print("W&B version:", wandb.__version__)
+print("WANDB_MODE:", os.environ.get("WANDB_MODE", "online"))
+print("WANDB_PROJECT:", os.environ.get("WANDB_PROJECT"))
+print("WANDB_ENTITY:", os.environ.get("WANDB_ENTITY"))
+print("API key provided:", bool(os.environ.get("WANDB_API_KEY")))
+PY
+
+# Inspect the W&B log
+grep -R -E \
+  'View run at|View project at|wandb.ai|project|entity' \
+  ~/imitation_ws/outputs/act/batting_v1/seed_2/wandb \
+  --exclude='*.wandb' \
+  2>/dev/null
+
+# Links are usually shown at the tail
+# look for View run at: https://wandb.ai/<entity>/<project>/runs/wz5ue2j0
+# The URL printed by W&B is the easiest way to open the training dashboard.
+
+# If the logs containe no url, inspect the run metadata
+find \
+  ~/imitation_ws/outputs/act/batting_v1/seed_2/wandb \
+  -type f \
+  \( \
+    -name 'wandb-metadata.json' \
+    -o \
+    -name 'wandb-summary.json' \
+    -o \
+    -name 'config.yaml' \
+  \) \
+  -print
+
+# web W&B dashboard
+# open https://wandb.ai/
+# find the run with ID. ex_) wz5ue2j0
+```
+
+##### Step 2.4 : Offline Evaluation
+- Change the checkpoints in `act_pkg/config/evaluate_act.yaml`
+```bash
+# Change the path to the pretrained model
+cd ~/imitation_ws && \
+python3 scripts/launch.py training -- \
+  act_runner evaluate \
+  --config \
+  /workspace/src/act_pkg/config/evaluate_act.yaml
+
+# Output
+# outputs/act/batting_v1/evaluation.json
+# outputs/act/batting_v1/reconstruction_plots/*.png
+find \
+  ~/imitation_ws/outputs/act/batting_v1/seed_2/wandb \
+  -type f \
+  -maxdepth 3 \
+  -print
+```
+
+- Evaluation metrics
+- **Per-joint MAE**
+$$
+\mathrm{MAE}_{i} = \frac{1}{N} \sum_t \left| \hat{\dot q}_{t,i} - \dot q_{t,i} \right|
+$$
+​​
+- **Per-joint RMSE**
+$$
+\mathrm{RMSE}_i = \sqrt{ \frac{1}{N} \sum_t \left( \hat{\dot q}_{t,i}-\dot q_{t,i} \right)^2 }​
+$$
+
+- **Maximum predicted velocity**
+```text
+maximum_abs_predicted_velocity
+```
+- **Velocity-limit violation fraction**
+```text
+Velocity-limit violation fraction
+```
+- **Acceleration-limit violation fraction**
+$$
+\ddot{q}_{t} = f_{\mathrm{dataset}\left( \dot{q}_{t} - \dot{q}_{t-1} \right)}
+$$
+
+- **Mean inference latency**
+```text
+Mean inference latency
+```
+- **Ensemble Uncertainty**
+```text
+per_joint_ensemble_std_mean
+uncertainty_threshold_exceedance_fraction
+```
+$$
+\mu_i = \frac{1}{M} \sum_m \dot q_i^{(m)}
+$$
+$$
+​\sigma_i = \sqrt{ \frac{1}{M-1} \sum_m \left( \dot q_i^{(m)}-\mu_i \right)^2 }
+$$
+
+- **Important limitation in the current evaluator**
+- The evaluator resets each ACT policy before each batch and evaluates the immediate action selected from that observation. 
+- This makes per-frame error and ensemble comparison deterministic.
+
+- It does not yet measure:
+	- full action-chunk overlap consistency;
+	- temporal ensembling over overlapping chunks;
+	- episode-aware acceleration across batch boundaries;
+	- closed-loop ball-batting success.
+- Those require either raw chunk access from the pinned ACT 
+- implementation or an offline rollout environment.
+
+- The first version still covers core safety metrics:	
+	- MAE;
+	- RMSE;
+	- maximum velocity;
+	- velocity-limit violations;
+	- acceleration-limit violations;
+	- inference latency;
+	- ensemble output variance.
+
+- Further what i need
+- refactor `act_pkg/act_pkg/evaluate_act.py` to include
+- Example outputs
+```text
+outputs/act/batting_v1/reconstruction_plots/
+├── episode_000009_action_reconstruction.png
+└── episode_000010_action_reconstruction.png
+```
+- json reposrts
+```text
+measured FPS
+maximum frame gap
+per-joint clipping fraction
+maximum raw qdot
+maximum filtered qdot
+plot path
+```
+
+##### Summary commands
+- **convet**
+```bash
+python3 scripts/launch.py training -- \
+  act_runner convert \
+  --config \
+  /workspace/src/act_pkg/config/dataset.yaml
+```
+- **training**
+```bash
+python3 scripts/launch.py training -- \
+  act_runner train \
+  --config \
+  /workspace/src/act_pkg/config/train_act.yaml
+```
+- **train five ensemble models with five seeds**
+```bash
+for seed in 0 1 2 3 4
+do
+  python3 scripts/launch.py training -- \
+    act_runner train \
+    --config \
+    /workspace/src/act_pkg/config/train_act.yaml \
+    --seed "${seed}"
+done
+```
+- **Offline evaluation**
+```bash
+python3 scripts/launch.py training -- \
+  act_runner evaluate \
+  --config \
+  /workspace/src/act_pkg/config/evaluate_act.yaml
+```
+- **Tensorboard**
+```bash
+python3 scripts/launch.py training \
+  --name imitation_tensorboard \
+  -- \
+  tensorboard \
+  --logdir /workspace/outputs/act \
+  --host 0.0.0.0 \
+  --port 6006
+```
+
+## Phase 3 : online deployment of ACT
+- data logging is sometimes awkward
+	- `q_robot_*` usually show `nan`
+```bash
+Traceback (most recent call last):
+  File "/usr/local/bin/act_runner", line 8, in <module>
+    sys.exit(main())
+  File "/workspace/src/act_pkg/act_pkg/runner.py", line 36, in main
+    handler(list(remaining))
+  File "/workspace/src/act_pkg/act_pkg/dataset_converter.py", line 498, in main
+    convert(arguments.config, arguments.split)
+  File "/workspace/src/act_pkg/act_pkg/dataset_converter.py", line 474, in convert
+    reports[split_name] = convert_split(
+  File "/workspace/src/act_pkg/act_pkg/dataset_converter.py", line 408, in convert_split
+    prepared = [
+  File "/workspace/src/act_pkg/act_pkg/dataset_converter.py", line 409, in <listcomp>
+    prepare_episode(episode, dataset_config, limits) for episode in episodes
+  File "/workspace/src/act_pkg/act_pkg/dataset_converter.py", line 266, in prepare_episode
+    rows, times, states = read_episode(episode, dataset_config)
+  File "/workspace/src/act_pkg/act_pkg/dataset_converter.py", line 149, in read_episode
+    states[row_index, joint] = finite_float(
+  File "/workspace/src/act_pkg/act_pkg/dataset_converter.py", line 81, in finite_float
+    raise ValueError(
+ValueError: Non-finite value for 'q_robot_0' in episode_000007, row 5
+```
+
+### File Structure
+```text
+act_pkg/
+├── act_pkg/
+│   ├── __init__.py
+│   ├── common.py 				(DONE)
+│   ├── dataset_converter.py 	(DONE)
+│   ├── train_act.py 			(DONE)
+│   ├── evaluate_act.py 		(DONE)
+│   ├── runner.py 				(DONE)
+│   ├── splits.py 				(DONE)
+│   ├── inference_node.py  		# For phase 3.
+│   ├── observation_buffer.py 	# For phase 3.
+│   └── policy_adapter.py  		# For phase 3.
+│
+├── config/
+│   ├── dataset.yaml 			(DONE)
+│   ├── train_act.yaml 			(DONE)
+│   └── evaluate_act.yaml 		(DONE)
+│
+├── resource/ 
+│   └── act_pkg 				(DONE)
+│
+├── package.xml 				(DONE)
+├── setup.cfg 					(DONE)
+└── setup.py 					(DONE)
+```
+
+### Implementation Details
+- Important action-label decision
+- If CSV does not contain /robot_qdot_cmd, the converter therefore derives the action from the demonstrated robot motion:
+
+$$
+\dot{q}_t \sim \frac{\mathrm{wrapToPi⁡}\left(q_{t+1}−q_{t−1}\right)}{t_{t+1}−t_{t−1}}​
+$$
+
+It uses:
+
+- forward difference for the first frame;
+- centered difference for interior frames;
+- backward difference for the final frame;
+- actual time values, not a hard-coded 60 Hz interval;
+- wrapped angular differences;
+- a fourth-order zero-phase Butterworth filter;
+- configurable velocity clipping.
+
+- The resulting action describes the realized UR5e joint velocity, reconstructed from q_robot. 
+- It does not claim to reconstruct the exact safety-controller command.
+
 
 # Data Input
 ```text

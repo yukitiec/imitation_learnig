@@ -1,0 +1,67 @@
+dataset:
+  # The evaluator obtains the validation repo_id, root, raw episodes,
+  # and FPS from the sibling dataset.yaml.
+  repo_id: local/ur5e_batting_ximea_validation
+  root: /workspace/datasets/lerobot/ur5e_batting_ximea_validation
+  raw_root: /workspace/datasets/raw
+  fps: 60
+
+
+evaluation:
+  # For single model
+  checkpoints:
+    - /workspace/outputs/act/batting_v1/seed_2/checkpoints/001000/pretrained_model
+  # For ensemble models
+  #checkpoints:
+  #- /workspace/outputs/act/batting_v1/seed_0/checkpoints/last/pretrained_model
+  #- /workspace/outputs/act/batting_v1/seed_1/checkpoints/last/pretrained_model
+  #- /workspace/outputs/act/batting_v1/seed_2/checkpoints/last/pretrained_model
+  #- /workspace/outputs/act/batting_v1/seed_3/checkpoints/last/pretrained_model
+  #- /workspace/outputs/act/batting_v1/seed_4/checkpoints/last/pretrained_model
+
+  device: cuda
+
+  batch_size: 1
+
+  num_workers: 4
+
+  maximum_joint_velocity:
+    - 0.25
+    - 0.25
+    - 0.25
+    - 0.5
+    - 0.5
+    - 0.5
+
+  maximum_joint_acceleration:
+    - 0.5
+    - 0.5
+    - 0.5
+    - 1.0
+    - 1.0
+    - 1.0
+
+  uncertainty_stop_threshold:
+    - 0.03
+    - 0.03
+    - 0.03
+    - 0.05
+    - 0.05
+    - 0.05
+
+  reconstruction:
+    lowpass_hz: 20.0
+
+    action_abs_limits:
+      - 0.5
+      - 0.5
+      - 0.5
+      - 1.0
+      - 1.0
+      - 1.0
+
+    plot_directory:
+      /workspace/outputs/act/batting_v1/reconstruction_plots
+
+  output:
+    /workspace/outputs/act/batting_v1/evaluation.json
