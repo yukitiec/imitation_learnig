@@ -1,6 +1,0 @@
-{
-  "frames": 288,
-  "time_origin": "first synchronized camera pair",
-  "pose_format": "xyz+quaternion_xyzw",
-  "twist_format": "linear_xyz+angular_xyz"
-}

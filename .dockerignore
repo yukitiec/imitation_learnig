@@ -1,0 +1,40 @@
+# Version control and editors
+.git
+.gitattributes
+.github
+.gitignore
+.idea
+.vscode
+
+# Python caches and local environments
+**/__pycache__
+**/*.egg-info
+**/*.py[cod]
+.env
+.mypy_cache
+.pytest_cache
+.ruff_cache
+.venv
+venv
+
+# ROS and native build outputs
+build
+install
+log
+**/CMakeCache.txt
+**/CMakeFiles
+
+# Large mutable data is mounted, never copied into an image
+datasets
+outputs
+recordings
+*.bag
+*.db3
+*.mcap
+*.mp4
+
+# Temporary and OS files
+*.swp
+*.tmp
+*~
+.DS_Store

@@ -1,0 +1,11 @@
+black
+flake8
+flake8-docstrings
+ipdb
+isort
+jupyterlab
+mypy
+neovim
+pyright
+pytest
+python-lsp-server[all]

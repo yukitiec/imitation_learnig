@@ -1,0 +1,14 @@
+matplotlib
+pandas
+pyarrow
+scikit-learn
+tensorboard
+tqdm
+
+# Let LeRobot provide compatible libraries for the followings.
+#accelerate
+#diffusers
+#einops
+#huggingface-hub
+#safetensors
+#transformers

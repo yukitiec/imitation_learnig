@@ -51,11 +51,5 @@ third_party/i2rt/
 *.json
 *.csv
 
-gello_software/build/
-gello_software/log/
-gello_software/install/
-
-gello_software/ros2_ws/build/
-gello_software/ros2_ws/install/
-gello_software/ros2_ws/log/
+external/
 
