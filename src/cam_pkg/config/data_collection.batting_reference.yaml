@@ -1,0 +1,55 @@
+cam_publish_node:
+  ros__parameters:
+    # Select one camera system. XIMEA and RealSense are not used simultaneously.
+    camera_mode: "ximea"  # "ximea" or "realsense"
+    capture_fps: 60
+    sync_queue_size: 120
+    # Used for RealSense RGB/depth pairing; XIMEA uses hardware leader/follower sync.
+    max_sync_error_sec: 0.012
+
+    # XIMEA-only settings.
+    ximea.width: 1024
+    ximea.height: 1024
+    ximea.exposure_us: 14000
+    ximea.gain: 20       # Maximum is 20.
+    ximea.binning: false # Keep full-resolution source images.
+    ximea.leader_serial: "30957651"
+    ximea.follower_serial: "30958851"
+
+    # RealSense-only settings.
+    realsense.rgb_topic: "/camera/camera/color/image_raw"
+    realsense.depth_topic: "/camera/camera/depth/image_rect_raw"
+
+data_logger_node:
+  ros__parameters:
+    # Change episode_name before each demonstration. Existing data.csv files
+    # are never overwritten.
+    output_root: /gello/datasets
+    episode_name: episode_000001
+
+    # Every accepted camera pair is immediately followed by exactly one CSV
+    # row. Required state must be finite and this close to the camera stamp.
+    max_state_age_sec: 0.050
+    # At 500 Hz, 4000 samples cover about eight seconds.
+    maximum_buffer_samples: 4000
+    # Flush periodically for crash tolerance without an fsync at every frame.
+    flush_every_n_frames: 30
+    # Lossless PNG. Compression 2 reduces CPU pressure while preserving pixels.
+    png_compression: 2
+
+    # Complete GELLO records require all robot streams. A missing/stale required
+    # stream drops the whole camera pair instead of writing NaN training data.
+    require_robot: true
+    require_gello: true
+    require_pose: true
+    require_twist: true
+    require_force: true
+
+display_node:
+  ros__parameters:
+    # Keep this episode path consistent with data_logger_node.episode_name.
+    dashboard_video: /gello/datasets/episode_000001/dashboard.mp4
+    dashboard_fps: 30
+    # 300 samples at 30 Hz show about ten seconds.
+    history_samples: 300
+    show_window: true  # Set false when X11 is unavailable.

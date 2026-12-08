@@ -101,25 +101,6 @@ target_link_libraries(ur_driver_node
   ur_rtde::rtde
 )
 
-# Safety controller
-add_executable(gello_ur_safety_controller
-  src/gello_ur_safety_controller_node.cpp
-)
-
-ament_target_dependencies(
-  gello_ur_safety_controller
-  rclcpp
-  std_msgs
-  std_srvs
-  sensor_msgs
-)
-
-
-target_link_libraries(gello_ur_safety_controller
-  ur_core
-)
-
-
 # =========================================================
 # Install
 # =========================================================
@@ -134,7 +115,6 @@ install(TARGETS
 install(
   TARGETS
     ur_driver_node
-    gello_ur_safety_controller
   DESTINATION lib/${PROJECT_NAME}
 )
 

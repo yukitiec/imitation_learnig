@@ -1200,6 +1200,199 @@ python3 scripts/launch.py training \
 ```
 
 ## Phase 3 : online deployment of ACT
+
+### Setup
+- Build the runtime workspace
+```bash
+cd ~/imitation_ws && python3 scripts/launch.py runtime
+
+set +u && source /opt/ros/humble/setup.bash && set -u
+# build
+cd /workspace && colcon build \
+  --symlink-install \
+  --packages-select \
+  ur_pkg \
+  cam_pkg \
+  act_pkg \
+  --event-handlers console_direct+
+# source
+set +u && source /workspace/install/setup.bash && set -u
+```
+- Verify topics before ACT
+```bash
+cd ~/batting_ws && ./start_imitation_tmux.sh
+# terminal 1 : run UR controller
+ros2 run ur_pkg ur_driver_node \
+  --ros-args \
+  --params-file \
+  /imitation_ws/src/ur_pkg/config/ur_driver.yaml
+
+# In another terminal
+# check robot state
+ros2 topic hz /q_robot
+# expected : 500 Hz
+
+# check finite position
+ros2 topic echo \
+  /q_robot \
+  --once
+# camera pair
+ros2 topic hz \
+  /camera/synchronized_images
+
+# expected:  60 Hz
+```
+- Start ACT inference
+```bash
+cd ~/batting_ws && ./start_imitation_tmux.sh
+# terminal 1 : run UR controller
+ros2 run ur_pkg ur_driver_node \
+  --ros-args \
+  --params-file \
+  /imitation_ws/src/ur_pkg/config/ur_driver.yaml
+
+# terminal 2: runs act inference
+ros2 run act_pkg act_inference_node \
+  --ros-args \
+  --params-file \
+  /workspace/src/act_pkg/config/deploy_act.yaml
+
+# terminal 3 : check the output of ACT action
+ros2 topic echo \
+  /learned_qdot_raw
+
+# check the rate
+ros2 topic hz \
+  /learned_qdot_raw
+
+# Expected : about 20 Hz
+
+# inspect status
+ros2 topic echo \
+  /learning_controller/status
+
+# inspect uncertainty
+ros2 topic echo \
+  /learning_uncertainty
+
+# check no node publish `/robot_qdot_cmd`
+ros2 topic info \
+  /robot_qdot_cmd \
+  --verbose
+```
+- Move the robot
+
+```bash
+cd ~/batting_ws && ./start_imitation_tmux.sh
+
+# terminal 1 : run UR controller
+ros2 run ur_pkg ur_driver_node \
+  --ros-args \
+  --params-file \
+  /gello/ros2_ws/src/ur_pkg/config/ur_driver_gello.yaml
+
+#terminal 2 : run gello controller
+ros2 launch gello_ros2 gello_step1.launch.py \
+  use_simulation:=false
+
+#terminal 3 : run UR safety controller for emergency
+ros2 run ur_pkg gello_ur_safety_controller \
+  --ros-args \
+  --params-file \
+  /gello/ros2_ws/src/ur_pkg/config/gello_ur_safety.yaml
+
+#terminal 4 : start gello-based ur controller if alignment is precise enough
+# Reset if required
+ros2 service call /gello/reset_stop \
+  std_srvs/srv/Trigger \
+  "{}"
+
+# Arm (Start teleoperation)
+ros2 service call /gello/arm \
+  std_srvs/srv/SetBool \
+  "{data: true}"
+ 
+# Disarm (stop)
+ros2 service call /gello/arm \
+  std_srvs/srv/SetBool \
+  "{data: false}"
+
+#terminal 5 : Dashboard, image capturing, logging
+ros2 launch cam_pkg \
+  data_collection.launch.py \
+  config:=/gello/ros2_ws/src/cam_pkg/config/data_collection.yaml
+```
+
+
+- `act_pkg/infenrece_node.py`: ROS2-based act inference
+	- publish action of `/learned_qdot_raw` : For now, boundary check (within maximum joint velocity and acceleration) and low pass filter is necessary for `/robot_qdot_cmd`
+	- `act_pkg/filter_node.py` : if raw output is selected, `filter_node.py` will be run. 
+	- `act_pkg/policy_adapter.py` : 
+		- loads one or more ACT checkpoints;
+		- verifies six finite outputs;
+		- computes ensemble mean and standard deviation.
+		- $\mu_i=\frac{1}{M}\sum_m \dot q_i^{(m)}$
+		- $\sigma_i=\sqrt{\frac{1}{M-1}\sum_m(\dot q_i^{(m)}-\mu_i)^2}$
+```bash
+ros2 run act_pkg act_inference_node \
+  --ros-args \
+  --params-file \
+  /workspace/src/act_pkg/config/deploy_act.yaml
+```
+
+### File Structure
+```text
+├── act_pkg/
+│   ├── act_pkg/
+│   │   ├── inference_node.py (DONE)
+│   │   ├── observation_buffer.py (DONE)
+│   │   ├── policy_adapter.py (DONE)
+│   │   └── runner.py (DONE)
+│   └── config/
+│       └── deploy_act.yaml (DONE)
+├── cam_pkg/
+│   └── src/
+│       ├── data_logger_node.cpp (DONE)
+│       └── display_node.cpp (DONE)
+└── README_PHASE3.md
+```
+
+### Architecture
+```text
+XIMEA camera pair
+/q_robot
+/robot_ee_pose
+/robot_ee_twist
+/ur_ft
+        │
+        ▼
+ObservationBuffer
+        │
+        ▼
+ACTPolicyAdapter
+        │
+        ▼
+ACTInferenceNode
+        │
+        ├── /learned_qdot_raw
+        ├── /learning_uncertainty
+        └── /learning_controller/status
+```
+```text
+GELLO demonstrations:
+  gello_ur_safety_controller
+  remains available
+
+ACT deployment:
+  act_inference_node
+        │
+        ▼
+  learned_safety_controller
+        │
+        ▼
+  /robot_qdot_cmd
+```
+
 - data logging is sometimes awkward
 	- `q_robot_*` usually show `nan`
 ```bash

@@ -1,291 +1,30 @@
 #include <rclcpp/rclcpp.hpp>
-
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
-
 #include <cv_bridge/cv_bridge.h>
 #include <opencv2/opencv.hpp>
-
+#include "cam_pkg/msg/synchronized_images.hpp"
 #include <algorithm>
 #include <array>
-#include <cmath>
-#include <cstddef>
 #include <deque>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <vector>
-
-#include "cam_pkg/msg/synchronized_images.hpp"
-
-namespace fs = std::filesystem;
-
-namespace cam_pkg
-{
-namespace
-{
-constexpr std::size_t DOF = 6;
-constexpr double PI = 3.14159265358979323846;
-constexpr double TWO_PI = 2.0 * PI;
-constexpr int DASHBOARD_WIDTH = 1280;
-constexpr int IMAGE_HEIGHT = 360;
-constexpr int PLOT_HEIGHT = 250;
-constexpr int DASHBOARD_HEIGHT = IMAGE_HEIGHT + 2 * PLOT_HEIGHT;
-
-double wrapToPi(double value)
-{
-  return std::remainder(value, TWO_PI);
-}
-
-cv::Mat toBgrForDisplay(const sensor_msgs::msg::Image & message, bool depth_image)
-{
-  cv::Mat image = cv_bridge::toCvCopy(message, message.encoding)->image;
-  if (image.empty()) {
-    throw std::runtime_error("Received an empty image");
-  }
-
-  if (depth_image) {
-    cv::Mat valid_mask = image > 0;
-    double minimum = 0.0;
-    double maximum = 0.0;
-    cv::minMaxLoc(image, &minimum, &maximum, nullptr, nullptr, valid_mask);
-
-    cv::Mat normalized;
-    if (maximum > minimum) {
-      image.convertTo(
-        normalized, CV_8U, 255.0 / (maximum - minimum),
-        -minimum * 255.0 / (maximum - minimum));
-    } else {
-      normalized = cv::Mat::zeros(image.size(), CV_8U);
-    }
-
-    cv::Mat colored;
-    cv::applyColorMap(normalized, colored, cv::COLORMAP_TURBO);
-    colored.setTo(cv::Scalar(0, 0, 0), ~valid_mask);
-    return colored;
-  }
-
-  cv::Mat output;
-  if (image.channels() == 1) {
-    cv::cvtColor(image, output, cv::COLOR_GRAY2BGR);
-  } else if (image.channels() == 3) {
-    output = image;
-  } else if (image.channels() == 4) {
-    cv::cvtColor(image, output, cv::COLOR_BGRA2BGR);
-  } else {
-    throw std::runtime_error("Unsupported image channel count");
-  }
-  return output;
-}
-}  // namespace
-
-class DisplayNode : public rclcpp::Node
-{
-public:
-  DisplayNode()
-  : Node("display_node")
-  {
-    dashboard_video_path_ = declare_parameter<std::string>(
-      "dashboard_video", "/gello/datasets/episode_000000/dashboard.mp4");
-    dashboard_fps_ = declare_parameter<int>("dashboard_fps", 20);
-    const int history_samples = declare_parameter<int>("history_samples", 300);
-    show_window_ = declare_parameter<bool>("show_window", true);
-
-    if (dashboard_fps_ <= 0 || history_samples < 2) {
-      throw std::invalid_argument("dashboard_fps must be positive and history_samples >= 2");
-    }
-    history_samples_ = static_cast<std::size_t>(history_samples);
-
-    const auto sensor_qos = rclcpp::SensorDataQoS().keep_last(300);
-
-    pair_subscription_ = create_subscription<cam_pkg::msg::SynchronizedImages>(
-      "/camera/synchronized_images",
-      rclcpp::QoS(30).reliable(),
-      [this](const cam_pkg::msg::SynchronizedImages::SharedPtr message) {
-        imagePairCallback(message);
-      });
-
-    gello_subscription_ = create_subscription<std_msgs::msg::Float64MultiArray>(
-      "/q_gello", sensor_qos,
-      [this](const std_msgs::msg::Float64MultiArray::SharedPtr message) {
-        gello_joints_ = message->data;
-      });
-
-    robot_subscription_ = create_subscription<sensor_msgs::msg::JointState>(
-      "/q_robot", sensor_qos,
-      [this](const sensor_msgs::msg::JointState::SharedPtr message) {
-        robot_joints_ = message->position;
-      });
-
-    force_subscription_ = create_subscription<std_msgs::msg::Float64MultiArray>(
-      "/ur_ft", sensor_qos,
-      [this](const std_msgs::msg::Float64MultiArray::SharedPtr message) {
-        force_torque_ = message->data;
-      });
-  }
-
-  ~DisplayNode() override
-  {
-    if (video_writer_.isOpened()) {
-      video_writer_.release();
-    }
-    if (show_window_) {
-      cv::destroyAllWindows();
-    }
-  }
-
+namespace fs=std::filesystem;
+namespace cam_pkg { namespace {constexpr size_t DOF=6;constexpr int W=1280,IH=360,PH=250,H=IH+2*PH;using A=std::array<double,DOF>;
+cv::Mat bgr(const sensor_msgs::msg::Image&m,bool depth){cv::Mat x=cv_bridge::toCvCopy(m,m.encoding)->image;if(x.empty())throw std::runtime_error("empty image");if(depth){cv::Mat mask=x>0,n,c;double lo=0,hi=0;cv::minMaxLoc(x,&lo,&hi,nullptr,nullptr,mask);if(hi>lo)x.convertTo(n,CV_8U,255/(hi-lo),-lo*255/(hi-lo));else n=cv::Mat::zeros(x.size(),CV_8U);cv::applyColorMap(n,c,cv::COLORMAP_TURBO);return c;}cv::Mat y;if(x.channels()==1)cv::cvtColor(x,y,cv::COLOR_GRAY2BGR);else if(x.channels()==3)y=x;else cv::cvtColor(x,y,cv::COLOR_BGRA2BGR);return y;}}
+class DisplayNode final:public rclcpp::Node{public:DisplayNode():Node("display_node"){
+ path_=declare_parameter<std::string>("dashboard_video","/workspace/outputs/dashboard.mp4");fps_=declare_parameter<int>("dashboard_fps",30);limit_=declare_parameter<int>("history_samples",300);show_=declare_parameter<bool>("show_window",false);auto qos=rclcpp::SensorDataQoS().keep_last(300);
+ imgs_=create_subscription<cam_pkg::msg::SynchronizedImages>("/camera/synchronized_images",rclcpp::QoS(30).reliable(),[this](auto m){render(*m);});
+ robot_sub_=create_subscription<sensor_msgs::msg::JointState>("/q_robot",qos,[this](auto m){if(m->position.size()>=DOF){std::copy_n(m->position.begin(),DOF,robot_.begin());have_robot_=true;}});
+ raw_sub_=create_subscription<std_msgs::msg::Float64MultiArray>("/learned_qdot_raw",10,[this](auto m){if(m->data.size()>=DOF){std::copy_n(m->data.begin(),DOF,raw_.begin());have_raw_=true;}});
+ cmd_sub_=create_subscription<std_msgs::msg::Float64MultiArray>("/robot_qdot_cmd",10,[this](auto m){if(m->data.size()>=DOF){std::copy_n(m->data.begin(),DOF,cmd_.begin());have_cmd_=true;}});
+ }~DisplayNode(){if(writer_.isOpened())writer_.release();if(show_)cv::destroyAllWindows();}
 private:
-  void drawPlot(
-    cv::Mat & dashboard,
-    const std::deque<std::array<double, DOF>> & history,
-    int top,
-    const std::string & title,
-    double pixels_per_unit,
-    const std::string & unit)
-  {
-    cv::rectangle(
-      dashboard, cv::Point(0, top),
-      cv::Point(DASHBOARD_WIDTH - 1, top + PLOT_HEIGHT - 1),
-      cv::Scalar(25, 25, 25), cv::FILLED);
-
-    cv::putText(
-      dashboard, title + " [" + unit + "]", cv::Point(12, top + 23),
-      cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(255, 255, 255), 1,
-      cv::LINE_AA);
-
-    const int center_y = top + PLOT_HEIGHT / 2;
-    cv::line(
-      dashboard, cv::Point(0, center_y),
-      cv::Point(DASHBOARD_WIDTH - 1, center_y), cv::Scalar(90, 90, 90), 1);
-
-    if (history.size() < 2) {
-      return;
-    }
-
-    const std::array<cv::Scalar, DOF> colors = {
-      cv::Scalar(0, 0, 255), cv::Scalar(0, 255, 0),
-      cv::Scalar(255, 0, 0), cv::Scalar(0, 255, 255),
-      cv::Scalar(255, 0, 255), cv::Scalar(255, 255, 0)};
-
-    for (std::size_t joint = 0; joint < DOF; ++joint) {
-      for (std::size_t index = 1; index < history.size(); ++index) {
-        const int x_previous = static_cast<int>(
-          (index - 1) * static_cast<std::size_t>(DASHBOARD_WIDTH - 1) /
-          (history.size() - 1));
-        const int x_current = static_cast<int>(
-          index * static_cast<std::size_t>(DASHBOARD_WIDTH - 1) /
-          (history.size() - 1));
-        const int y_previous = center_y - static_cast<int>(
-          history[index - 1][joint] * pixels_per_unit);
-        const int y_current = center_y - static_cast<int>(
-          history[index][joint] * pixels_per_unit);
-        cv::line(
-          dashboard, cv::Point(x_previous, y_previous),
-          cv::Point(x_current, y_current), colors[joint], 1, cv::LINE_AA);
-      }
-    }
-  }
-
-  void imagePairCallback(
-    const cam_pkg::msg::SynchronizedImages::SharedPtr message)
-  {
-    try {
-      const bool second_is_depth =
-        message->source == "realsense" && message->image2_name == "depth";
-
-      cv::Mat image1 = toBgrForDisplay(message->image1, false);
-      cv::Mat image2 = toBgrForDisplay(message->image2, second_is_depth);
-      cv::resize(image1, image1, cv::Size(640, IMAGE_HEIGHT));
-      cv::resize(image2, image2, cv::Size(640, IMAGE_HEIGHT));
-
-      cv::Mat dashboard(
-        DASHBOARD_HEIGHT, DASHBOARD_WIDTH, CV_8UC3, cv::Scalar(0, 0, 0));
-      image1.copyTo(dashboard(cv::Rect(0, 0, 640, IMAGE_HEIGHT)));
-      image2.copyTo(dashboard(cv::Rect(640, 0, 640, IMAGE_HEIGHT)));
-
-      const std::string image_title =
-        message->source + ": " + message->image1_name + " | " +
-        message->image2_name;
-      cv::putText(
-        dashboard, image_title, cv::Point(10, IMAGE_HEIGHT - 15),
-        cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(255, 255, 255), 1,
-        cv::LINE_AA);
-
-      if (gello_joints_.size() >= DOF && robot_joints_.size() >= DOF) {
-        std::array<double, DOF> errors{};
-        for (std::size_t index = 0; index < DOF; ++index) {
-          errors[index] = wrapToPi(gello_joints_[index] - robot_joints_[index]);
-        }
-        joint_error_history_.push_back(errors);
-      }
-
-      if (force_torque_.size() >= DOF) {
-        std::array<double, DOF> wrench{};
-        std::copy_n(force_torque_.begin(), DOF, wrench.begin());
-        wrench_history_.push_back(wrench);
-      }
-
-      while (joint_error_history_.size() > history_samples_) {
-        joint_error_history_.pop_front();
-      }
-      while (wrench_history_.size() > history_samples_) {
-        wrench_history_.pop_front();
-      }
-
-      drawPlot(
-        dashboard, joint_error_history_, IMAGE_HEIGHT,
-        "Wrapped GELLO - UR joint error", 45.0, "rad");
-      drawPlot(
-        dashboard, wrench_history_, IMAGE_HEIGHT + PLOT_HEIGHT,
-        "UR force / torque", 8.0, "N / N m");
-
-      if (!video_writer_.isOpened()) {
-        const fs::path path(dashboard_video_path_);
-        if (!path.parent_path().empty()) {
-          fs::create_directories(path.parent_path());
-        }
-        video_writer_.open(
-          dashboard_video_path_, cv::VideoWriter::fourcc('m', 'p', '4', 'v'),
-          static_cast<double>(dashboard_fps_), dashboard.size(), true);
-        if (!video_writer_.isOpened()) {
-          throw std::runtime_error("Could not open dashboard video: " + dashboard_video_path_);
-        }
-      }
-
-      video_writer_.write(dashboard);
-      if (show_window_) {
-        cv::imshow("Data collection dashboard", dashboard);
-        cv::waitKey(1);
-      }
-    } catch (const std::exception & exception) {
-      RCLCPP_ERROR_THROTTLE(
-        get_logger(), *get_clock(), 2000,
-        "Dashboard update failed: %s", exception.what());
-    }
-  }
-
-  std::string dashboard_video_path_;
-  int dashboard_fps_{20};
-  std::size_t history_samples_{300};
-  bool show_window_{true};
-  cv::VideoWriter video_writer_;
-  std::vector<double> gello_joints_;
-  std::vector<double> robot_joints_;
-  std::vector<double> force_torque_;
-  std::deque<std::array<double, DOF>> joint_error_history_;
-  std::deque<std::array<double, DOF>> wrench_history_;
-  rclcpp::Subscription<cam_pkg::msg::SynchronizedImages>::SharedPtr pair_subscription_;
-  rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr gello_subscription_;
-  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr robot_subscription_;
-  rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr force_subscription_;
-};
-}  // namespace cam_pkg
-
-int main(int argc, char ** argv)
-{
-  rclcpp::init(argc, argv);
-  rclcpp::spin(std::make_shared<cam_pkg::DisplayNode>());
-  rclcpp::shutdown();
-  return 0;
-}
+ void trim(std::deque<A>&q){while(q.size()>static_cast<size_t>(limit_))q.pop_front();}
+ void plotSingle(cv::Mat&d,const std::deque<A>&h,int top,const std::string&t,double scale){cv::rectangle(d,{0,top},{W-1,top+PH-1},{25,25,25},cv::FILLED);cv::putText(d,t,{12,top+25},cv::FONT_HERSHEY_SIMPLEX,.65,{255,255,255},2,cv::LINE_AA);if(h.size()<2)return;std::array<cv::Scalar,DOF>c={{{0,0,255},{0,255,0},{255,0,0},{0,255,255},{255,0,255},{255,255,0}}};int cy=top+PH/2;for(size_t j=0;j<DOF;++j)for(size_t i=1;i<h.size();++i){int x0=(i-1)*(W-1)/(h.size()-1),x1=i*(W-1)/(h.size()-1);cv::line(d,{x0,cy-int(h[i-1][j]*scale)},{x1,cy-int(h[i][j]*scale)},c[j],1,cv::LINE_AA);}}
+ void plotActions(cv::Mat&d,int top,double scale){cv::rectangle(d,{0,top},{W-1,top+PH-1},{25,25,25},cv::FILLED);cv::putText(d,"ACT velocity: raw dashed, commanded bold [rad/s]",{12,top+25},cv::FONT_HERSHEY_SIMPLEX,.65,{255,255,255},2,cv::LINE_AA);if(raw_h_.size()<2||cmd_h_.size()<2)return;std::array<cv::Scalar,DOF>c={{{0,0,255},{0,255,0},{255,0,0},{0,255,255},{255,0,255},{255,255,0}}};int cy=top+PH/2;size_t n=std::min(raw_h_.size(),cmd_h_.size());for(size_t j=0;j<DOF;++j)for(size_t i=1;i<n;++i){int x0=(i-1)*(W-1)/(n-1),x1=i*(W-1)/(n-1);cv::line(d,{x0,cy-int(raw_h_[i-1][j]*scale)},{x1,cy-int(raw_h_[i][j]*scale)},c[j],1,cv::LINE_AA);cv::line(d,{x0,cy-int(cmd_h_[i-1][j]*scale)},{x1,cy-int(cmd_h_[i][j]*scale)},c[j],3,cv::LINE_AA);}}
+ void render(const cam_pkg::msg::SynchronizedImages&m){try{cv::Mat l=bgr(m.image1,false),r=bgr(m.image2,m.source=="realsense"&&m.image2_name=="depth");cv::resize(l,l,{640,IH});cv::resize(r,r,{640,IH});cv::Mat d(H,W,CV_8UC3,{0,0,0});l.copyTo(d({0,0,640,IH}));r.copyTo(d({640,0,640,IH}));if(have_robot_)robot_h_.push_back(robot_);if(have_raw_)raw_h_.push_back(raw_);if(have_cmd_)cmd_h_.push_back(cmd_);trim(robot_h_);trim(raw_h_);trim(cmd_h_);plotSingle(d,robot_h_,IH,"UR joint angles [rad]",25);plotActions(d,IH+PH,120);if(!writer_.isOpened()){fs::path p(path_);if(!p.parent_path().empty())fs::create_directories(p.parent_path());writer_.open(path_,cv::VideoWriter::fourcc('m','p','4','v'),fps_,d.size(),true);if(!writer_.isOpened())throw std::runtime_error("cannot open dashboard video");}writer_.write(d);if(show_){cv::imshow("ACT dashboard",d);cv::waitKey(1);}}catch(const std::exception&e){RCLCPP_ERROR_THROTTLE(get_logger(),*get_clock(),2000,"%s",e.what());}}
+ std::string path_;int fps_{30},limit_{300};bool show_{false},have_robot_{false},have_raw_{false},have_cmd_{false};cv::VideoWriter writer_;A robot_{},raw_{},cmd_{};std::deque<A>robot_h_,raw_h_,cmd_h_;rclcpp::Subscription<cam_pkg::msg::SynchronizedImages>::SharedPtr imgs_;rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr robot_sub_;rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr raw_sub_,cmd_sub_;};}
+int main(int argc,char**argv){rclcpp::init(argc,argv);rclcpp::spin(std::make_shared<cam_pkg::DisplayNode>());rclcpp::shutdown();return 0;}
