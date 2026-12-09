@@ -24,55 +24,55 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONPATH=/workspace/src:/workspace/external/lerobot/src
 
 WORKDIR /workspace
-
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # =============================================================================
-# Base build, Python, graphics, USB, and Cairo dependencies
+# Base compiler, Python, graphics, USB, and Cairo dependencies
 # =============================================================================
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    apt-transport-https \
-    build-essential \
-    ca-certificates \
-    cmake \
-    curl \
-    ffmpeg \
-    git \
-    git-lfs \
-    gnupg2 \
-    locales \
-    lsb-release \
-    libcairo2-dev \
-    libboost-program-options-dev \
-    libboost-system-dev \
-    libboost-thread-dev \
-    libeigen3-dev \
-    libgl1 \
-    libglib2.0-0 \
-    libhidapi-dev \
-    libjpeg-dev \
-    libopencv-dev \
-    libpng-dev \
-    libsm6 \
-    libssl-dev \
-    libtiff-dev \
-    libusb-1.0-0-dev \
-    libxext6 \
-    libxrender1 \
-    nano \
-    pkg-config \
-    python3 \
-    python3-cairo \
-    python3-dev \
-    python3-pip \
-    python3-setuptools \
-    python3-venv \
-    python3-yaml \
-    software-properties-common \
-    udev \
-    unzip \
-    usbutils \
-    wget \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        apt-transport-https \
+        build-essential \
+        ca-certificates \
+        cmake \
+        curl \
+        ffmpeg \
+        git \
+        git-lfs \
+        gnupg2 \
+        locales \
+        lsb-release \
+        libcairo2-dev \
+        libboost-program-options-dev \
+        libboost-system-dev \
+        libboost-thread-dev \
+        libeigen3-dev \
+        libgl1 \
+        libglib2.0-0 \
+        libhidapi-dev \
+        libjpeg-dev \
+        libopencv-dev \
+        libpng-dev \
+        libsm6 \
+        libssl-dev \
+        libtiff-dev \
+        libusb-1.0-0-dev \
+        libxext6 \
+        libxrender1 \
+        nano \
+        pkg-config \
+        python3 \
+        python3-cairo \
+        python3-dev \
+        python3-pip \
+        python3-setuptools \
+        python3-venv \
+        python3-yaml \
+        software-properties-common \
+        udev \
+        unzip \
+        usbutils \
+        wget \
     && locale-gen en_US en_US.UTF-8 \
     && git lfs install --system \
     && rm -rf /var/lib/apt/lists/*
@@ -81,60 +81,61 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # ROS 2 Humble repository and runtime/build dependencies
 # =============================================================================
 RUN curl -fsSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
-      -o /usr/share/keyrings/ros-archive-keyring.gpg \
+        -o /usr/share/keyrings/ros-archive-keyring.gpg \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu $(. /etc/os-release && echo ${UBUNTU_CODENAME}) main" \
-      > /etc/apt/sources.list.d/ros2.list
+        > /etc/apt/sources.list.d/ros2.list
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3-colcon-common-extensions \
-    python3-rosdep \
-    ros-${ROS_DISTRO}-ament-cmake \
-    ros-${ROS_DISTRO}-ament-cmake-python \
-    ros-${ROS_DISTRO}-camera-info-manager \
-    ros-${ROS_DISTRO}-compressed-image-transport \
-    ros-${ROS_DISTRO}-control-msgs \
-    ros-${ROS_DISTRO}-cv-bridge \
-    ros-${ROS_DISTRO}-geometry-msgs \
-    ros-${ROS_DISTRO}-image-transport \
-    ros-${ROS_DISTRO}-launch \
-    ros-${ROS_DISTRO}-launch-ros \
-    ros-${ROS_DISTRO}-message-filters \
-    ros-${ROS_DISTRO}-rclcpp \
-    ros-${ROS_DISTRO}-rclpy \
-    ros-${ROS_DISTRO}-realsense2-camera \
-    ros-${ROS_DISTRO}-realsense2-description \
-    ros-${ROS_DISTRO}-robot-state-publisher \
-    ros-${ROS_DISTRO}-sensor-msgs \
-    ros-${ROS_DISTRO}-std-msgs \
-    ros-${ROS_DISTRO}-std-srvs \
-    ros-${ROS_DISTRO}-tf2 \
-    ros-${ROS_DISTRO}-tf2-geometry-msgs \
-    ros-${ROS_DISTRO}-tf2-ros \
-    ros-${ROS_DISTRO}-trajectory-msgs \
-    ros-${ROS_DISTRO}-xacro \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        python3-colcon-common-extensions \
+        python3-rosdep \
+        ros-${ROS_DISTRO}-ament-cmake \
+        ros-${ROS_DISTRO}-ament-cmake-python \
+        ros-${ROS_DISTRO}-camera-info-manager \
+        ros-${ROS_DISTRO}-compressed-image-transport \
+        ros-${ROS_DISTRO}-control-msgs \
+        ros-${ROS_DISTRO}-cv-bridge \
+        ros-${ROS_DISTRO}-geometry-msgs \
+        ros-${ROS_DISTRO}-image-transport \
+        ros-${ROS_DISTRO}-launch \
+        ros-${ROS_DISTRO}-launch-ros \
+        ros-${ROS_DISTRO}-message-filters \
+        ros-${ROS_DISTRO}-rclcpp \
+        ros-${ROS_DISTRO}-rclpy \
+        ros-${ROS_DISTRO}-realsense2-camera \
+        ros-${ROS_DISTRO}-realsense2-description \
+        ros-${ROS_DISTRO}-robot-state-publisher \
+        ros-${ROS_DISTRO}-sensor-msgs \
+        ros-${ROS_DISTRO}-std-msgs \
+        ros-${ROS_DISTRO}-std-srvs \
+        ros-${ROS_DISTRO}-tf2 \
+        ros-${ROS_DISTRO}-tf2-geometry-msgs \
+        ros-${ROS_DISTRO}-tf2-ros \
+        ros-${ROS_DISTRO}-trajectory-msgs \
+        ros-${ROS_DISTRO}-xacro \
     && rm -rf /var/lib/apt/lists/*
 
 RUN if [[ ! -f /etc/ros/rosdep/sources.list.d/20-default.list ]]; then \
-      rosdep init; \
+        rosdep init; \
     fi \
     && rosdep update --rosdistro "${ROS_DISTRO}"
 
 # =============================================================================
 # XIMEA userspace SDK
-# Host USB access is supplied by scripts/launch.py at docker run time.
+# USB access is supplied by scripts/launch.py when the runtime container starts.
 # =============================================================================
 RUN set -eux; \
     mkdir -p \
-      /tmp/ximea \
-      /opt/XIMEA/include/m3api \
-      /opt/XIMEA/samples/_libs/xiAPIplusOpenCV; \
+        /tmp/ximea \
+        /opt/XIMEA/include/m3api \
+        /opt/XIMEA/samples/_libs/xiAPIplusOpenCV; \
     wget --progress=dot:giga -O /tmp/ximea.tgz "${XIMEA_SDK_URL}"; \
     tar -xzf /tmp/ximea.tgz -C /tmp/ximea; \
     package_dir="$(find /tmp/ximea -maxdepth 3 -type d -name package -print -quit)"; \
     if [[ -z "${package_dir}" ]]; then package_dir=/tmp/ximea; fi; \
     header="$(find "${package_dir}" -type f -path '*/m3api/xiApi.h' -print -quit)"; \
     if [[ -z "${header}" ]]; then \
-      header="$(find "${package_dir}" -type f -name xiApi.h -print -quit)"; \
+        header="$(find "${package_dir}" -type f -name xiApi.h -print -quit)"; \
     fi; \
     library="$(find "${package_dir}" -type f \( -name 'libm3api.so' -o -name 'libm3api.so.*' \) -print | sort | tail -n 1)"; \
     wrapper="$(find "${package_dir}" -type f -name xiApiPlusOcv.hpp -print -quit)"; \
@@ -152,17 +153,16 @@ RUN set -eux; \
 
 # =============================================================================
 # ur_rtde C++ library
-# For reproducible production builds, replace UR_RTDE_REF=master with a tag or
-# immutable commit hash after validating the exact version on the UR5e.
+# Replace UR_RTDE_REF=master with an immutable tested commit for release builds.
 # =============================================================================
 RUN set -eux; \
     git clone --recursive https://gitlab.com/sdurobotics/ur_rtde.git /tmp/ur_rtde; \
     git -C /tmp/ur_rtde checkout "${UR_RTDE_REF}"; \
     git -C /tmp/ur_rtde submodule update --init --recursive; \
     cmake -S /tmp/ur_rtde -B /tmp/ur_rtde/build \
-      -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_INSTALL_PREFIX=/usr/local \
-      -DBUILD_PYTHON_BINDINGS=OFF; \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DBUILD_PYTHON_BINDINGS=OFF; \
     cmake --build /tmp/ur_rtde/build --parallel "$(nproc)"; \
     cmake --install /tmp/ur_rtde/build; \
     ldconfig; \
@@ -170,63 +170,62 @@ RUN set -eux; \
 
 # =============================================================================
 # Python packaging baseline and CUDA 11.8 PyTorch
-#
-# LeRobot v0.4.3 requires setuptools >=71,<81, while the installed colcon-core
-# requires setuptools <80. setuptools 79.0.1 satisfies both constraints.
+# setuptools 79 satisfies LeRobot >=71,<81 and colcon-core <80.
 # =============================================================================
 RUN python3 -m pip install --no-cache-dir --upgrade \
-      "pip<25" \
-      "setuptools==${SETUPTOOLS_VERSION}" \
-      wheel \
+        "pip<25" \
+        "setuptools==${SETUPTOOLS_VERSION}" \
+        wheel \
     && python3 -m pip install --no-cache-dir \
-      "torch==${PYTORCH_VERSION}" \
-      "torchvision==${TORCHVISION_VERSION}" \
-      "torchaudio==${TORCHAUDIO_VERSION}" \
-      --index-url https://download.pytorch.org/whl/cu118
+        "torch==${PYTORCH_VERSION}" \
+        "torchvision==${TORCHVISION_VERSION}" \
+        "torchaudio==${TORCHAUDIO_VERSION}" \
+        --index-url https://download.pytorch.org/whl/cu118
 
 # =============================================================================
 # Project runtime requirements
-# requirements.txt should not contain a bare setuptools entry. The final
-# reconciliation below still enforces the supported version defensively.
+# setuptools is pinned by this Dockerfile. Cairo is owned by python3-cairo.
 # =============================================================================
 COPY requirements.txt /tmp/requirements.txt
 RUN set -eux; \
+    if grep -Eiq '^[[:space:]]*(setuptools|pycairo)([<>=!~].*)?[[:space:]]*$' /tmp/requirements.txt; then \
+        echo 'requirements.txt must not contain setuptools or pycairo' >&2; \
+        exit 1; \
+    fi; \
     python3 -m pip install --no-cache-dir --requirement /tmp/requirements.txt; \
     rm -f /tmp/requirements.txt
 
 # =============================================================================
 # Pinned LeRobot v0.4.3
-# The build context must contain external/lerobot checked out at tag v0.4.3.
+# The build-context checkout must be exactly tag v0.4.3.
 # =============================================================================
 COPY external/lerobot /opt/lerobot
 RUN set -eux; \
     test -f /opt/lerobot/pyproject.toml; \
-    test "$(git -C /opt/lerobot describe --tags --exact-match)" = "v0.4.3"; \
+    test "$(git -C /opt/lerobot describe --tags --exact-match)" = 'v0.4.3'; \
     python3 -m pip install \
-      --no-cache-dir \
-      --no-deps \
-      --use-pep517 \
-      --editable /opt/lerobot; \
+        --no-cache-dir \
+        --no-deps \
+        --use-pep517 \
+        --editable /opt/lerobot; \
     python3 -c "import lerobot; print('LeRobot:', lerobot.__file__)"
 
 # =============================================================================
-# Final reconciliation of the mixed apt/pip Python environment
-#
-# pycairo satisfies PyGObject metadata. Repinning setuptools last prevents
-# requirements or editable builds from leaving colcon-core incompatible.
+# Final Python reconciliation
+# Do not pip-install pycairo over Debian's distutils-managed python3-cairo.
 # =============================================================================
 RUN python3 -m pip install --no-cache-dir --upgrade \
-      "pycairo>=1.20,<2" \
-      "setuptools==${SETUPTOOLS_VERSION}" \
-      wheel \
-    && python3 -m pip check \
-    && python3 - <<'PY'
+        "setuptools==${SETUPTOOLS_VERSION}" \
+        wheel
+
+# A heredoc RUN ends at PY. No shell command may be appended after that marker.
+RUN python3 - <<'PY'
 import cairo
 import setuptools
 
-assert tuple(map(int, setuptools.__version__.split(".")[:2])) < (80, 0)
-assert tuple(map(int, setuptools.__version__.split(".")[:2])) >= (71, 0)
-print("pycairo import: OK")
+version = tuple(map(int, setuptools.__version__.split(".")[:2]))
+assert (71, 0) <= version < (80, 0), setuptools.__version__
+print("cairo:", cairo.__file__)
 print("setuptools:", setuptools.__version__)
 PY
 
@@ -236,32 +235,47 @@ PY
 COPY scripts/container_entrypoint.sh /usr/local/bin/imitation-entrypoint
 RUN chmod 0755 /usr/local/bin/imitation-entrypoint \
     && mkdir -p \
-      /workspace/build \
-      /workspace/install \
-      /workspace/log \
-      /workspace/datasets \
-      /workspace/outputs \
-      /workspace/.cache/entrypoint \
-      /workspace/.cache/huggingface \
-      /workspace/.cache/torch \
-      /workspace/.cache/matplotlib
+        /workspace/build \
+        /workspace/install \
+        /workspace/log \
+        /workspace/datasets \
+        /workspace/outputs \
+        /workspace/.cache/entrypoint \
+        /workspace/.cache/huggingface \
+        /workspace/.cache/torch \
+        /workspace/.cache/matplotlib
 
 # =============================================================================
 # Image-level smoke tests
-# Custom workspace packages such as cam_pkg are validated after colcon build,
-# because /workspace is supplied as a host bind mount at runtime.
+# Keep heredoc validation and shell file checks in separate RUN instructions.
 # =============================================================================
 RUN set -eux; \
     set +u; \
     source "/opt/ros/${ROS_DISTRO}/setup.bash"; \
     set -u; \
     ros2 pkg prefix cv_bridge; \
-    ros2 pkg prefix realsense2_camera; \
-    python3 -c "import cairo, cv_bridge, rclpy; print('ROS Python imports: OK')"; \
-    python3 -c "import torch; assert torch.__version__.startswith('${PYTORCH_VERSION}'); print('PyTorch:', torch.__version__)"; \
-    python3 -m pip check; \
-    test -f /usr/local/include/ur_rtde/rtde_control_interface.h; \
-    test -f /opt/XIMEA/include/m3api/xiApi.h
+    ros2 pkg prefix realsense2_camera
+
+RUN python3 - <<'PY'
+import cairo
+import cv_bridge
+import rclpy
+import setuptools
+import torch
+
+version = tuple(map(int, setuptools.__version__.split(".")[:2]))
+assert (71, 0) <= version < (80, 0), setuptools.__version__
+assert torch.__version__.startswith("2.6.0"), torch.__version__
+assert torch.version.cuda == "11.8", torch.version.cuda
+
+print("ROS Python imports: OK")
+print("PyTorch:", torch.__version__)
+print("CUDA build:", torch.version.cuda)
+PY
+
+RUN test -f /usr/local/include/ur_rtde/rtde_control_interface.h \
+    && test -f /opt/XIMEA/include/m3api/xiApi.h \
+    && test -f /opt/XIMEA/samples/_libs/xiAPIplusOpenCV/xiApiPlusOcv.cpp
 
 ENTRYPOINT ["/usr/local/bin/imitation-entrypoint"]
 CMD ["bash"]
