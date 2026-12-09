@@ -1,35 +1,42 @@
 act_inference_node:
   ros__parameters:
     checkpoints:
-      - /workspace/outputs/act/batting_v1/seed_2/checkpoints/last/pretrained_model
-    device: cuda
-    # ACT inference frequency.
+      - "/workspace/outputs/act/batting_v1/seed_2/checkpoints/010000/pretrained_model"
+
+    device: "cuda"
     inference_rate_hz: 20.0
     image_size: [512, 512]
-    maximum_inference_age_sec: 0.10
+    maximum_inference_age_sec: 0.15
     maximum_image_age_sec: 0.10
     maximum_state_age_sec: 0.05
+
     physically_disabled: true
-    # input information
+
     use_ee_pose: false
     use_ee_twist: false
     use_ft: false
 
-  # Admissible joint velocity and acceleration.
-  maximum_joint_velocity:
-    - 0.25
-    - 0.25
-    - 0.25
-    - 0.5
-    - 0.5
-    - 0.5
+act_command_filter_node:
+  ros__parameters:
+    control_rate_hz: 100.0
+    command_timeout_sec: 0.50 # tolearant watchdog for maximum discrepancy for each action.
+    action_lowpass_hz: 20.0
 
-  maximum_joint_acceleration:
-    - 0.5
-    - 0.5
-    - 0.5
-    - 1.0
-    - 1.0
-    - 1.0
+    maximum_joint_velocity:
+      - 1.57
+      - 1.57
+      - 1.57
+      - 1.57
+      - 1.57
+      - 1.57
 
-  action_lowpass_hz: 20.0  # cutoff frequency for the reconstructed action
+    maximum_joint_acceleration:
+      - 2.2
+      - 2.2
+      - 2.2
+      - 2.2
+      - 2.2
+      - 2.2
+
+    # Keep false until the complete command path has been verified.
+    start_armed: false

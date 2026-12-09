@@ -4,6 +4,7 @@ FROM nvidia/cuda:11.8.0-devel-ubuntu22.04
 ARG PYTORCH_VERSION=2.6.0
 ARG TORCHVISION_VERSION=0.21.0
 ARG TORCHAUDIO_VERSION=2.6.0
+ARG SETUPTOOLS_VERSION=79.0.1
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=en_US.UTF-8 \
@@ -26,7 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN python3 -m pip install --no-cache-dir --upgrade \
-      "pip<25" "setuptools==68.2.2" wheel
+      "pip<25" "setuptools==${SETUPTOOLS_VERSION}" wheel
 
 
 # =============================================================================

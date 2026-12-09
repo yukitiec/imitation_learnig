@@ -54,4 +54,5 @@ third_party/i2rt/
 external/
 .cache/
 datasets/
-
+build/
+install/

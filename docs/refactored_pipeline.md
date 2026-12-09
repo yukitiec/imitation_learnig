@@ -1166,16 +1166,27 @@ python3 scripts/launch.py training -- \
 ```
 - **training**
 ```bash
-python3 scripts/launch.py training -- \
+# if overwrite the json file
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
   act_runner train \
   --config \
-  /workspace/src/act_pkg/config/train_act.yaml
+  /workspace/src/act_pkg/config/train_act.yaml \
+  --seed 2 \
+  --overwrite
+
+# Not overwrite the existing file
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  act_runner train \
+  --config \
+  /workspace/src/act_pkg/config/train_act.yaml \
+  --seed 2 
 ```
 - **train five ensemble models with five seeds**
 ```bash
 python3 scripts/launch.py \
   training \
   --name imitation_training_seeds \
+  --overwrite
 
 # inside docker image
 for seed in 0 1 2
@@ -1229,18 +1240,68 @@ docker run \
     python3 -m pip check
 
     python3 - <<"PY"
-import cairo
-import cv_bridge
+import numpy as np
+import packaging
 import rclpy
 import setuptools
 import torch
 
-print("pycairo: OK")
-print("cv_bridge: OK")
-print("rclpy: OK")
-print("setuptools:", setuptools.__version__)
-print("PyTorch:", torch.__version__)
-print("CUDA available:", torch.cuda.is_available())
+from cv_bridge import CvBridge
+
+bridge = CvBridge()
+
+message = bridge.cv2_to_imgmsg(
+    np.zeros(
+        (4, 4, 3),
+        dtype=np.uint8,
+    ),
+    encoding="bgr8",
+)
+
+image = bridge.imgmsg_to_cv2(
+    message,
+    desired_encoding="bgr8",
+)
+
+assert image.shape == (
+    4,
+    4,
+    3,
+)
+
+print(
+    "NumPy:",
+    np.__version__,
+)
+
+print(
+    "packaging:",
+    packaging.__version__,
+)
+
+print(
+    "setuptools:",
+    setuptools.__version__,
+)
+
+print(
+    "PyTorch:",
+    torch.__version__,
+)
+
+print(
+    "CUDA build:",
+    torch.version.cuda,
+)
+
+print(
+    "CUDA available:",
+    torch.cuda.is_available(),
+)
+
+print(
+    "cv_bridge round trip: OK"
+)
 PY
   '
 ```
@@ -1253,6 +1314,72 @@ rclpy: OK
 setuptools: 79.0.1
 PyTorch: 2.6.0+cu118
 CUDA available: True
+```
+- Verify the LeRobot dependencies
+```bash
+docker run \
+  --rm \
+  --gpus all \
+  --entrypoint /bin/bash \
+  imitation-runtime:latest \
+  -lc '
+    python3 - <<"PY"
+import accelerate
+import av
+import datasets
+import deepdiff
+import diffusers
+import draccus
+import einops
+import gymnasium
+import huggingface_hub
+import imageio
+import jsonlines
+import lerobot
+import serial
+import torchcodec
+import wandb
+
+print(
+    "LeRobot runtime imports: OK"
+)
+PY
+  '
+
+## Expected : LeRobot runtime imports: OK
+```
+- Python OpenCV check
+```bash
+docker run \
+  --rm \
+  --entrypoint /bin/bash \
+  imitation-runtime:latest \
+  -lc '
+    python3 - <<"PY"
+import cv2
+import numpy
+
+print(
+    "OpenCV:",
+    cv2.__version__,
+)
+
+print(
+    "OpenCV module:",
+    cv2.__file__,
+)
+
+print(
+    "NumPy:",
+    numpy.__version__,
+)
+PY
+  '
+
+## Expected
+# OpenCV: 4.11.0
+# OpenCV module: /usr/local/lib/python3.10/dist-packages/cv2/__init__.py
+# NumPy: 1.26.4
 ```
 
 - Build the runtime workspace
@@ -1278,7 +1405,11 @@ colcon build \
   act_pkg \
   --event-handlers console_direct+
 # source
-set +u && source /workspace/install/setup.bash && set -u
+cd /workspace
+set +u
+source /opt/ros/humble/setup.bash
+source /workspace/install/setup.bash
+set -u
 
 # verify the generated custom message and ACT modules
 python3 - <<'PY'
@@ -1322,12 +1453,9 @@ python3 scripts/launch.py runtime -- \
 
 - Verify topics before ACT
 ```bash
-cd ~/batting_ws && ./start_imitation_tmux.sh
+cd ~/imitation_ws && ./start_imitation_tmux.sh
 # terminal 1 : run UR controller
-ros2 run ur_pkg ur_driver_node \
-  --ros-args \
-  --params-file \
-  /imitation_ws/src/ur_pkg/config/ur_driver.yaml
+ros2 run ur_pkg ur_driver_node --ros-args --params-file /workspace/src/ur_pkg/config/ur_driver.yaml
 
 # In another terminal
 # check robot state
@@ -1348,16 +1476,12 @@ ros2 topic hz \
 ```bash
 cd ~/batting_ws && ./start_imitation_tmux.sh
 # terminal 1 : run UR controller
-ros2 run ur_pkg ur_driver_node \
-  --ros-args \
-  --params-file \
-  /imitation_ws/src/ur_pkg/config/ur_driver.yaml
+ros2 run ur_pkg ur_driver_node --ros-args --params-file /workspace/src/ur_pkg/config/ur_driver.yaml
 
 # terminal 2: runs act inference
-ros2 run act_pkg act_inference_node \
+ros2 run act_pkg inference_node \
   --ros-args \
-  --params-file \
-  /workspace/src/act_pkg/config/deploy_act.yaml
+  --params-file /workspace/src/act_pkg/config/deploy_act.yaml
 
 # terminal 3 : check the output of ACT action
 ros2 topic echo \
@@ -1385,25 +1509,22 @@ ros2 topic info \
 - Move the robot by ACT
 
 ```bash
-cd ~/batting_ws && ./start_imitation_tmux.sh
+cd ~/imitation_ws && ./start_imitation_tmux.sh
 
 # terminal 1 : run UR controller
 ros2 run ur_pkg ur_driver_node \
   --ros-args \
-  --params-file \
-  /workspace/src/ur_pkg/config/ur_driver.yaml
+  --params-file  /workspace/src/ur_pkg/config/ur_driver.yaml
 
 #terminal 2 : ACT inference
 act_runner infer \
   --ros-args \
-  --params-file \
-  /workspace/src/act_pkg/config/deploy_act.yaml
+  --params-file  /workspace/src/act_pkg/config/deploy_act.yaml
 
 #terminal 3 : Filter ACT commands
 act_runner filter \
   --ros-args \
-  --params-file \
-  /workspace/src/act_pkg/config/deploy_act.yaml
+  --params-file  /workspace/src/act_pkg/config/deploy_act.yaml
 
 #terminal 4 : Dashboard, image capturing, logging
 ros2 launch cam_pkg \
@@ -1619,8 +1740,3 @@ action:
     robot_qdot_cmd[6]
 ```
 - Current dataset includes time_stamp, so computing the joint velocity is possible. Therefore, I did not include `qdot_cmd` in data.csv.
-```csv
-time,frame_index,stamp_ns,camera_source,image1_name,image2_name,sync_error_sec,q_gello_0,q_gello_1,q_gello_2,q_gello_3,q_gello_4,q_gello_5,gripper_gello,q_robot_0,q_robot_1,q_robot_2,q_robot_3,q_robot_4,q_robot_5,ee_x,ee_y,ee_z,ee_qx,ee_qy,ee_qz,ee_qw,ee_vx,ee_vy,ee_vz,ee_wx,ee_wy,ee_wz,fx,fy,fz,tx,ty,tz,image1_path,image2_path
-0.000000000,0,1796368891804052964,ximea,left,right,0.000000000,3.032680018,-0.123863463,0.022620731,-1.608037578,-4.706475096,1.592253692,0.001209077,3.032726526,-0.123869376,0.022626225,-1.608011385,-4.706461970,1.592273831,0.906096930,0.030432535,0.367930246,-0.069374036,0.003606076,0.996575248,0.044855485,-0.004550832,-0.025675890,0.012317031,-0.013982085,-0.040393799,-0.006487946,36.774282433,12.500938953,-20.933167646,0.104355779,-0.784588840,-0.538214922,images/image1/0000000000.png,images/image2/0000000000.png
-0.015231073,1,1796368891819284037,ximea,left,right,0.000000000,3.032680018,-0.123863463,0.022620731,-1.608037578,-4.706475096,1.592253692,0.001209077,3.032762289,-0.123841004,0.022585217,-1.607975145,-4.706437771,1.592229247,0.906099155,0.030462103,0.367921075,-0.069363166,0.003590465,0.996575897,0.044859135,-0.001587385,0.018403440,0.001742645,0.017789968,-0.008016900,0.004327545,36.660930375,12.502878384,-20.962007456,0.104359996,-0.781780944,-0.536079066,images/image1/0000000001.png,images/image2/0000000001.png
-```

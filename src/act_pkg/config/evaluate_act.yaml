@@ -26,20 +26,20 @@ evaluation:
   num_workers: 4
 
   maximum_joint_velocity:
-    - 0.25
-    - 0.25
-    - 0.25
-    - 0.5
-    - 0.5
-    - 0.5
+    - 1.57
+    - 1.57
+    - 1.57
+    - 1.57
+    - 1.57
+    - 1.57
 
   maximum_joint_acceleration:
-    - 0.5
-    - 0.5
-    - 0.5
-    - 1.0
-    - 1.0
-    - 1.0
+    - 2.2
+    - 2.2
+    - 2.2
+    - 2.2
+    - 2.2
+    - 2.2
 
   uncertainty_stop_threshold:
     - 0.03

@@ -7,13 +7,14 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Final
 
-ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_IMAGES = {
+ROOT: Final = Path(__file__).resolve().parents[1]
+DEFAULT_IMAGES: Final = {
     "training": "imitation-training:latest",
     "runtime": "imitation-runtime:latest",
 }
-SECRET_ENVIRONMENT_VARIABLES = ("HF_TOKEN", "WANDB_API_KEY")
+SECRET_ENVIRONMENT_VARIABLES: Final = ("HF_TOKEN", "WANDB_API_KEY")
 
 
 def require_command(command: str) -> None:
@@ -21,44 +22,38 @@ def require_command(command: str) -> None:
         raise RuntimeError(f"Required command was not found in PATH: {command}")
 
 
-def image_exists(image: str) -> bool:
+def run_quiet(arguments: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["docker", "image", "inspect", image],
+        arguments,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        check=False,
-    ).returncode == 0
-
-
-def remove_existing_container(name: str, force: bool) -> None:
-    result = subprocess.run(
-        ["docker", "container", "inspect", name],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        text=True,
         check=False,
     )
-    if result.returncode != 0:
+
+
+def image_exists(image: str) -> bool:
+    return run_quiet(["docker", "image", "inspect", image]).returncode == 0
+
+
+def remove_existing_container(name: str, replace: bool) -> None:
+    if run_quiet(["docker", "container", "inspect", name]).returncode != 0:
         return
-    if not force:
+    if not replace:
         raise RuntimeError(
-            f"Container '{name}' already exists. Use --replace to remove it explicitly."
+            f"Container '{name}' already exists. Use --replace to remove it."
         )
     print(f"Removing existing container: {name}")
     subprocess.run(["docker", "rm", "--force", name], check=True)
 
 
-def gpu_healthy() -> bool:
-    return subprocess.run(
-        ["nvidia-smi"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    ).returncode == 0
+def gpu_is_available() -> bool:
+    return run_quiet(["nvidia-smi"]).returncode == 0
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Launch the training or ROS runtime imitation-learning container."
+        description="Launch an imitation-learning training or ROS runtime container."
     )
     parser.add_argument("mode", choices=tuple(DEFAULT_IMAGES))
     parser.add_argument("--image", help="Override the Docker image name.")
@@ -69,110 +64,147 @@ def parse_args() -> argparse.Namespace:
         "--replace",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Remove an existing container with the same name (default: true).",
+        help="Replace an existing container with the same name (default: true).",
     )
     parser.add_argument(
         "--read-only-workspace",
         action="store_true",
-        help="Mount /workspace read-only. Not suitable for training outputs.",
+        help="Mount /workspace read-only.",
     )
-    args, command = parser.parse_known_args()
+    parser.add_argument(
+        "--gui",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Forward the host X11 display. Defaults to enabled for runtime when DISPLAY is set.",
+    )
+    parser.add_argument(
+        "--privileged",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use privileged mode for the ROS runtime (default: true).",
+    )
+    arguments, command = parser.parse_known_args()
     if command[:1] == ["--"]:
         command = command[1:]
-    args.command = command
-    return args
+    arguments.command = command
+    return arguments
 
 
-def append_forwarded_environment(command: list[str], variable: str) -> None:
-    # Passing only the variable name prevents the secret value from appearing
-    # in Python tracebacks or the docker command representation.
+def forward_secret(command: list[str], variable: str) -> None:
     if os.environ.get(variable):
         command.extend(["--env", variable])
 
 
+def enable_x11_for_root() -> bool:
+    require_command("xhost")
+    result = subprocess.run(
+        ["xhost", "+SI:localuser:root"], check=False, text=True
+    )
+    if result.returncode != 0:
+        raise RuntimeError("xhost could not authorize container root for the X server")
+    return True
+
+
+def disable_x11_for_root() -> None:
+    subprocess.run(
+        ["xhost", "-SI:localuser:root"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
 def main() -> None:
-    args = parse_args()
+    arguments = parse_args()
     require_command("docker")
 
     if not ROOT.is_dir():
         raise RuntimeError(f"Workspace was not found: {ROOT}")
 
     user = os.environ.get("USER") or str(os.getuid())
-    image = args.image or os.environ.get(
-        f"IMITATION_{args.mode.upper()}_IMAGE", DEFAULT_IMAGES[args.mode]
+    image = arguments.image or os.environ.get(
+        f"IMITATION_{arguments.mode.upper()}_IMAGE", DEFAULT_IMAGES[arguments.mode]
     )
-    name = args.name or f"imitation_{args.mode}_{user}"
+    name = arguments.name or f"imitation_{arguments.mode}_{user}"
 
     if not image_exists(image):
-        raise RuntimeError(
-            f"Docker image '{image}' does not exist. Build it before launching."
-        )
+        raise RuntimeError(f"Docker image '{image}' does not exist. Build it first.")
+    remove_existing_container(name, arguments.replace)
 
-    remove_existing_container(name, args.replace)
+    use_gpu = not arguments.no_gpu
+    if use_gpu and not gpu_is_available():
+        raise RuntimeError("nvidia-smi failed. Repair NVIDIA support or use --no-gpu.")
 
-    use_gpu = not args.no_gpu
-    if use_gpu and not gpu_healthy():
-        raise RuntimeError(
-            "nvidia-smi failed. Repair the host NVIDIA driver or use --no-gpu."
-        )
+    gui_requested = arguments.gui
+    if gui_requested is None:
+        gui_requested = arguments.mode == "runtime" and bool(os.environ.get("DISPLAY"))
+    if gui_requested and not os.environ.get("DISPLAY"):
+        raise RuntimeError("GUI forwarding was requested, but DISPLAY is not set")
+    if gui_requested and not Path("/tmp/.X11-unix").is_dir():
+        raise RuntimeError("GUI forwarding was requested, but /tmp/.X11-unix is unavailable")
 
-    workspace_mode = "ro" if args.read_only_workspace else "rw"
-    command = ["docker", "run"]
-    if not args.keep:
-        command.append("--rm")
+    workspace_mode = "ro" if arguments.read_only_workspace else "rw"
+    docker_command = ["docker", "run"]
+    if not arguments.keep:
+        docker_command.append("--rm")
 
-    command.extend(
+    docker_command.extend(
         [
-            "--name",
-            name,
+            "--name", name,
             "--network=host",
             "--ipc=host",
             "--shm-size=16g",
             "--workdir=/workspace",
-            "--env",
-            "IMITATION_WS_ROOT=/workspace",
-            "--env",
-            "HF_HOME=/workspace/.cache/huggingface",
-            "--env",
-            "TORCH_HOME=/workspace/.cache/torch",
-            "--volume",
-            f"{ROOT}:/workspace:{workspace_mode}",
+            "--env", "IMITATION_WS_ROOT=/workspace",
+            "--env", "HF_HOME=/workspace/.cache/huggingface",
+            "--env", "TORCH_HOME=/workspace/.cache/torch",
+            "--volume", f"{ROOT}:/workspace:{workspace_mode}",
         ]
     )
 
     for variable in SECRET_ENVIRONMENT_VARIABLES:
-        append_forwarded_environment(command, variable)
+        forward_secret(docker_command, variable)
 
     if use_gpu:
-        command.extend(["--gpus", "all"])
+        docker_command.extend(["--gpus", "all"])
 
-    if args.mode == "runtime":
-        command.extend(
+    if arguments.mode == "runtime":
+        if arguments.privileged:
+            docker_command.append("--privileged")
+        docker_command.extend(["--volume", "/dev/bus/usb:/dev/bus/usb:rw"])
+
+    x11_authorized = False
+    if gui_requested:
+        x11_authorized = enable_x11_for_root()
+        docker_command.extend(
             [
-                "--privileged",
-                "--volume",
-                "/dev/bus/usb:/dev/bus/usb:rw",
+                "--env", f"DISPLAY={os.environ['DISPLAY']}",
+                "--env", "QT_X11_NO_MITSHM=1",
+                "--volume", "/tmp/.X11-unix:/tmp/.X11-unix:rw",
             ]
         )
 
+    docker_command.extend(["--interactive"])
     if sys.stdin.isatty() and sys.stdout.isatty():
-        command.extend(["--interactive", "--tty"])
-    else:
-        command.append("--interactive")
+        docker_command.append("--tty")
 
-    container_command = args.command or ["bash"]
-    command.extend([image, *container_command])
+    container_command = arguments.command or ["bash"]
+    docker_command.extend([image, *container_command])
 
     print(f"Workspace: {ROOT}")
-    print(f"Mode: {args.mode}")
+    print(f"Mode: {arguments.mode}")
     print(f"Image: {image}")
     print(f"Container: {name}")
     print(f"GPU: {'enabled' if use_gpu else 'disabled'}")
+    print(f"X11 GUI: {'enabled' if gui_requested else 'disabled'}")
 
     try:
-        subprocess.run(command, check=True)
+        subprocess.run(docker_command, check=True)
     except subprocess.CalledProcessError as error:
         raise SystemExit(error.returncode) from error
+    finally:
+        if x11_authorized:
+            disable_x11_for_root()
 
 
 if __name__ == "__main__":

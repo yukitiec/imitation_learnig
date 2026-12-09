@@ -3,18 +3,21 @@ ur_driver_node:
     robot_ip: "192.168.58.1"
     rtde_frequency_hz: 500.0
 
-    command_timeout_sec: 0.10
-    speedj_acceleration: 6.28
+    command_timeout_sec: 0.25
+    speedj_acceleration: 2.21
 
     maximum_joint_velocity:
-      - 4.71
-      - 4.71
-      - 4.71
-      - 4.71
-      - 4.71
-      - 4.71
+      - 1.57
+      - 1.57
+      - 1.57
+      - 1.57
+      - 1.57
+      - 1.57
 
-    start_enabled: false
+    start_enabled: false # false : start moving after obtaining valid flag.
+    synchronize_with_filter: true
+    require_fresh_command_before_enable: true
+    filter_arm_timeout_sec: 0.50
 
     enable_singularity_protection: false
     singularity_slow_threshold: 0.020
