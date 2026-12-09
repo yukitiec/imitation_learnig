@@ -1,3 +1,5 @@
+# Change episode name and dashboard video.
+
 cam_publish_node:
   ros__parameters:
     # Select one camera system. XIMEA and RealSense are mutually exclusive.

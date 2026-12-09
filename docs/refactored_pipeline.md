@@ -1003,7 +1003,8 @@ do
     act_runner train \
     --config \
     /workspace/src/act_pkg/config/train_act.yaml \
-    --seed "${seed}"
+    --seed "${seed}" \
+	--overwrite
 done
 # Expected outputs
 outputs/act/batting_v1/
@@ -1172,13 +1173,19 @@ python3 scripts/launch.py training -- \
 ```
 - **train five ensemble models with five seeds**
 ```bash
-for seed in 0 1 2 3 4
+python3 scripts/launch.py \
+  training \
+  --name imitation_training_seeds \
+
+# inside docker image
+for seed in 0 1 2
 do
   python3 scripts/launch.py training -- \
     act_runner train \
     --config \
     /workspace/src/act_pkg/config/train_act.yaml \
-    --seed "${seed}"
+    --seed "${seed}" \
+	--overwrite
 done
 ```
 - **Offline evaluation**
@@ -1188,27 +1195,82 @@ python3 scripts/launch.py training -- \
   --config \
   /workspace/src/act_pkg/config/evaluate_act.yaml
 ```
-- **Tensorboard**
+- **Tensorboard by Wandb**
 ```bash
-python3 scripts/launch.py training \
-  --name imitation_tensorboard \
-  -- \
-  tensorboard \
-  --logdir /workspace/outputs/act \
-  --host 0.0.0.0 \
-  --port 6006
+# Inspect the W&B log
+grep -R -E \
+  'View run at|View project at|wandb.ai|project|entity' \
+  ~/imitation_ws/outputs/act/batting_v1/seed_2/wandb \
+  --exclude='*.wandb' \
+  2>/dev/null
+
+# Links are usually shown at the tail
+# look for View run at: https://wandb.ai/<entity>/<project>/runs/wz5ue2j0
+# The URL printed by W&B is the easiest way to open the training dashboard.
 ```
 
 ## Phase 3 : online deployment of ACT
 
 ### Setup
+- Test the image without normal entrypoint
+```bash
+docker run \
+  --rm \
+  --gpus all \
+  --entrypoint /bin/bash \
+  imitation-runtime:latest \
+  -lc '
+    set -e
+
+    set +u
+    source /opt/ros/humble/setup.bash
+    set -u
+
+    python3 -m pip check
+
+    python3 - <<"PY"
+import cairo
+import cv_bridge
+import rclpy
+import setuptools
+import torch
+
+print("pycairo: OK")
+print("cv_bridge: OK")
+print("rclpy: OK")
+print("setuptools:", setuptools.__version__)
+print("PyTorch:", torch.__version__)
+print("CUDA available:", torch.cuda.is_available())
+PY
+  '
+```
+- Expected output
+```text
+No broken requirements found.
+pycairo: OK
+cv_bridge: OK
+rclpy: OK
+setuptools: 79.0.1
+PyTorch: 2.6.0+cu118
+CUDA available: True
+```
+
 - Build the runtime workspace
 ```bash
-cd ~/imitation_ws && python3 scripts/launch.py runtime
+cd ~/imitation_ws && python3 scripts/launch.py runtime --name imitation_runtime_build --keep
 
 set +u && source /opt/ros/humble/setup.bash && set -u
 # build
-cd /workspace && colcon build \
+cd /workspace 
+## Optional
+rm -rf \
+  build/act_pkg \
+  build/cam_pkg \
+  install/act_pkg \
+  install/cam_pkg
+
+#build
+colcon build \
   --symlink-install \
   --packages-select \
   ur_pkg \
@@ -1217,7 +1279,47 @@ cd /workspace && colcon build \
   --event-handlers console_direct+
 # source
 set +u && source /workspace/install/setup.bash && set -u
+
+# verify the generated custom message and ACT modules
+python3 - <<'PY'
+import rclpy
+
+from cam_pkg.msg import (
+    SynchronizedImages,
+)
+
+from act_pkg.filter_node import (
+    ACTCommandFilterNode,
+)
+
+from act_pkg.inference_node import (
+    ACTInferenceNode,
+)
+
+print("Workspace runtime imports: OK")
+PY
+
+# Expected
+#~/imitation_ws/build
+#~/imitation_ws/install
+#~/imitation_ws/log
+
+# Test the command filter
+cd ~/imitation_ws && python3 scripts/launch.py runtime -- \
+  act_runner filter \
+  --ros-args \
+  --params-file \
+  /workspace/src/act_pkg/config/deploy_act.yaml
+# Expected : ACT command filter started DISARMED
+
+# Test inference
+python3 scripts/launch.py runtime -- \
+  act_runner infer \
+  --ros-args \
+  --params-file \
+  /workspace/src/act_pkg/config/deploy_act.yaml
 ```
+
 - Verify topics before ACT
 ```bash
 cd ~/batting_ws && ./start_imitation_tmux.sh
@@ -1280,7 +1382,7 @@ ros2 topic info \
   /robot_qdot_cmd \
   --verbose
 ```
-- Move the robot
+- Move the robot by ACT
 
 ```bash
 cd ~/batting_ws && ./start_imitation_tmux.sh
@@ -1289,38 +1391,49 @@ cd ~/batting_ws && ./start_imitation_tmux.sh
 ros2 run ur_pkg ur_driver_node \
   --ros-args \
   --params-file \
-  /gello/ros2_ws/src/ur_pkg/config/ur_driver_gello.yaml
+  /workspace/src/ur_pkg/config/ur_driver.yaml
 
-#terminal 2 : run gello controller
-ros2 launch gello_ros2 gello_step1.launch.py \
-  use_simulation:=false
-
-#terminal 3 : run UR safety controller for emergency
-ros2 run ur_pkg gello_ur_safety_controller \
+#terminal 2 : ACT inference
+act_runner infer \
   --ros-args \
   --params-file \
-  /gello/ros2_ws/src/ur_pkg/config/gello_ur_safety.yaml
+  /workspace/src/act_pkg/config/deploy_act.yaml
 
-#terminal 4 : start gello-based ur controller if alignment is precise enough
+#terminal 3 : Filter ACT commands
+act_runner filter \
+  --ros-args \
+  --params-file \
+  /workspace/src/act_pkg/config/deploy_act.yaml
+
+#terminal 4 : Dashboard, image capturing, logging
+ros2 launch cam_pkg \
+  data_collection.launch.py \
+  config:=/workspace/src/cam_pkg/config/data_collection.yaml
+
+#terminal 5 : start gello-based ur controller if alignment is precise enough
 # Reset if required
-ros2 service call /gello/reset_stop \
+ros2 service call \
+  /learning_controller/reset_stop \
   std_srvs/srv/Trigger \
   "{}"
 
 # Arm (Start teleoperation)
-ros2 service call /gello/arm \
+ros2 service call \
+  /learning_controller/arm \
   std_srvs/srv/SetBool \
   "{data: true}"
  
 # Disarm (stop)
-ros2 service call /gello/arm \
+ros2 service call \
+  /learning_controller/arm \
   std_srvs/srv/SetBool \
   "{data: false}"
 
-#terminal 5 : Dashboard, image capturing, logging
-ros2 launch cam_pkg \
-  data_collection.launch.py \
-  config:=/gello/ros2_ws/src/cam_pkg/config/data_collection.yaml
+#terminal 6: Monitor
+ros2 topic hz /q_robot
+ros2 topic hz /camera/synchronized_images
+ros2 topic hz /learned_qdot_raw
+ros2 topic hz /robot_qdot_cmd
 ```
 
 
@@ -1344,16 +1457,20 @@ ros2 run act_pkg act_inference_node \
 ```text
 ├── act_pkg/
 │   ├── act_pkg/
-│   │   ├── inference_node.py (DONE)
-│   │   ├── observation_buffer.py (DONE)
-│   │   ├── policy_adapter.py (DONE)
-│   │   └── runner.py (DONE)
+│   │   ├── inference_node.py 		(DONE)
+│   │   ├── observation_buffer.py 	(DONE)
+│   │   ├── policy_adapter.py 		(DONE)
+│   │   └── runner.py 				(DONE)
+│   │   └── filter_node.py 			(DONE)
 │   └── config/
-│       └── deploy_act.yaml (DONE)
+│       └── deploy_act.yaml			(DONE)
 ├── cam_pkg/
 │   └── src/
-│       ├── data_logger_node.cpp (DONE)
-│       └── display_node.cpp (DONE)
+│       ├── data_logger_node.cpp  	(DONE)
+│       └── display_node.cpp 		(DONE)
+    │   ├── config/
+    │   │   ├── data_collection.yaml					(DONE)
+    │   │   └── data_collection.batting_reference.yaml	(DONE)
 └── README_PHASE3.md
 ```
 
@@ -1392,30 +1509,39 @@ ACT deployment:
         ▼
   /robot_qdot_cmd
 ```
+- `filter_node.py`
+1. finite-value and shape validation;
+2. prediction watchdog;
+3. 20 Hz first-order low-pass filtering;
+	- variable-time-step exponential first-order update
+	- $\alpha = 1-e^{-2\pi f_c\Delta t}$
+	- $y_k = y_{k-1}+ \alpha(x_k-y_{k-1})$
+4. per-joint velocity clipping;
+5. per-joint acceleration limiting;
+$$
+\dot q_{cmd,k}
+\in
+[
+\dot q_{cmd,k-1}-a_{max}\Delta t,\,
+\dot q_{cmd,k-1}+a_{max}\Delta t
+]
+$$
+6. explicit arming;
+7. latched stop;
+8. zero output while disarmed or faulted.
 
-- data logging is sometimes awkward
-	- `q_robot_*` usually show `nan`
-```bash
-Traceback (most recent call last):
-  File "/usr/local/bin/act_runner", line 8, in <module>
-    sys.exit(main())
-  File "/workspace/src/act_pkg/act_pkg/runner.py", line 36, in main
-    handler(list(remaining))
-  File "/workspace/src/act_pkg/act_pkg/dataset_converter.py", line 498, in main
-    convert(arguments.config, arguments.split)
-  File "/workspace/src/act_pkg/act_pkg/dataset_converter.py", line 474, in convert
-    reports[split_name] = convert_split(
-  File "/workspace/src/act_pkg/act_pkg/dataset_converter.py", line 408, in convert_split
-    prepared = [
-  File "/workspace/src/act_pkg/act_pkg/dataset_converter.py", line 409, in <listcomp>
-    prepare_episode(episode, dataset_config, limits) for episode in episodes
-  File "/workspace/src/act_pkg/act_pkg/dataset_converter.py", line 266, in prepare_episode
-    rows, times, states = read_episode(episode, dataset_config)
-  File "/workspace/src/act_pkg/act_pkg/dataset_converter.py", line 149, in read_episode
-    states[row_index, joint] = finite_float(
-  File "/workspace/src/act_pkg/act_pkg/dataset_converter.py", line 81, in finite_float
-    raise ValueError(
-ValueError: Non-finite value for 'q_robot_0' in episode_000007, row 5
+```text
+raw ACT action
+    ↓
+low-pass filter
+    ↓
+velocity clipping
+    ↓
+acceleration limiting
+    ↓
+final velocity clipping
+    ↓
+/robot_qdot_cmd
 ```
 
 ### File Structure

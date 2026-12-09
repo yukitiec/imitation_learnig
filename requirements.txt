@@ -10,7 +10,6 @@ pyrealsense2
 pyspacemouse
 pyzmq
 quaternion
-setuptools
 termcolor
 tyro
 ur-rtde

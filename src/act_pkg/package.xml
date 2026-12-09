@@ -1,20 +1,27 @@
 <?xml version="1.0"?>
 <package format="3">
-<name>act_pkg</name>
-<version>0.1.0</version>
-<description>UR5e ACT dataset conversion, training, and evaluation.</description>
-<maintainer email="kawawaki@g.ecc.u-tokyo.ac.jp">yuki</maintainer>
-<license>Apache-2.0</license>
-<exec_depend>python3-numpy</exec_depend>
-<exec_depend>rclpy</exec_depend>
-<exec_depend>cv_bridge</exec_depend>
-<exec_depend>sensor_msgs</exec_depend>
-<exec_depend>geometry_msgs</exec_depend>
-<exec_depend>std_msgs</exec_depend>
-<exec_depend>cam_pkg</exec_depend>
-<exec_depend>python3-numpy</exec_depend>
-<exec_depend>python3-opencv</exec_depend>
-<export>
-<build_type>ament_python</build_type>
-</export>
+  <name>act_pkg</name>
+  <version>0.1.1</version>
+  <description>UR5e ACT dataset conversion, training, evaluation, and ROS runtime inference.</description>
+  <maintainer email="kawawaki@g.ecc.u-tokyo.ac.jp">yuki</maintainer>
+  <license>Apache-2.0</license>
+
+  <!-- Runtime Python/data dependencies used by training and evaluation. -->
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
+
+  <!-- ROS dependencies are resolved in Dockerfile.runtime/rosdep. They are
+       intentionally absent from Dockerfile.training; runner.py lazy-loads ROS
+       modules only for infer/filter commands. -->
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>cv_bridge</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>cam_pkg</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
 </package>

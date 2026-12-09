@@ -135,14 +135,17 @@ private:
     if (queue.empty()) {return false;}
     const auto it = std::min_element(queue.begin(), queue.end(),
       [target_ns](const TimedSample & a, const TimedSample & b) {
-        return std::llabs(a.stamp_ns-target_ns) < std::llabs(b.stamp_ns-target_ns);});
+        return std::llabs(a.stamp_ns-target_ns) < std::llabs(b.stamp_ns-target_ns);
+	});
     age_sec = std::abs(static_cast<double>(it->stamp_ns-target_ns)) * 1.0e-9;
     if (age_sec > max_age_sec_ || !finitePrefix(it->values, count)) {return false;}
     output.assign(it->values.begin(), it->values.begin() + count); return true;
   }
 
   static Values missing(std::size_t count)
-  {return Values(count, std::numeric_limits<double>::quiet_NaN());}
+  {
+	return Values(count, std::numeric_limits<double>::quiet_NaN());
+  }
 
   void record(const cam_pkg::msg::SynchronizedImages & msg)
   {
@@ -151,6 +154,7 @@ private:
     Values robot, gello, gripper, pose, twist, force, raw, command, uncertainty;
     double robot_age=0.0, gello_age=0.0, pose_age=0.0, twist_age=0.0, force_age=0.0, unused=0.0;
     bool robot_ok, gello_ok, pose_ok, twist_ok, force_ok;
+
     {
       std::lock_guard<std::mutex> lock(mutex_);
       robot_ok=nearest(robot_,stamp_ns,DOF,robot,robot_age);
@@ -158,20 +162,32 @@ private:
       pose_ok=nearest(pose_,stamp_ns,7,pose,pose_age);
       twist_ok=nearest(twist_,stamp_ns,DOF,twist,twist_age);
       force_ok=nearest(force_,stamp_ns,DOF,force,force_age);
-      if(!nearest(gripper_,stamp_ns,1,gripper,unused))gripper=missing(1);
-      if(!nearest(raw_,stamp_ns,DOF,raw,unused))raw=missing(DOF);
-      if(!nearest(command_,stamp_ns,DOF,command,unused))command=missing(DOF);
-      if(!nearest(uncertainty_,stamp_ns,DOF,uncertainty,unused))uncertainty=missing(DOF);
+      if(!nearest(gripper_,stamp_ns,1,gripper,unused))
+		gripper=missing(1);
+      if(!nearest(raw_,stamp_ns,DOF,raw,unused))
+	  	raw=missing(DOF);
+      if(!nearest(command_,stamp_ns,DOF,command,unused))
+	  	command=missing(DOF);
+      if(!nearest(uncertainty_,stamp_ns,DOF,uncertainty,unused))
+	  	uncertainty=missing(DOF);
     }
+
     if ((require_robot_&&!robot_ok)||(require_gello_&&!gello_ok)||(require_pose_&&!pose_ok)||
       (require_twist_&&!twist_ok)||(require_force_&&!force_ok)) {
       ++dropped_;
       RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,
         "Dropped image: robot=%d gello=%d pose=%d twist=%d force=%d",
-        robot_ok,gello_ok,pose_ok,twist_ok,force_ok); return;
+        robot_ok,gello_ok,pose_ok,twist_ok,force_ok); 
+	  return;
     }
-    if(!robot_ok)robot=missing(DOF); if(!gello_ok)gello=missing(DOF);
-    if(!pose_ok)pose=missing(7); if(!twist_ok)twist=missing(DOF); if(!force_ok)force=missing(DOF);
+    if(!robot_ok)
+		robot=missing(DOF); if(!gello_ok)gello=missing(DOF);
+    if(!pose_ok)
+		pose=missing(7); 
+	if(!twist_ok)
+		twist=missing(DOF); 
+	if(!force_ok)
+		force=missing(DOF);
 
     try {
       const std::string index=padded(frame_count_);
@@ -181,32 +197,61 @@ private:
       const cv::Mat image2=cv_bridge::toCvCopy(msg.image2,msg.image2.encoding)->image;
       const std::vector<int> options={cv::IMWRITE_PNG_COMPRESSION,png_compression_};
       if(image1.empty()||image2.empty()||!cv::imwrite((episode_dir_/rel1).string(),image1,options)||
-        !cv::imwrite((episode_dir_/rel2).string(),image2,options)) throw std::runtime_error("image write failed");
-      if(!started_){first_stamp_ns_=stamp_ns;started_=true;}
+        !cv::imwrite((episode_dir_/rel2).string(),image2,options)) 
+		throw std::runtime_error("image write failed");
+      if(!started_){
+		first_stamp_ns_=stamp_ns;started_=true;
+	  }
       csv_<<std::fixed<<std::setprecision(9)<<double(stamp_ns-first_stamp_ns_)*1e-9<<','
           <<frame_count_<<','<<stamp_ns<<','<<msg.source<<','<<msg.image1_name<<','<<msg.image2_name<<','
           <<msg.synchronization_error_sec<<','<<robot_age<<','<<gello_age<<','<<pose_age<<','<<twist_age<<','<<force_age<<',';
-      write(gello);write(gripper);write(robot);write(pose);write(twist);write(force);write(raw);write(command);write(uncertainty);
+      
+	  write(gello);write(gripper);write(robot);write(pose);write(twist);write(force);write(raw);write(command);write(uncertainty);
       csv_<<rel1.string()<<','<<rel2.string()<<'\n';
-      if(!csv_) throw std::runtime_error("CSV write failed");
-      ++frame_count_; if(frame_count_%static_cast<uint64_t>(flush_frames_)==0)csv_.flush();
-    } catch(const std::exception & e){++dropped_;RCLCPP_ERROR(get_logger(),"Logging failed: %s",e.what());}
+      if(!csv_) 
+	  	throw std::runtime_error("CSV write failed");
+      ++frame_count_; 
+	  if(frame_count_%static_cast<uint64_t>(flush_frames_)==0)
+	  	csv_.flush();
+    } catch(const std::exception & e){
+		++dropped_;
+		RCLCPP_ERROR(get_logger(),"Logging failed: %s",e.what());
+	}
   }
 
-  void write(const Values & values){for(double value:values)csv_<<value<<',';}
-  static std::string padded(uint64_t value){std::ostringstream s;s<<std::setw(10)<<std::setfill('0')<<value;return s.str();}
+  void write(const Values & values){
+	for(double value:values)
+		csv_<<value<<',';
+  }
+  
+  static std::string padded(uint64_t value){
+	std::ostringstream s;
+	s<<std::setw(10)<<std::setfill('0')<<value;
+	return s.str();
+  }
+  
   void writeHeader(){
     csv_<<"time,frame_index,stamp_ns,camera_source,image1_name,image2_name,sync_error_sec,"
       "robot_age_sec,gello_age_sec,pose_age_sec,twist_age_sec,force_age_sec,";
-    for(size_t i=0;i<DOF;++i)csv_<<"q_gello_"<<i<<','; csv_<<"gripper_gello,";
-    for(size_t i=0;i<DOF;++i)csv_<<"q_robot_"<<i<<',';
+    for(size_t i=0;i<DOF;++i)
+		csv_<<"q_gello_"<<i<<','; csv_<<"gripper_gello,";
+    for(size_t i=0;i<DOF;++i)
+		csv_<<"q_robot_"<<i<<',';
     csv_<<"ee_x,ee_y,ee_z,ee_qx,ee_qy,ee_qz,ee_qw,ee_vx,ee_vy,ee_vz,ee_wx,ee_wy,ee_wz,fx,fy,fz,tx,ty,tz,";
-    for(size_t i=0;i<DOF;++i)csv_<<"learned_qdot_raw_"<<i<<',';
-    for(size_t i=0;i<DOF;++i)csv_<<"robot_qdot_cmd_"<<i<<',';
-    for(size_t i=0;i<DOF;++i)csv_<<"learning_uncertainty_"<<i<<',';
+    for(size_t i=0;i<DOF;++i)
+		csv_<<"learned_qdot_raw_"<<i<<',';
+    for(size_t i=0;i<DOF;++i)
+		csv_<<"robot_qdot_cmd_"<<i<<',';
+    for(size_t i=0;i<DOF;++i)
+		csv_<<"learning_uncertainty_"<<i<<',';
     csv_<<"image1_path,image2_path\n";
   }
-  void writeMetadata()const{std::ofstream f(episode_dir_/"metadata.json");if(f)f<<"{\n  \"frames\": "<<frame_count_<<",\n  \"dropped_frames\": "<<dropped_<<",\n  \"max_state_age_sec\": "<<max_age_sec_<<"\n}\n";}
+
+  void writeMetadata()const{
+	std::ofstream f(episode_dir_/"metadata.json");
+	if (f)
+		f<<"{\n  \"frames\": "<<frame_count_<<",\n  \"dropped_frames\": "<<dropped_<<",\n  \"max_state_age_sec\": "<<max_age_sec_<<"\n}\n";
+  }
 
   std::string output_root_,episode_name_;fs::path episode_dir_,image1_dir_,image2_dir_;
   double max_age_sec_{0.05};int max_samples_{4000},flush_frames_{30},png_compression_{2};
@@ -221,4 +266,10 @@ private:
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr twist_sub_;
 };
 }  // namespace cam_pkg
-int main(int argc,char ** argv){rclcpp::init(argc,argv);rclcpp::spin(std::make_shared<cam_pkg::DataLoggerNode>());rclcpp::shutdown();return 0;}
+
+int main(int argc,char ** argv){
+	rclcpp::init(argc,argv);
+	rclcpp::spin(std::make_shared<cam_pkg::DataLoggerNode>());
+	rclcpp::shutdown();
+	return 0;
+}

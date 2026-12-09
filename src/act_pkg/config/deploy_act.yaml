@@ -1,40 +1,35 @@
 act_inference_node:
   ros__parameters:
-    # One or more LeRobot ACT pretrained_model directories.
     checkpoints:
       - /workspace/outputs/act/batting_v1/seed_2/checkpoints/last/pretrained_model
-
-    # Runtime inference configuration.
     device: cuda
+    # ACT inference frequency.
     inference_rate_hz: 20.0
     image_size: [512, 512]
     maximum_inference_age_sec: 0.10
     maximum_image_age_sec: 0.10
     maximum_state_age_sec: 0.05
-
-    # Inference publishes /learned_qdot_raw only. This flag documents that the
-    # deployment starts without physical command authority.
     physically_disabled: true
-
-    # These must match the features used when the policy was trained.
+    # input information
     use_ee_pose: false
     use_ee_twist: false
     use_ft: false
 
-act_command_filter_node:
-  ros__parameters:
-    # The filter publishes zero velocity until explicitly armed through
-    # /learning_controller/arm. Keep this false for initial deployment tests.
-    start_armed: false
+  # Admissible joint velocity and acceleration.
+  maximum_joint_velocity:
+    - 0.25
+    - 0.25
+    - 0.25
+    - 0.5
+    - 0.5
+    - 0.5
 
-    # The control loop is faster than ACT inference so acceleration limiting
-    # and watchdog output are applied uniformly between new predictions.
-    control_rate_hz: 100.0
-    command_timeout_sec: 0.10
+  maximum_joint_acceleration:
+    - 0.5
+    - 0.5
+    - 0.5
+    - 1.0
+    - 1.0
+    - 1.0
 
-    # First-order low-pass cutoff. It must remain below half control_rate_hz.
-    action_lowpass_hz: 20.0
-
-    # Per-joint hard limits applied after filtering.
-    maximum_joint_velocity: [0.25, 0.25, 0.25, 0.50, 0.50, 0.50]
-    maximum_joint_acceleration: [0.50, 0.50, 0.50, 1.00, 1.00, 1.00]
+  action_lowpass_hz: 20.0  # cutoff frequency for the reconstructed action
