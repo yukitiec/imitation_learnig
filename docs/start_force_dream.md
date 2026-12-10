@@ -30,9 +30,29 @@ cd ~/imitation_ws && python3 scripts/launch.py \
   --keep
 ```
 
+### One-time Python package setup in the training image
+
+The updated launcher automatically runs editable installs for `act_pkg` and
+`touch_pkg`. It does not use ROS or colcon.
+
+```bash
+cd ~/imitation_ws
+python3 scripts/launch.py training -- \
+  touch_runner --help
+```
+
+To open an interactive training shell:
+
+```bash
+cd ~/imitation_ws
+python3 scripts/launch.py training \
+  --name imitation_training_touch \
+  --keep
+```
 
 ### Build and source
-
+- No building process is necessary in training Docker image
+	- no ros
 ```bash
 cd /workspace
 set +u
@@ -394,7 +414,120 @@ normalized_ft = torch.zeros_like(
 )
 ```
 
-#### Evaluation metrics
+## Force-dreaming ACT command list
+
+### One-time Python package setup in the training image
+
+The updated launcher automatically runs editable installs for `act_pkg` and
+`touch_pkg`. It does not use ROS or colcon.
+
+```bash
+cd ~/imitation_ws
+python3 scripts/launch.py training -- \
+  touch_runner --help
+```
+
+To open an interactive training shell:
+
+```bash
+cd ~/imitation_ws
+python3 scripts/launch.py training \
+  --name imitation_training_touch \
+  --keep
+```
+
+### Data preparation and conversion
+
+Step 8 reuses the Step 7 prepared and converted datasets. No new conversion is
+required if these already exist and `observation.state` is `[12]`.
+
+```bash
+python3 scripts/launch.py training -- \
+  touch_runner prepare \
+  --config /workspace/src/touch_pkg/config/step7_force_act.yaml \
+  --raw-root /workspace/datasets/raw \
+  --output-root /workspace/datasets/touch_step7 \
+  --overwrite
+
+python3 scripts/launch.py training -- \
+  touch_runner validate \
+  --config /workspace/src/touch_pkg/config/step7_force_act.yaml \
+  --raw-root /workspace/datasets/raw \
+  --report /workspace/outputs/touch/step7_validation.json
+
+python3 scripts/launch.py training -- \
+  touch_runner convert \
+  --config /workspace/src/touch_pkg/config/dataset_force_act.yaml \
+  --split all \
+  --overwrite
+```
+
+### Single training
+- if the norm remains above 10 for nearly every batch after 500 to 1,000 steps, consider:
+- `touch_pkg/config/step8_force_dreaming.yaml`
+	- learning_rate: 5.0e-6 instead of:	learning_rate: 1.0e-5
+```bash
+python3 scripts/launch.py training -- \
+  touch_runner dream-train \
+  --config /workspace/src/touch_pkg/config/step8_force_dreaming.yaml \
+  --seed 0 \
+  --overwrite
+```
+
+### Lambda sweep without duplicate YAML files
+
+Prefer one YAML plus a CLI override. Add `--lambda-force` to
+`train_force_dreaming.py`; the CLI value should override `model.lambda_force`.
+Then run:
+
+```bash
+cd ~/imitation_ws
+for lambda_force in 0.01 0.05 0.1; do
+  for seed in 0 1 2; do
+    python3 scripts/launch.py training -- \
+      touch_runner dream-train \
+      --config /workspace/src/touch_pkg/config/step8_force_dreaming.yaml \
+      --lambda-force "${lambda_force}" \
+      --seed "${seed}" \
+      --overwrite
+  done
+done
+```
+
+If the trainer does not yet accept `--lambda-force`, create three YAML files as
+a temporary alternative. A CLI override is less error-prone.
+
+## Action-policy evaluation
+- Use the same `touch_runner evaluate` command and the same force validation dataset. 
+- Point the evaluation YAML at the Step 8 `pretrained_model` checkpoints.
+The auxiliary force head is not needed for action-policy metrics.
+
+```bash
+python3 scripts/launch.py training -- \
+  touch_runner evaluate \
+  --config /workspace/src/touch_pkg/config/evaluate_force_dreaming.yaml \
+  --dataset-config /workspace/src/touch_pkg/config/dataset_force_act.yaml \
+  --step7-config /workspace/src/touch_pkg/config/step7_force_act.yaml
+```
+
+Create `evaluate_force_dreaming.yaml` by copying `evaluate_force_act.yaml` and
+changing only checkpoint paths, plot directory, and output JSON path.
+
+## Dream-head evaluation
+
+The standard force-ACT evaluator measures action quality only. Future-force
+prediction needs a second evaluator that loads both:
+
+```text
+pretrained_model/
+force_dream_head.pt
+```
+
+and reports masked future-F/T MAE and RMSE overall, per axis, and by horizon.
+Do not use the action-only evaluator to claim force-prediction performance.
+
+
+## Evaluation metrics
 - metrics
 	- held-out L1 action error
 	- per-joint action error

@@ -2,139 +2,368 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 import shutil
 from pathlib import Path
+from typing import Any, Literal
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
 import yaml
+from torch import Tensor, nn
+from torch.utils.data import DataLoader
 
 from .force_dreaming_dataset import ForceDreamingDataset
 from .force_dreaming_model import ForceDreamingACT
 
+_ALLOWED_LAMBDAS = (0.01, 0.05, 0.1)
+Precision = Literal["fp32", "bf16", "fp16"]
 
-def load_yaml(path: str | Path) -> dict:
-    with Path(path).open("r", encoding="utf-8") as stream:
-        value = yaml.safe_load(stream)
+
+def load_yaml(path: str | Path) -> dict[str, Any]:
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(resolved)
+    with resolved.open("r", encoding="utf-8") as stream:
+        document = yaml.safe_load(stream)
+    if not isinstance(document, dict):
+        raise ValueError(f"Configuration must be a mapping: {resolved}")
+    return document
+
+
+def require_mapping(document: dict[str, Any], key: str) -> dict[str, Any]:
+    value = document.get(key)
     if not isinstance(value, dict):
-        raise ValueError("configuration must be a mapping")
+        raise ValueError(f"{key} must be a mapping")
     return value
 
 
-def episode_names(ranges: list[list[int]]) -> list[str]:
-    names = []
-    for first, last in ranges:
-        names.extend(f"episode_{index:06d}" for index in range(int(first), int(last) + 1))
+def positive_int(mapping: dict[str, Any], key: str, section: str) -> int:
+    value = int(mapping.get(key, 0))
+    if value < 1:
+        raise ValueError(f"{section}.{key} must be positive")
+    return value
+
+
+def positive_float(mapping: dict[str, Any], key: str, section: str) -> float:
+    value = float(mapping.get(key, 0.0))
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"{section}.{key} must be finite and positive")
+    return value
+
+
+def parse_episode_names(ranges: Any) -> list[str]:
+    if not isinstance(ranges, list) or not ranges:
+        raise ValueError("dataset.episode_ranges must be a non-empty list")
+    names: list[str] = []
+    used: set[int] = set()
+    for value in ranges:
+        if not isinstance(value, list) or len(value) != 2:
+            raise ValueError(f"Episode range must be [first, last]; got {value!r}")
+        first, last = map(int, value)
+        if first < 0 or last < first:
+            raise ValueError(f"Invalid episode range: {value!r}")
+        for index in range(first, last + 1):
+            if index in used:
+                raise ValueError(f"Episode {index} occurs in multiple ranges")
+            used.add(index)
+            names.append(f"episode_{index:06d}")
     return names
 
 
-def stats_vector(stats: dict, feature: str, field: str) -> torch.Tensor:
-    value = stats[feature][field]
-    return torch.as_tensor(value, dtype=torch.float32).reshape(-1)
+def stats_vector(stats: dict[str, Any], feature: str, field: str) -> Tensor:
+    try:
+        value = stats[feature][field]
+    except (KeyError, TypeError) as error:
+        raise KeyError(f"Missing statistics: {feature}.{field}") from error
+    tensor = torch.as_tensor(value, dtype=torch.float32).reshape(-1)
+    if not torch.isfinite(tensor).all():
+        raise ValueError(f"Non-finite statistics: {feature}.{field}")
+    return tensor
 
 
-def load_stats(root: Path) -> dict:
+def load_stats(root: Path) -> dict[str, Any]:
     path = root / "meta" / "stats.json"
     if not path.is_file():
         raise FileNotFoundError(path)
-    return json.loads(path.read_text(encoding="utf-8"))
+    stats = json.loads(path.read_text(encoding="utf-8"))
+    if stats_vector(stats, "observation.state", "mean").numel() != 12:
+        raise ValueError("Force dreaming requires 12D observation.state statistics")
+    if stats_vector(stats, "action", "mean").numel() != 6:
+        raise ValueError("Force dreaming requires 6D action statistics")
+    return stats
 
 
-def normalize_batch(batch: dict, stats: dict, device: torch.device) -> tuple[dict, torch.Tensor, torch.Tensor]:
-    result = {}
-    for key, value in batch.items():
-        if torch.is_tensor(value):
-            result[key] = value.to(device, non_blocking=True)
-        else:
-            result[key] = value
+def move_and_normalize_batch(
+    batch: dict[str, Any], stats: dict[str, Any], device: torch.device
+) -> tuple[dict[str, Any], Tensor, Tensor]:
+    result: dict[str, Any] = {
+        key: value.to(device, non_blocking=True) if torch.is_tensor(value) else value
+        for key, value in batch.items()
+    }
+    required = {"observation.state", "action", "action_is_pad", "future_ft", "future_ft_is_pad"}
+    missing = sorted(required.difference(result))
+    if missing:
+        raise KeyError(f"Training batch is missing keys: {missing}")
 
     state_mean = stats_vector(stats, "observation.state", "mean").to(device)
-    state_std = stats_vector(stats, "observation.state", "std").clamp_min(1e-6).to(device)
+    state_std = stats_vector(stats, "observation.state", "std").clamp_min(1.0e-6).to(device)
     action_mean = stats_vector(stats, "action", "mean").to(device)
-    action_std = stats_vector(stats, "action", "std").clamp_min(1e-6).to(device)
-    result["observation.state"] = (result["observation.state"] - state_mean) / state_std
-    result["action"] = (result["action"] - action_mean) / action_std
+    action_std = stats_vector(stats, "action", "std").clamp_min(1.0e-6).to(device)
 
-    # F/T occupies the last six dimensions of observation.state, so use exactly
-    # the same LeRobot statistics as the current-force input.
-    ft_mean, ft_std = state_mean[-6:], state_std[-6:]
-    future_ft = (result.pop("future_ft") - ft_mean) / ft_std
+    # Keep normalization math in FP32 before entering autocast.
+    result["observation.state"] = (
+        result["observation.state"].float() - state_mean
+    ) / state_std
+    result["action"] = (result["action"].float() - action_mean) / action_std
+    future_ft = (result.pop("future_ft").float() - state_mean[-6:]) / state_std[-6:]
     future_pad = result.pop("future_ft_is_pad").bool()
+
+    for name, value in (
+        ("observation.state", result["observation.state"]),
+        ("action", result["action"]),
+        ("future_ft", future_ft),
+    ):
+        if not torch.isfinite(value).all():
+            raise FloatingPointError(f"Non-finite normalized tensor: {name}")
     return result, future_ft, future_pad
 
 
-def save_checkpoint(output: Path, model: ForceDreamingACT, optimizer, step: int, config: dict) -> None:
+def seed_everything(seed: int) -> None:
+    if seed < 0:
+        raise ValueError("seed must be non-negative")
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def resolve_lambda(config_value: Any, override: float | None) -> float:
+    value = float(config_value if override is None else override)
+    if value not in _ALLOWED_LAMBDAS:
+        raise ValueError(f"lambda_force must be one of {_ALLOWED_LAMBDAS}; got {value}")
+    return value
+
+
+def resolve_precision(training: dict[str, Any], override: str | None, device: torch.device) -> Precision:
+    requested = str(override or training.get("precision", "bf16")).lower()
+    if requested not in {"fp32", "bf16", "fp16"}:
+        raise ValueError("precision must be fp32, bf16, or fp16")
+    if device.type != "cuda":
+        return "fp32"
+    if requested == "bf16" and not torch.cuda.is_bf16_supported():
+        print("[touch_pkg] BF16 is unsupported on this GPU; falling back to FP32", flush=True)
+        return "fp32"
+    return requested  # type: ignore[return-value]
+
+
+def autocast_settings(precision: Precision, device: torch.device) -> tuple[bool, torch.dtype]:
+    if device.type != "cuda" or precision == "fp32":
+        return False, torch.float32
+    return True, torch.bfloat16 if precision == "bf16" else torch.float16
+
+
+def nonfinite_gradient_names(model: nn.Module) -> list[str]:
+    return [
+        name
+        for name, parameter in model.named_parameters()
+        if parameter.grad is not None and not torch.isfinite(parameter.grad).all()
+    ]
+
+
+def resolve_output(output_root: Any, lambda_force: float, seed: int) -> Path:
+    root = Path(output_root).expanduser().resolve()
+    output = root / f"lambda_{lambda_force:g}" / f"seed_{seed}"
+    if root not in output.parents or not output.name.startswith("seed_"):
+        raise ValueError(f"Unsafe output path: {output}")
+    return output
+
+
+def prepare_output(output: Path, overwrite: bool, dry_run: bool) -> None:
+    if not output.exists():
+        if not dry_run:
+            output.mkdir(parents=True, exist_ok=False)
+        return
+    if dry_run:
+        print(f"[touch_pkg] Dry run: existing output is preserved: {output}")
+        return
+    if not overwrite:
+        raise FileExistsError(f"Output exists: {output}; pass --overwrite")
+    if output.is_symlink():
+        raise ValueError(f"Refusing to remove symlinked output: {output}")
+    shutil.rmtree(output)
+    output.mkdir(parents=True, exist_ok=False)
+
+
+def save_checkpoint(
+    output: Path,
+    model: ForceDreamingACT,
+    optimizer: torch.optim.Optimizer,
+    scaler: torch.amp.GradScaler,
+    step: int,
+    metadata: dict[str, Any],
+) -> None:
     checkpoint = output / "checkpoints" / f"{step:06d}"
-    checkpoint.mkdir(parents=True, exist_ok=True)
+    checkpoint.mkdir(parents=True, exist_ok=False)
     model.act_policy.save_pretrained(checkpoint / "pretrained_model")
     torch.save(model.force_head.state_dict(), checkpoint / "force_dream_head.pt")
     torch.save(optimizer.state_dict(), checkpoint / "optimizer.pt")
-    (checkpoint / "force_dreaming.json").write_text(json.dumps({"step": step, **config}, indent=2) + "\n")
-
-
-def train(config_path: str, seed: int, max_steps: int | None, overwrite: bool) -> None:
-    config = load_yaml(config_path)
-    dataset_cfg, model_cfg, training = config["dataset"], config["model"], config["training"]
-    steps = int(max_steps if max_steps is not None else training["steps"])
-    lambda_force = float(model_cfg["lambda_force"])
-    if lambda_force not in (0.01, 0.05, 0.1):
-        raise ValueError("model.lambda_force must be one of 0.01, 0.05, 0.1")
-    horizon = int(model_cfg["horizon"])
-    output = Path(training["output_root"]) / f"lambda_{lambda_force:g}" / f"seed_{seed}"
-    if output.exists():
-        if not overwrite:
-            raise FileExistsError(output)
-        shutil.rmtree(output)
-    output.mkdir(parents=True)
-
-    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
-    device = torch.device(training.get("device", "cuda"))
-    root = Path(dataset_cfg["root"])
-    dataset = ForceDreamingDataset(
-        dataset_cfg["repo_id"], root, dataset_cfg["prepared_root"], horizon,
-        float(dataset_cfg["fps"]), episode_names(dataset_cfg["episode_ranges"]),
+    torch.save(scaler.state_dict(), checkpoint / "grad_scaler.pt")
+    (checkpoint / "force_dreaming.json").write_text(
+        json.dumps({"step": step, **metadata}, indent=2) + "\n", encoding="utf-8"
     )
+    latest = output / "checkpoints" / "last"
+    latest.unlink(missing_ok=True)
+    latest.symlink_to(checkpoint.name, target_is_directory=True)
+
+
+def train(
+    config_path: str,
+    seed: int,
+    max_steps: int | None,
+    lambda_force_override: float | None,
+    precision_override: str | None,
+    overwrite: bool,
+    dry_run: bool,
+) -> None:
+    config = load_yaml(config_path)
+    dataset_cfg = require_mapping(config, "dataset")
+    model_cfg = require_mapping(config, "model")
+    training_cfg = require_mapping(config, "training")
+
+    steps = int(max_steps or positive_int(training_cfg, "steps", "training"))
+    if steps < 1:
+        raise ValueError("steps must be positive")
+    lambda_force = resolve_lambda(model_cfg.get("lambda_force"), lambda_force_override)
+    horizon = positive_int(model_cfg, "horizon", "model")
+    if int(model_cfg.get("force_dim", 6)) != 6:
+        raise ValueError("model.force_dim must be 6")
+    if bool(model_cfg.get("tactile_enabled", False)) or float(model_cfg.get("lambda_tactile", 0.0)) != 0.0:
+        raise ValueError("Force-only Step 8 requires tactile_enabled=false and lambda_tactile=0")
+
+    root = Path(dataset_cfg["root"]).expanduser().resolve()
+    prepared_root = Path(dataset_cfg["prepared_root"]).expanduser().resolve()
+    initial_policy = Path(model_cfg["initial_policy"]).expanduser().resolve()
+    for required in (root / "meta" / "info.json", root / "meta" / "stats.json", initial_policy):
+        if not required.exists():
+            raise FileNotFoundError(required)
+
+    device = torch.device(str(training_cfg.get("device", "cuda")))
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA training requested, but CUDA is unavailable")
+    precision = resolve_precision(training_cfg, precision_override, device)
+    amp_enabled, amp_dtype = autocast_settings(precision, device)
+    output = resolve_output(training_cfg["output_root"], lambda_force, seed)
+    prepare_output(output, overwrite, dry_run)
+
+    resolved = {
+        "config": str(Path(config_path).expanduser().resolve()),
+        "dataset_root": str(root),
+        "prepared_root": str(prepared_root),
+        "initial_policy": str(initial_policy),
+        "lambda_force": lambda_force,
+        "horizon": horizon,
+        "steps": steps,
+        "seed": seed,
+        "output": str(output),
+        "device": str(device),
+        "precision": precision,
+    }
+    print(json.dumps(resolved, indent=2))
+    if dry_run:
+        return
+
+    seed_everything(seed)
+    dataset = ForceDreamingDataset(
+        str(dataset_cfg["repo_id"]),
+        root,
+        prepared_root,
+        horizon,
+        float(dataset_cfg["fps"]),
+        parse_episode_names(dataset_cfg["episode_ranges"]),
+    )
+    batch_size = positive_int(training_cfg, "batch_size", "training")
+    workers = int(training_cfg.get("num_workers", 4))
     loader = DataLoader(
-        dataset, batch_size=int(training["batch_size"]), shuffle=True,
-        num_workers=int(training.get("num_workers", 4)), pin_memory=device.type == "cuda",
+        dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=workers,
+        pin_memory=device.type == "cuda",
         drop_last=True,
+        persistent_workers=workers > 0,
     )
     stats = load_stats(root)
 
     from lerobot.policies.act.modeling_act import ACTPolicy
-    policy = ACTPolicy.from_pretrained(model_cfg["initial_policy"])
-    model = ForceDreamingACT(policy).to(device)
+
+    policy = ACTPolicy.from_pretrained(initial_policy)
+    model = ForceDreamingACT(policy, force_dim=6).to(device)
+    model.train()
+    if not model.act_policy.training or not model.act_policy.model.training:
+        raise RuntimeError("ACT policy did not enter training mode")
+
     optimizer = torch.optim.AdamW(
-        model.parameters(), lr=float(training["learning_rate"]),
-        weight_decay=float(training.get("weight_decay", 1e-4)),
+        model.parameters(),
+        lr=positive_float(training_cfg, "learning_rate", "training"),
+        weight_decay=float(training_cfg.get("weight_decay", 1.0e-4)),
     )
-    use_amp = bool(training.get("use_amp", True)) and device.type == "cuda"
+    # Gradient scaling is needed only for FP16. BF16 has FP32-like exponent range.
+    scaler = torch.amp.GradScaler("cuda", enabled=(precision == "fp16" and device.type == "cuda"))
+    max_grad_norm = positive_float(training_cfg, "max_grad_norm", "training")
+    log_every = positive_int(training_cfg, "log_every_steps", "training")
+    checkpoint_every = positive_int(training_cfg, "checkpoint_every_steps", "training")
+
     iterator = iter(loader)
-    for step in range(1, steps + 1):
-        try:
-            batch = next(iterator)
-        except StopIteration:
-            iterator = iter(loader); batch = next(iterator)
-        batch, future_ft, future_pad = normalize_batch(batch, stats, device)
-        optimizer.zero_grad(set_to_none=True)
-        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-            losses, _ = model(batch, future_ft, future_pad, lambda_force)
-        if not torch.isfinite(losses.total):
-            raise FloatingPointError(f"non-finite loss at step {step}")
-        losses.total.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), float(training.get("max_grad_norm", 10.0)))
-        optimizer.step()
-        if step == 1 or step % int(training.get("log_every_steps", 10)) == 0:
-            print(
-                f"step={step} total={losses.total.item():.6f} "
-                f"act={losses.act.item():.6f} force={losses.force.item():.6f} "
-                f"valid_force_elements={losses.valid_force_elements}", flush=True,
-            )
-        if step % int(training.get("checkpoint_every_steps", 5000)) == 0 or step == steps:
-            save_checkpoint(output, model, optimizer, step, {"lambda_force": lambda_force, "horizon": horizon})
-    model.close()
+    try:
+        for step in range(1, steps + 1):
+            try:
+                raw_batch = next(iterator)
+            except StopIteration:
+                iterator = iter(loader)
+                raw_batch = next(iterator)
+            batch, future_ft, future_pad = move_and_normalize_batch(raw_batch, stats, device)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
+                losses, _ = model(batch, future_ft, future_pad, lambda_force)
+            if not all(torch.isfinite(value) for value in (losses.total, losses.act, losses.force)):
+                raise FloatingPointError(
+                    f"Non-finite loss at step {step}: total={losses.total.item()}, "
+                    f"act={losses.act.item()}, force={losses.force.item()}"
+                )
+
+            scaler.scale(losses.total).backward()
+            scaler.unscale_(optimizer)
+            bad_gradients = nonfinite_gradient_names(model)
+            if bad_gradients:
+                preview = bad_gradients[:20]
+                raise FloatingPointError(
+                    f"Non-finite gradients at step {step} using precision={precision}. "
+                    f"First parameters: {preview}. Retry with --precision fp32."
+                )
+            gradient_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+            if not torch.isfinite(gradient_norm):
+                raise FloatingPointError(
+                    f"Non-finite gradient norm at step {step}; precision={precision}"
+                )
+            scaler.step(optimizer)
+            scaler.update()
+
+            if step == 1 or step % log_every == 0:
+                print(
+                    f"step={step} total={losses.total.item():.6f} "
+                    f"act={losses.act.item():.6f} force={losses.force.item():.6f} "
+                    f"lambda_force={lambda_force:g} precision={precision} "
+                    f"grad_norm={float(gradient_norm):.6f} "
+                    f"valid_force_elements={losses.valid_force_elements}",
+                    flush=True,
+                )
+            if step % checkpoint_every == 0 or step == steps:
+                save_checkpoint(output, model, optimizer, scaler, step, resolved)
+    finally:
+        model.close()
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -142,9 +371,20 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--config", required=True)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--max-steps", type=int)
+    parser.add_argument("--lambda-force", type=float, choices=_ALLOWED_LAMBDAS)
+    parser.add_argument("--precision", choices=("fp32", "bf16", "fp16"))
+    parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
-    train(args.config, args.seed, args.max_steps, args.overwrite)
+    train(
+        args.config,
+        args.seed,
+        args.max_steps,
+        args.lambda_force,
+        args.precision,
+        args.overwrite,
+        args.dry_run,
+    )
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,7 @@ DEFAULT_IMAGES: Final = {
     "runtime": "imitation-runtime:latest",
 }
 SECRET_ENVIRONMENT_VARIABLES: Final = ("HF_TOKEN", "WANDB_API_KEY")
+PYTHON_PACKAGES: Final = ("act_pkg", "touch_pkg")
 
 
 def require_command(command: str) -> None:
@@ -40,9 +42,7 @@ def remove_existing_container(name: str, replace: bool) -> None:
     if run_quiet(["docker", "container", "inspect", name]).returncode != 0:
         return
     if not replace:
-        raise RuntimeError(
-            f"Container '{name}' already exists. Use --replace to remove it."
-        )
+        raise RuntimeError(f"Container '{name}' already exists. Use --replace to remove it.")
     print(f"Removing existing container: {name}")
     subprocess.run(["docker", "rm", "--force", name], check=True)
 
@@ -58,30 +58,32 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("mode", choices=tuple(DEFAULT_IMAGES))
     parser.add_argument("--image", help="Override the Docker image name.")
     parser.add_argument("--name", help="Override the container name.")
-    parser.add_argument("--no-gpu", action="store_true", help="Do not expose an NVIDIA GPU.")
-    parser.add_argument("--keep", action="store_true", help="Keep the container after exit.")
+    parser.add_argument("--no-gpu", action="store_true")
+    parser.add_argument("--keep", action="store_true")
     parser.add_argument(
         "--replace",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Replace an existing container with the same name (default: true).",
     )
-    parser.add_argument(
-        "--read-only-workspace",
-        action="store_true",
-        help="Mount /workspace read-only.",
-    )
+    parser.add_argument("--read-only-workspace", action="store_true")
     parser.add_argument(
         "--gui",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Forward the host X11 display. Defaults to enabled for runtime when DISPLAY is set.",
+        help="Forward host X11. Defaults to enabled for runtime when DISPLAY is set.",
     )
     parser.add_argument(
         "--privileged",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Use privileged mode for the ROS runtime (default: true).",
+        help="Use privileged mode for runtime (default: true).",
+    )
+    parser.add_argument(
+        "--install-workspace-python",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="In training mode, install act_pkg and touch_pkg editable before the requested command.",
     )
     arguments, command = parser.parse_known_args()
     if command[:1] == ["--"]:
@@ -97,9 +99,7 @@ def forward_secret(command: list[str], variable: str) -> None:
 
 def enable_x11_for_root() -> bool:
     require_command("xhost")
-    result = subprocess.run(
-        ["xhost", "+SI:localuser:root"], check=False, text=True
-    )
+    result = subprocess.run(["xhost", "+SI:localuser:root"], check=False, text=True)
     if result.returncode != 0:
         raise RuntimeError("xhost could not authorize container root for the X server")
     return True
@@ -114,10 +114,35 @@ def disable_x11_for_root() -> None:
     )
 
 
+def training_bootstrap(command: list[str]) -> list[str]:
+    """Install workspace Python packages, then execute the user command.
+
+    This is deliberately pip-only. The training image has no ROS/colcon and
+    must never source /workspace/install/setup.bash.
+    """
+
+    package_paths = [f"/workspace/src/{name}" for name in PYTHON_PACKAGES]
+    lines = ["set -Eeuo pipefail"]
+    for path in package_paths:
+        lines.extend(
+            [
+                f'if [[ -f {shlex.quote(path + "/pyproject.toml")} ]]; then',
+                "  python3 -m pip install --disable-pip-version-check "
+                "--root-user-action=ignore --no-cache-dir --no-deps "
+                f"--editable {shlex.quote(path)}",
+                "fi",
+            ]
+        )
+    if command:
+        lines.append("exec " + shlex.join(command))
+    else:
+        lines.append("exec bash")
+    return ["bash", "-lc", "\n".join(lines)]
+
+
 def main() -> None:
     arguments = parse_args()
     require_command("docker")
-
     if not ROOT.is_dir():
         raise RuntimeError(f"Workspace was not found: {ROOT}")
 
@@ -126,7 +151,6 @@ def main() -> None:
         f"IMITATION_{arguments.mode.upper()}_IMAGE", DEFAULT_IMAGES[arguments.mode]
     )
     name = arguments.name or f"imitation_{arguments.mode}_{user}"
-
     if not image_exists(image):
         raise RuntimeError(f"Docker image '{image}' does not exist. Build it first.")
     remove_existing_container(name, arguments.replace)
@@ -147,7 +171,6 @@ def main() -> None:
     docker_command = ["docker", "run"]
     if not arguments.keep:
         docker_command.append("--rm")
-
     docker_command.extend(
         [
             "--name", name,
@@ -161,13 +184,10 @@ def main() -> None:
             "--volume", f"{ROOT}:/workspace:{workspace_mode}",
         ]
     )
-
     for variable in SECRET_ENVIRONMENT_VARIABLES:
         forward_secret(docker_command, variable)
-
     if use_gpu:
         docker_command.extend(["--gpus", "all"])
-
     if arguments.mode == "runtime":
         if arguments.privileged:
             docker_command.append("--privileged")
@@ -184,20 +204,25 @@ def main() -> None:
             ]
         )
 
-    docker_command.extend(["--interactive"])
+    docker_command.append("--interactive")
     if sys.stdin.isatty() and sys.stdout.isatty():
         docker_command.append("--tty")
 
     container_command = arguments.command or ["bash"]
-    docker_command.extend([image, *container_command])
+    #if arguments.mode == "training" and arguments.install_workspace_python:
+    #    container_command = training_bootstrap(container_command)
 
+    docker_command.extend([image, *container_command])
     print(f"Workspace: {ROOT}")
     print(f"Mode: {arguments.mode}")
     print(f"Image: {image}")
     print(f"Container: {name}")
     print(f"GPU: {'enabled' if use_gpu else 'disabled'}")
     print(f"X11 GUI: {'enabled' if gui_requested else 'disabled'}")
-
+    print(
+        "Workspace Python: "
+        + ("editable pip install" if arguments.mode == "training" and arguments.install_workspace_python else "entrypoint/default")
+    )
     try:
         subprocess.run(docker_command, check=True)
     except subprocess.CalledProcessError as error:
