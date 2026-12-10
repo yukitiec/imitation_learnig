@@ -16,7 +16,7 @@ DEFAULT_IMAGES: Final = {
     "runtime": "imitation-runtime:latest",
 }
 SECRET_ENVIRONMENT_VARIABLES: Final = ("HF_TOKEN", "WANDB_API_KEY")
-PYTHON_PACKAGES: Final = ("act_pkg", "touch_pkg")
+PYTHON_PACKAGES: Final = ("act_pkg", "touch_pkg", "diffusion_pkg")
 
 
 def require_command(command: str) -> None:
@@ -83,7 +83,7 @@ def parse_args() -> argparse.Namespace:
         "--install-workspace-python",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="In training mode, install act_pkg and touch_pkg editable before the requested command.",
+        help="In training mode, install act_pkg, touch_pkg and diffusion_pkg editable before the requested command.",
     )
     arguments, command = parser.parse_known_args()
     if command[:1] == ["--"]:
@@ -209,6 +209,7 @@ def main() -> None:
         docker_command.append("--tty")
 
     container_command = arguments.command or ["bash"]
+	# container_entrypoint.sh already run "pip install -e."
     #if arguments.mode == "training" and arguments.install_workspace_python:
     #    container_command = training_bootstrap(container_command)
 

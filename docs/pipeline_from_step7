@@ -494,6 +494,70 @@ do
 done
 ```
 
+## Deployment of Force Dreaming and Force-conditioned ACT
+
+- System Architecture.
+```text
+/q_robot ─────────────────────────┐
+/ur_ft ── calibration ────────────┼─ observation.state [12]
+                                 │
+/camera/synchronized_images ─────┘
+                  │
+                  ▼
+      ForceACTPolicyAdapter
+                  │
+                  ├─ /learned_qdot_raw
+                  ├─ /learning_uncertainty
+                  └─ /learning_controller/status
+                            │
+                            ▼
+            existing act_pkg filter_node
+                            │
+                            ▼
+                  /robot_qdot_cmd
+```
+- File structure
+```text
+touch_pkg/
+├── touch_pkg/
+│   ├── inference_node.py
+│   ├── observation_buffer.py
+│   ├── policy_adapter.py
+│   └── runner.py
+├── config/
+│   ├── deploy_force_act.yaml
+│   └── deploy_force_dreaming.yaml
+├── DEPLOY_COMMANDS.md
+└── setup_cfg_additions.txt
+```
+- Force input process:
+	1. collects the first 15 unique F/T messages;
+	2. computes standard deviation for the window;
+	3. accepts the calibration only when the robot is stationary;
+	4. computes the six-dimensional mean as the bias;
+	5. subtracts the bias from subsequent samples;
+	6. clips physical force and torque;
+	7. concatenates the calibrated wrench after q_robot;
+	8. passes physical-unit data into LeRobot normalization.
+- State sent to LeRobot
+```text
+observation.state =
+[
+  q_robot_0,
+  q_robot_1,
+  q_robot_2,
+  q_robot_3,
+  q_robot_4,
+  q_robot_5,
+  calibrated_fx,
+  calibrated_fy,
+  calibrated_fz,
+  calibrated_tx,
+  calibrated_ty,
+  calibrated_tz
+]
+```
+
 ### Evaluation Strategy
 - Comparison methods
 ```text

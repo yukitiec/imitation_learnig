@@ -513,6 +513,126 @@ python3 scripts/launch.py training -- \
 Create `evaluate_force_dreaming.yaml` by copying `evaluate_force_act.yaml` and
 changing only checkpoint paths, plot directory, and output JSON path.
 
+## Real-time force ACT deployment
+
+### Build once in the runtime image
+
+```bash
+cd ~/imitation_ws && python3 scripts/launch.py runtime --name imitation_runtime_touch --keep
+```
+
+```bash
+set +u && source /opt/ros/humble/setup.bash && set -u
+
+cd /workspace && colcon build --symlink-install \
+  --packages-select ur_pkg cam_pkg act_pkg touch_pkg \
+  --event-handlers console_direct+
+  
+set +u && source /workspace/install/setup.bash && set -u
+```
+
+################### Start from here tomorrow ##############################
+## Preflight
+
+```bash
+ros2 topic hz /q_robot
+ros2 topic hz /ur_ft
+ros2 topic hz /camera/synchronized_images
+ros2 topic echo /ur_ft --once
+```
+
+The robot/tool must remain unloaded and stationary for the first 60 `/ur_ft`
+samples. Inference stays blocked until the calibration window satisfies the
+configured force/torque standard-deviation limits.
+
+## Force-conditioned ACT, physically disabled first
+
+Set `physically_disabled: true` in `deploy_force_act.yaml`.
+
+```bash
+touch_runner infer --ros-args \
+  --params-file /workspace/src/touch_pkg/config/deploy_force_act.yaml
+```
+
+```bash
+ros2 topic hz /learned_qdot_raw
+ros2 topic echo /learning_controller/status
+ros2 topic echo /learning_uncertainty
+ros2 topic info /robot_qdot_cmd --verbose
+```
+
+## Force-dreaming ACT, physically disabled first
+
+```bash
+touch_runner infer --ros-args \
+  --params-file /workspace/src/touch_pkg/config/deploy_force_dreaming.yaml
+```
+
+The future-force head is not loaded. Step 8 deployment uses only the saved
+`pretrained_model`, so its runtime interface is identical to Step 7.
+
+## Reset calibration
+
+```bash
+ros2 service call /force_policy/reset_calibration std_srvs/srv/Trigger "{}"
+```
+
+Keep the robot stationary until status reports inference ready again.
+
+## Robot-enabled deployment
+
+1. Set `physically_disabled: false` in the selected touch YAML.
+2. Start the unchanged `act_pkg` filter with its validated safety parameters.
+
+```bash
+# Terminal 1
+ros2 run ur_pkg ur_driver_node --ros-args \
+  --params-file /workspace/src/ur_pkg/config/ur_driver.yaml
+
+# Terminal 2, select one configuration
+# Force Conditioned ACT
+touch_runner infer --ros-args \
+  --params-file /workspace/src/touch_pkg/config/deploy_force_act.yaml
+
+# Force-Dreaming
+touch_runner infer \
+  --ros-args \
+  --params-file /workspace/src/touch_pkg/config/deploy_force_dreaming.yaml
+
+# Terminal 3, unchanged safety owner
+act_runner filter --ros-args \
+  --params-file /workspace/src/act_pkg/config/deploy_act.yaml
+
+# Terminal 4
+ros2 launch cam_pkg data_collection.launch.py \
+  config:=/workspace/src/cam_pkg/config/data_collection.yaml
+```
+
+Arm only after `/q_robot`, `/ur_ft`, images, raw predictions, status, and
+uncertainty are finite and fresh:
+
+```bash
+ros2 service call /learning_controller/reset_stop std_srvs/srv/Trigger "{}"
+ros2 service call /learning_controller/arm std_srvs/srv/SetBool "{data: true}"
+```
+
+Disarm:
+
+```bash
+ros2 service call /learning_controller/arm std_srvs/srv/SetBool "{data: false}"
+```
+
+Monitor:
+
+```bash
+ros2 topic hz /q_robot
+ros2 topic hz /ur_ft
+ros2 topic hz /camera/synchronized_images
+ros2 topic hz /learned_qdot_raw
+ros2 topic hz /robot_qdot_cmd
+ros2 topic echo /learning_controller/status
+```
+
 ## Dream-head evaluation
 
 The standard force-ACT evaluator measures action quality only. Future-force

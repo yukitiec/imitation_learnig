@@ -81,10 +81,10 @@ CUDA 11.8 wheels
 │   │   └── setup.py
 │   │   └── pyproject.toml
 │   │
-│   ├── touch_pkg/
+│   ├── touch_pkg/ # Debug later
 │   │   └── implement only after ACT works
-│   │
-│   ├── diffusion_pkg/
+│   │ 
+│   ├── diffusion_pkg/ #Now we are here.
 │   │   └── implement only after ACT works
 │   │
 │   └── safety_filter_pkg/
@@ -171,7 +171,7 @@ ur_rtde;
 - Step 7  Add force/torque conditioning
 - Step 8  Implement touch-dreaming auxiliary prediction
 **Phase 5**
-- Step 9  Implement flow-matching action generation
+- Step 9  Implement Diffusion Policy (DP) (We start DP first, and flow-matching is optional) action generation
 - Context
 ```text
 left image

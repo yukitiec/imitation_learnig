@@ -1,0 +1,26 @@
+force_act_inference_node:
+  ros__parameters:
+    # Select exactly one mode. Both deploy ordinary ACT pretrained_model folders.
+    policy_mode: force_conditioned  # force_conditioned | force_dreaming
+    checkpoints: # for ensemble action output : designate multiple pretrained models.
+      - /workspace/outputs/touch/step7_force_act/seed_0/checkpoints/last/pretrained_model
+      #- /workspace/outputs/touch/step7_force_act/seed_1/checkpoints/last/pretrained_model
+      #- /workspace/outputs/touch/step7_force_act/seed_2/checkpoints/last/pretrained_model
+
+    device: cuda
+    inference_rate_hz: 20.0
+    image_size: [512, 512]
+    maximum_inference_age_sec: 0.25
+    maximum_image_age_sec: 0.10
+    maximum_state_age_sec: 0.05
+    physically_disabled: false # true : disable the output.
+
+    wrench_topic: /ur_ft
+    ft_calibration_samples: 15 # 15 frames for stationay wrench calibration. 
+    calibration_max_force_std: 0.5
+    calibration_max_torque_std: 0.05
+    clip_force_newton: 200.0
+    clip_torque_newton_meter: 20.0
+
+# Reuse act_pkg's existing filter node and its existing deploy_act.yaml limits.
+# The inference node never publishes /robot_qdot_cmd.
