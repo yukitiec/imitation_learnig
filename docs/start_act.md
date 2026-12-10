@@ -46,7 +46,7 @@ python3 scripts/launch.py training -- \
   --config \
   /workspace/src/act_pkg/config/evaluate_act.yaml
 ```
-- **Tensorboard by Wandb**
+- **Training stats by Wandb**
 ```bash
 # Inspect the W&B log
 grep -R -E \

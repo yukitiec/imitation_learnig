@@ -13,7 +13,6 @@ COMMANDS = {
 	"dream-train": "touch_pkg.train_force_dreaming",
 }
 
-
 def main(argv: Sequence[str] | None = None):
     p = argparse.ArgumentParser(prog="touch_runner")
     p.add_argument("command", choices=tuple(COMMANDS))

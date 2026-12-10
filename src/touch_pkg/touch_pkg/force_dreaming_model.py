@@ -18,10 +18,20 @@ class ForceDreamingLoss:
 class ForceDreamingACT(nn.Module):
     """ACT plus a training-only future-wrench head.
 
+	ACT decoder tokens
+	├── action_head → action chunk
+	└── force_head  → future F/T chunk
+
     A forward-pre-hook captures the ACT decoder tokens immediately before the
     standard action head. The force head therefore reads the same shared decoder
     representation as the action head. Gradients from the auxiliary force loss
     update both the force head and ACT's shared visual/transformer trunk.
+
+	force loss
+	→ force head
+	→ shared decoder tokens
+	→ transformer decoder
+	→ transformer encoder and visual/state representation
 
     At deployment, use ``act_policy`` alone. The hook and force head are not
     needed for action inference.

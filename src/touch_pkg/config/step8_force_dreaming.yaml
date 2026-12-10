@@ -11,7 +11,7 @@ model:
   horizon: 60
   force_dim: 6
   lambda_force: 0.05
-  tactile_enabled: false
+  tactile_enabled: false # tactile sensor is not used, so remove from the original HTD.
   lambda_tactile: 0.0
 
 training:

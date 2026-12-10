@@ -284,6 +284,331 @@ imitation_ws/
 
 ## Step 8 : force-dreaming ACT
 
+### Setup
+- Rebuild touch package
+```bash
+cd /workspace
+set +u && source /opt/ros/humble/setup.bash && set -u
+
+rm -rf \
+  build/touch_pkg \
+  install/touch_pkg
+
+colcon build \
+  --symlink-install \
+  --packages-select touch_pkg \
+  --event-handlers console_direct+
+
+set +u && source /workspace/install/setup.bash && set -u
+
+touch_runner --help
+# expected : {validate,prepare,convert,train,evaluate,dream-train}
+```
+
+- dataset check
+	- Prepared force episodes
+```bash
+python3 - <<'PY'
+from pathlib import Path
+
+import numpy as np
+
+root = Path(
+    "/workspace/datasets/touch_step7"
+)
+
+for number in range(2, 9):
+    name = f"episode_{number:06d}"
+    path = root / f"{name}.npz"
+
+    with np.load(
+        path,
+        allow_pickle=False,
+    ) as episode:
+        ft = episode[
+            "observation_ft"
+        ]
+
+        state = episode[
+            "observation_state"
+        ]
+
+        assert ft.ndim == 2
+        assert ft.shape[1] == 6
+        assert state.shape == (
+            len(ft),
+            12,
+        )
+
+        assert np.isfinite(
+            ft
+        ).all()
+
+        print(
+            name,
+            "frames:",
+            len(ft),
+        )
+PY
+```
+ - LeRobot Force dataset
+```bash
+python3 - <<'PY'
+import json
+from pathlib import Path
+
+root = Path(
+    "/workspace/datasets/lerobot/"
+    "ur5e_batting_force_train"
+)
+
+info = json.loads(
+    (
+        root
+        / "meta"
+        / "info.json"
+    ).read_text()
+)
+
+assert info[
+    "features"
+][
+    "observation.state"
+][
+    "shape"
+] == [
+    12
+]
+
+assert info[
+    "features"
+][
+    "action"
+][
+    "shape"
+] == [
+    6
+]
+
+print(
+    "episodes:",
+    info[
+        "total_episodes"
+    ],
+)
+
+print(
+    "frames:",
+    info[
+        "total_frames"
+    ],
+)
+
+print(
+    "Step 8 dataset preflight: OK"
+)
+PY
+```
+
+- Training
+	- The default configuration expects:
+	- Step 7 initalization checkpoint
+```yaml
+model:
+  initial_policy: /workspace/outputs/touch/step7_force_act/seed_0/checkpoints/last/pretrained_model
+```
+	- Check the actual path
+```bash
+find \
+  /workspace/outputs/touch/step7_force_act \
+  -type f \
+  \( \
+    -name model.safetensors \
+    -o \
+    -name pytorch_model.bin \
+  \) \
+  -printf '%h\n'
+```
+
+- Ten-step smoke test
+```bash
+touch_runner dream-train \
+  --config \
+  /workspace/src/touch_pkg/config/step8_force_dreaming.yaml \
+  --seed 0 \
+  --max-steps 10 \
+  --overwrite
+```
+- Expected logging
+```text
+step=1 total=... act=... force=... valid_force_elements=...
+step=10 total=... act=... force=... valid_force_elements=...
+```
+- Acceptance conditions
+	- total, act, and force are finite;
+	- valid_force_elements is positive;
+	- backward propagation succeeds;
+	- no CUDA shape error occurs;
+	- force_dream_head.pt is saved;
+	- pretrained_model/model.safetensors is saved;
+	- the saved base policy reloads using ACTPolicy.from_pretrained().
+- Check artifacts:
+```bash
+find \
+  /workspace/outputs/touch/step8_force_dreaming \
+  -maxdepth 6 \
+  -type f \
+  | sort
+```
+	- expected
+```text
+checkpoints/000010/pretrained_model/...
+checkpoints/000010/force_dream_head.pt
+checkpoints/000010/optimizer.pt
+checkpoints/000010/force_dreaming.json
+```
+- Training with various force lambda
+```bash
+#single seed
+for lambda in 0.01 0.05 0.1
+do
+	touch_runner dream-train \
+	--config \
+	"/workspace/src/touch_pkg/config/step8_force_dreaming_lambda_${lambda}.yaml" \
+	--seed "0" \
+	--overwrite
+done
+
+#ensemble
+for lambda in 0.01 0.05 0.1
+do
+  for seed in 0 1 2
+  do
+    python3 scripts/launch.py training -- \
+      touch_runner dream-train \
+      --config \
+      "/workspace/src/touch_pkg/config/step8_force_dreaming_lambda_${lambda}.yaml" \
+      --seed "${seed}" \
+      --overwrite
+  done
+done
+```
+
+### Evaluation Strategy
+- Comparison methods
+```text
+A: ACT, RGB + q_robot
+B: force-conditioned ACT, RGB + q_robot + current F/T
+C: force-dreaming ACT, lambda=0.01
+D: force-dreaming ACT, lambda=0.05
+E: force-dreaming ACT, lambda=0.1
+```
+- Action metrics
+	- per-joint MAE
+	- per-joint RMSE
+	- joint-angle reconstruction RMSE
+	- velocity-limit violation rate
+	- acceleration-limit violation rate
+	- ensemble uncertainty
+	- inference latency
+
+- Dreaming metrics
+	- For Step 8, additionally report:
+$$
+\mathrm{MAE}_{F}
+=
+\frac{1}{6H}
+\sum_{k,d}
+\left|
+\hat f_{k,d}-f_{k,d}
+\right|
+$$
+
+	- per-axis future F/T MAE
+	- per-axis future F/T RMSE
+	- force prediction error by horizon
+	- contact-onset force error
+	- non-contact force error
+
+- The original work emphasizes that predictive touch supervision improves contact-aware representations, 
+- while simply adding touch as an input is not consistently sufficient
+- Evaluate
+	- contact timing
+	- bat trajectory consistency
+	- impact success rate
+	- post-impact stability
+	- peak wrench
+	- action smoothness
+
+### File structure
+```text
+touch_pkg_step8_force_dreaming/
+├── touch_pkg/
+│   ├── force_dreaming_dataset.py
+│   ├── force_dreaming_model.py
+│   └── train_force_dreaming.py
+├── config/
+│   └── step8_force_dreaming.yaml
+├── setup_cfg_additions.txt
+└── STEP8_IMPLEMENTATION.md
+```
+
+### Configurations
+- Inputs
+```text
+observation.images.left
+observation.images.right
+observation.state =
+[
+  q_robot_0 ... q_robot_5,
+  calibrated_fx ... calibrated_tz
+]
+```
+- Training outputs
+```text
+action prediction:
+  [B, H, 6]
+
+future F/T prediction:
+  [B, H, 6]
+```
+
+- **Loss**
+- The implemented objective is:
+$$
+L_{\mathrm{total}}
+=
+L_{\mathrm{ACT}}
++
+\lambda_F L_{\mathrm{force}}
+$$
+
+with:
+$$
+L_{\mathrm{force}}
+=
+\frac{
+\sum_{b,k,d}
+m_{b,k}
+\operatorname{SmoothL1}
+\left(
+\hat f_{b,k,d}, f_{b,k,d}
+\right)
+}{
+6\sum_{b,k}m_{b,k}
+}
+$$
+
+where:
+
+- b = batch index
+- k = future timestep
+- d = F/T dimension
+- m = non-padding mask
+
+- The paper uses the same prediction horizon for action and future force, 
+- and applies Smooth L1 to future force vectors
+
 ```text
 Inputs:
   RGB
