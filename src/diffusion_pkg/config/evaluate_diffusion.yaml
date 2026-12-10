@@ -1,9 +1,18 @@
 dataset:
   repo_id: local/ur5e_batting_ximea_validation
   root: /workspace/datasets/lerobot/ur5e_batting_ximea_validation
+  raw_root: /workspace/datasets/raw
+  fps: 60
+  episode_ranges:
+    - [9, 9]
 
 evaluation:
   checkpoints:
     - /workspace/outputs/diffusion/baseline/seed_0/checkpoints/last/pretrained_model
+
   device: cuda
+  batch_size: 1
+  num_workers: 4
+
+  plot_directory: /workspace/outputs/diffusion/baseline/evaluation_plots
   output: /workspace/outputs/diffusion/baseline/evaluation.json

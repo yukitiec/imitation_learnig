@@ -7,18 +7,18 @@ dataset:
 
 model:
   initial_policy: /workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/last/pretrained_model
-  horizon: 60
-  lambda_force: 0.05
+  horizon: 64 # should be multiple of 2^3
+  lambda_force: 0.05 # should varied (0.01,0.05,0.10)
 
 training:
   output_root: /workspace/outputs/diffusion/force_dreaming
   device: cuda
   batch_size: 8
   num_workers: 4
-  steps: 50000
-  learning_rate: 0.00001
+  steps: 10000
+  learning_rate: 0.000005
   weight_decay: 0.0001
-  max_grad_norm: 10
-  log_every_steps: 10
+  max_grad_norm: 15.0
+  log_every_steps: 1000
   checkpoint_every_steps: 5000
   wandb : true

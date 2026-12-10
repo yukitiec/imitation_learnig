@@ -1,0 +1,31 @@
+dataset:
+  repo_id: local/ur5e_batting_force_validation
+
+  root: /workspace/datasets/lerobot/ur5e_batting_force_validation
+
+  # Used for joint-angle reconstruction.
+  raw_root: /workspace/datasets/raw
+
+  # Used to build true future-F/T targets.
+  prepared_root: /workspace/datasets/touch_step7
+
+  # Training statistics must be reused for future-F/T normalization.
+  training_stats_root: /workspace/datasets/lerobot/ur5e_batting_force_train
+
+  fps: 60
+
+  # Must match the validation conversion.
+  episode_ranges:
+    - [9, 9]
+
+evaluation:
+  checkpoints:
+    - /workspace/outputs/diffusion/force_dreaming/lambda_0.05/seed_0/checkpoints/last/pretrained_model
+
+  device: cuda
+  batch_size: 1
+  num_workers: 4
+
+  plot_directory: /workspace/outputs/diffusion/force_dreaming/lambda_0.05/evaluation_plots
+
+  output: /workspace/outputs/diffusion/force_dreaming/lambda_0.05/evaluation.json

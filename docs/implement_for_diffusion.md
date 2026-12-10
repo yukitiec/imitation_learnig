@@ -5,6 +5,64 @@
 - Here, Please implemente everythin from dataset creation (i guess same as `act_pkg`), training (tweak model construction, optimizer, and loss computation should be enough from `\act_pkg` and `touch_pkg`), evaluation (same as `act_pkg` and `touch_pkg` I guess), and deployment. 
 	- This may seem massive, but almost everythin should be similar to existing implementations, so if you are unsure abouth the implementation rule, please refer to the exisiting implementations by unzipping files.
 
+## Implementation overview
+- The implemented models use LeRobot Diffusion Policy:
+	- DDPM or DDIM noise scheduler;
+	- random diffusion timestep during training;
+	- noisy action trajectory;
+	- U-Net noise or sample prediction;
+	- masked MSE denoising loss;
+	- iterative denoising during inference.
+
+### Objective function
+- Force-dreaming DP architecture
+-The model computes:
+$$
+L =
+L_{\mathrm{DP}}
++
+\lambda_F L_{\mathrm{future\ F/T}}
+$$
+
+where:
+$$
+L_{\mathrm{future\ F/T}}
+=
+\frac{
+\sum_{b,k,d}m_{b,k}
+\operatorname{SmoothL1}
+\left(
+\hat f_{b,k,d},
+f_{b,k,d}
+\right)
+}{
+6\sum_{b,k}m_{b,k}
+}
+$$
+
+- The auxiliary force head consumes the shared global conditioning representation:
+```text
+robot state
+        │
+camera encoders
+        │
+        ▼
+global conditioning (context, shared information which shape the action chunk)
+    ├── diffusion U-Net → action denoising loss
+    └── force head      → future F/T loss
+```
+- LeRobot Diffusion Policy exposes `_prepare_global_conditioning()`, which concatenates state, image features, and optional environment state. Its training path passes the same conditioning into the denoising U-Net.
+- The auxiliary force loss therefore updates:
+	- the force head (2-layer MLP (512,512,D_act*H_ahead));
+	- the image encoder;
+	- the conditioning representation.
+- It does not directly supervise the deeper U-Net blocks. 
+- This is an intentional first implementation because the future-force objective concerns the observation representation.
+
+## Setup
+
+
+
 ## Specifications and we are now in phase 5.
 # Overall
 - Hugging Face LeRobot currently provides standardized robot datasets, ACT, training infrastructure, and Hub integration.

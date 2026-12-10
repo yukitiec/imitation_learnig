@@ -1,0 +1,18 @@
+dataset:
+  repo_id: local/ur5e_batting_force_validation
+  root: /workspace/datasets/lerobot/ur5e_batting_force_validation
+  raw_root: /workspace/datasets/raw
+  fps: 60
+  episode_ranges:
+    - [9, 9]
+
+evaluation:
+  checkpoints:
+    - /workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/last/pretrained_model
+
+  device: cuda
+  batch_size: 1
+  num_workers: 4
+
+  plot_directory: /workspace/outputs/diffusion/force_conditioned/evaluation_plots
+  output: /workspace/outputs/diffusion/force_conditioned/evaluation.json

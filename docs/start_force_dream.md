@@ -251,7 +251,7 @@ touch_runner train \
 touch_runner train \
     --config /workspace/src/touch_pkg/config/step7_force_act.yaml \
     --act-config /workspace/src/touch_pkg/config/train_force_act.yaml \
-    --seed "0" \
+    --seed 0 \
     --overwrite
 # for seed in 0 1 2; do
 for seed in 0 1 2; do
@@ -492,6 +492,14 @@ for lambda_force in 0.01 0.05 0.1; do
       --overwrite
   done
 done
+
+for lambda_force in 0.01 0.05 0.1; do
+	touch_runner dream-train \
+      --config /workspace/src/touch_pkg/config/step8_force_dreaming.yaml \
+      --lambda-force "${lambda_force}" \
+      --seed 0 \
+      --overwrite
+done
 ```
 
 If the trainer does not yet accept `--lambda-force`, create three YAML files as
@@ -527,7 +535,7 @@ set +u && source /opt/ros/humble/setup.bash && set -u
 cd /workspace && colcon build --symlink-install \
   --packages-select ur_pkg cam_pkg act_pkg touch_pkg \
   --event-handlers console_direct+
-  
+
 set +u && source /workspace/install/setup.bash && set -u
 ```
 

@@ -9,9 +9,9 @@ policy:
 
 training:
   batch_size: 16
-  steps: 50000
-  log_every_steps: 500
-  checkpoint_every_steps: 10000
+  steps: 10000
+  log_every_steps: 1000
+  checkpoint_every_steps: 5000
   device: cuda
   precision: fp16
   wandb: true # register log to wandb
