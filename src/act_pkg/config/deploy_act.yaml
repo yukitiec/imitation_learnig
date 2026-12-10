@@ -23,20 +23,20 @@ act_command_filter_node:
     action_lowpass_hz: 20.0
 
     maximum_joint_velocity:
-      - 1.57
-      - 1.57
-      - 1.57
-      - 1.57
-      - 1.57
-      - 1.57
+      - 3.14
+      - 3.14
+      - 3.14
+      - 3.14
+      - 3.14
+      - 3.14
 
     maximum_joint_acceleration:
-      - 2.2
-      - 2.2
-      - 2.2
-      - 2.2
-      - 2.2
-      - 2.2
+      - 4.71
+      - 4.71
+      - 4.71
+      - 4.71
+      - 4.71
+      - 4.71
 
     # Keep false until the complete command path has been verified.
     start_armed: false

@@ -1,0 +1,22 @@
+dataset:
+  repo_id: local/ur5e_batting_force_validation
+  root: /workspace/datasets/lerobot/ur5e_batting_force_validation
+  raw_root: /workspace/datasets/raw
+  fps: 60
+
+evaluation:
+  checkpoints:
+    - /workspace/outputs/touch/step7_force_act/seed_0/checkpoints/010000/pretrained_model
+    #- /workspace/outputs/touch/step7_force_act/seed_1/checkpoints/last/pretrained_model
+    #- /workspace/outputs/touch/step7_force_act/seed_2/checkpoints/last/pretrained_model
+  device: cuda
+  batch_size: 1
+  num_workers: 4
+  maximum_joint_velocity: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
+  maximum_joint_acceleration: [4.71, 4.71, 4.71, 4.71, 4.71, 4.71]
+  uncertainty_stop_threshold: [0.03, 0.03, 0.03, 0.05, 0.05, 0.05]
+  reconstruction:
+    lowpass_hz: 20.0
+    action_abs_limits: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
+    plot_directory: /workspace/outputs/touch/step7_force_act/reconstruction_plots
+  output: /workspace/outputs/touch/step7_force_act/evaluation.json

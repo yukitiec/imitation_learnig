@@ -14,20 +14,20 @@ dataset:
 
   # Action is derived from q_robot and actual timestamps, not q_gello.
   action_lowpass_hz: 20.0  # cutoff frequency for the reconstructed action
-  action_abs_limits: [1.57,1.57,1.57,1.57,1.57,1.57]  # maximum qdot for each joint
+  action_abs_limits: [3.14,3.14,3.14,3.14,3.14,3.14]  # maximum qdot for each joint
 
   # Inclusive raw episode-number ranges. For example, [1, 5] includes
   # episode_000001 through episode_000005. Ranges may be disjoint.
   splits:
     train:
       ranges: 
-        - [2, 9] # [idx_first, idx_end]episodes 1~5
+        - [2, 8] # [idx_first, idx_end]episodes 1~5
         #- [10,15] # if another train set exists. 
       output_root: /workspace/datasets/lerobot/ur5e_batting_ximea_train
       repo_id: local/ur5e_batting_ximea_train
     validation:
       ranges: 
-        - [10, 10] # eisodes 6~7
+        - [9, 9] # eisodes 6~7
         #- [10,15] # if another validation set exists. 
       output_root: /workspace/datasets/lerobot/ur5e_batting_ximea_validation
       repo_id: local/ur5e_batting_ximea_validation

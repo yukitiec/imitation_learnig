@@ -9,13 +9,13 @@ dataset:
 
 evaluation:
   # For single model
-  checkpoints:
-    - /workspace/outputs/act/batting_v1/seed_2/checkpoints/001000/pretrained_model
-  # For ensemble models
   #checkpoints:
-  #- /workspace/outputs/act/batting_v1/seed_0/checkpoints/last/pretrained_model
-  #- /workspace/outputs/act/batting_v1/seed_1/checkpoints/last/pretrained_model
-  #- /workspace/outputs/act/batting_v1/seed_2/checkpoints/last/pretrained_model
+  #  - /workspace/outputs/act/batting_v1/seed_2/checkpoints/001000/pretrained_model
+  # For ensemble models
+  checkpoints:
+  - /workspace/outputs/act/batting_v1/seed_0/checkpoints/last/pretrained_model
+  - /workspace/outputs/act/batting_v1/seed_1/checkpoints/last/pretrained_model
+  - /workspace/outputs/act/batting_v1/seed_2/checkpoints/last/pretrained_model
   #- /workspace/outputs/act/batting_v1/seed_3/checkpoints/last/pretrained_model
   #- /workspace/outputs/act/batting_v1/seed_4/checkpoints/last/pretrained_model
 
@@ -26,20 +26,20 @@ evaluation:
   num_workers: 4
 
   maximum_joint_velocity:
-    - 1.57
-    - 1.57
-    - 1.57
-    - 1.57
-    - 1.57
-    - 1.57
+    - 3.14
+    - 3.14
+    - 3.14
+    - 3.14
+    - 3.14
+    - 3.14
 
   maximum_joint_acceleration:
-    - 2.2
-    - 2.2
-    - 2.2
-    - 2.2
-    - 2.2
-    - 2.2
+    - 4.71
+    - 4.71
+    - 4.71
+    - 4.71
+    - 4.71
+    - 4.71
 
   uncertainty_stop_threshold:
     - 0.03
@@ -53,12 +53,12 @@ evaluation:
     lowpass_hz: 20.0
 
     action_abs_limits:
-      - 0.5
-      - 0.5
-      - 0.5
-      - 1.0
-      - 1.0
-      - 1.0
+      - 3.14
+      - 3.14
+      - 3.14
+      - 3.14
+      - 3.14
+      - 3.14
 
     plot_directory:
       /workspace/outputs/act/batting_v1/reconstruction_plots

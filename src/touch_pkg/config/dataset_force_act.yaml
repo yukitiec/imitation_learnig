@@ -1,0 +1,15 @@
+dataset:
+  raw_root: /workspace/datasets/raw
+  prepared_root: /workspace/datasets/touch_step7
+  fps: 60
+  image_size: [512, 512]
+  summary: /workspace/datasets/lerobot/force_conversion_summary.json
+  splits:
+    train:
+      repo_id: local/ur5e_batting_force_train
+      output_root: /workspace/datasets/lerobot/ur5e_batting_force_train
+      ranges: [[2, 8]]
+    validation:
+      repo_id: local/ur5e_batting_force_validation
+      output_root: /workspace/datasets/lerobot/ur5e_batting_force_validation
+      ranges: [[9, 9]]

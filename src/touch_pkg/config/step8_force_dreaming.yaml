@@ -1,0 +1,28 @@
+dataset:
+  repo_id: local/ur5e_batting_force_train
+  root: /workspace/datasets/lerobot/ur5e_batting_force_train
+  prepared_root: /workspace/datasets/touch_step7
+  fps: 60
+  episode_ranges: [[2, 8]]
+
+model:
+  # Start from the successfully trained Step 7 force-conditioned ACT policy.
+  initial_policy: /workspace/outputs/touch/step7_force_act/seed_0/checkpoints/last/pretrained_model
+  horizon: 60
+  force_dim: 6
+  lambda_force: 0.05
+  tactile_enabled: false
+  lambda_tactile: 0.0
+
+training:
+  output_root: /workspace/outputs/touch/step8_force_dreaming
+  device: cuda
+  batch_size: 8
+  num_workers: 4
+  steps: 50000
+  learning_rate: 0.00001
+  weight_decay: 0.0001
+  max_grad_norm: 10.0
+  use_amp: true
+  log_every_steps: 10
+  checkpoint_every_steps: 5000

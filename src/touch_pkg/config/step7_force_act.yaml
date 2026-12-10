@@ -1,0 +1,43 @@
+phase: 4
+step: 7
+method: force_conditioned_act
+
+force_torque:
+  dimension: 6
+  frame: tool
+  # Average the first 10 unloaded, stationary sensor samples.
+  calibration_samples: 10
+  # Use 1.0 initially unless the deployment buffer implements the identical
+  # stateful filter used during offline preprocessing.
+  low_pass_alpha: 0.9 # EMA for force measurement
+  clip_force_newton: 200.0 # force maximum value : 200 N
+  clip_torque_newton_meter: 20.0 #torque maximum value : 20 N*m
+  standardization_epsilon: 1.0e-6
+
+dataset:
+  raw_root: /workspace/datasets/raw
+  prepared_root: /workspace/datasets/touch_step7
+  state_features:
+    - observation.q_robot
+    - observation.ft
+  output_state_feature: observation.state
+
+  # F/T remains in calibrated physical units in the prepared dataset.
+  # LeRobot ACT applies per-dimension MEAN_STD normalization once.
+  normalization_owner: lerobot_act
+  prestandardize_force_torque: false
+  
+  action_feature: action
+  minimum_episodes: 2
+
+policy:
+  type: act
+  implementation: act_pkg
+  chunk_size: 60
+  output_dir: /workspace/outputs/touch/step7_force_act
+
+# Step 8 placeholders. They remain disabled for Step 7.
+touch_dreaming:
+  enabled: false
+  force_prediction_weight: 0.0
+  tactile_latent_prediction_weight: 0.0

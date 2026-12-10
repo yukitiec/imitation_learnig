@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>touch_pkg</name>
+  <version>0.1.0</version>
+  <description>Force-conditioned ACT and touch-dreaming extensions.</description>
+  <maintainer email="kawawaki@g.ecc.u-tokyo.ac.jp">yuki</maintainer>
+  <license>Apache-2.0</license>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>act_pkg</exec_depend>
+  <export><build_type>ament_python</build_type></export>
+</package>

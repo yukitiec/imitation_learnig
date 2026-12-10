@@ -4,15 +4,15 @@ ur_driver_node:
     rtde_frequency_hz: 500.0
 
     command_timeout_sec: 0.25
-    speedj_acceleration: 2.21
+    speedj_acceleration: 4.71
 
     maximum_joint_velocity:
-      - 1.57
-      - 1.57
-      - 1.57
-      - 1.57
-      - 1.57
-      - 1.57
+      - 3.14
+      - 3.14
+      - 3.14
+      - 3.14
+      - 3.14
+      - 3.14
 
     start_enabled: false # false : start moving after obtaining valid flag.
     synchronize_with_filter: true

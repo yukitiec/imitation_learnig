@@ -1,0 +1,335 @@
+## Step 7&8 : Touch Dreaming (Force Dreaming)
+
+## Setup
+- Build Docker Image
+
+```bash
+## build both training and inference
+cd ~/imitation_ws && ./scripts/build_images.sh
+
+# Training
+cd ~/imitation_ws && docker build \
+  --progress=plain \
+  --file docker/Dockerfile.training \
+  --tag imitation-training:latest \
+  .
+
+## Runtime
+cd ~/imitation_ws && docker build \
+  --progress=plain \
+  --file docker/Dockerfile.runtime \
+  --tag imitation-runtime:latest \
+  .
+```
+- Build the workspace
+```bash
+# Launch Docker image
+cd ~/imitation_ws && python3 scripts/launch.py \
+  runtime \
+  --name imitation_runtime_touch_build \
+  --keep
+
+# Inside the docker
+set +u && source /opt/ros/humble/setup.bash && set -u
+cd /workspace && colcon build \
+  --symlink-install \
+  --packages-select touch_pkg \
+  --event-handlers console_direct+
+
+# Source
+set +u && source /workspace/install/setup.bash && set -u
+
+# Verification
+touch_runner --help
+# Expected : {validate,prepare,train}
+```
+
+### Data contract
+- current implementation expects each raw episode to contain
+```text
+datasets/raw/episode_000001/
+├── q_robot.npy
+├── ft.npy
+└── action.npy
+```
+- The offline pipeline applies
+```text
+raw wrench
+→ subtract episode bias
+→ clip physical values
+→ low-pass filter
+→ compute dataset mean and standard deviation
+→ standardize
+→ concatenate with q_robot
+```
+- Each episode archive contains
+```text
+datasets/touch_step7/
+├── episode_000001.npz
+├── episode_000002.npz
+├── ...
+├── ft_statistics.npz
+└── manifest.json
+
+- observation_q_robot
+- observation_ft_calibrated
+- observation_ft
+- observation_state
+- ft_bias
+- ft_mean
+- ft_std
+- action
+```
+
+- Validate demonstrations
+	- at least two episodes;
+	- required files;
+	- [T, 6] force/torque shape;
+	- finite force/torque values;
+	- finite actions;
+	- equal sequence lengths;
+	- consistent state dimensions;
+	- consistent action dimensions.
+
+- Prepare force-conditioned episodes
+	- Create the dataset compatible  with the designated format.
+```bash
+# Launch Docker image
+cd ~/imitation_ws && python3 scripts/launch.py \
+  runtime \
+  --name imitation_runtime_touch_build \
+  --keep
+
+# prepare outside the docker
+python3 scripts/launch.py training -- \
+  touch_runner prepare \
+  --config \
+  /workspace/src/touch_pkg/config/step7_force_act.yaml \
+  --raw-root \
+  /workspace/datasets/raw \
+  --output-root \
+  /workspace/datasets/touch_step7 \
+  --overwrite
+
+# prepare inside the docker image
+rm -rf /workspace/datasets/touch_step7
+
+touch_runner prepare \
+  --config \
+  /workspace/src/touch_pkg/config/step7_force_act.yaml \
+  --raw-root \
+  /workspace/datasets/raw \
+  --output-root \
+  /workspace/datasets/touch_step7 \
+  --overwrite
+
+# Inspect the output
+ls -lh  /workspace/datasets/touch_step7
+
+# Validation
+touch_runner validate \
+  --config \
+  /workspace/src/touch_pkg/config/step7_force_act.yaml \
+  --raw-root \
+  /workspace/datasets/raw \
+  --report \
+  /workspace/outputs/touch/step7_validation.json
+```
+
+- Connect Step 7 to the LeRobot converter
+```bash
+## Run converter using act_pkg
+python3 scripts/launch.py training -- \
+  act_runner convert \
+  --config \
+  /workspace/src/act_pkg/config/dataset.yaml
+```
+
+- Train force-conditioned ACT : Include Force in ACT prediction
+	- This avoids maintaining two copies of:
+		- ACT model construction;
+		- LeRobot training;
+		- split handling;
+		- checkpoint paths;
+		- evaluation logic.
+```bash
+#Smoke run
+python3 scripts/launch.py training -- \
+  touch_runner train \
+  --config \
+  /workspace/src/touch_pkg/config/step7_force_act.yaml \
+  --act-config \
+  /workspace/src/act_pkg/config/train_act.yaml \
+  -- \
+  --seed 0 \
+  --max-steps 10 \
+  --overwrite
+## Acceptance conditions
+# forward loss is finite
+# backward pass succeeds
+# no NaN gradients
+# checkpoint can be reloaded
+# state dimension is q_dim + 6
+
+# full seeds
+python3 scripts/launch.py training -- \
+  touch_runner train \
+  --config \
+  /workspace/src/touch_pkg/config/step7_force_act.yaml \
+  --act-config \
+  /workspace/src/act_pkg/config/train_act.yaml \
+  -- \
+  --seed 0 \
+  --overwrite
+
+# ensemble model training
+cd ~/imitation_ws && python3 scripts/launch.py \
+  runtime \
+  --name imitation_runtime_touch_build \
+  --keep
+
+for seed in 0 1 2
+do
+  python3 scripts/launch.py training -- \
+    touch_runner train \
+    --config \
+    /workspace/src/touch_pkg/config/step7_force_act.yaml \
+    --act-config \
+    /workspace/src/act_pkg/config/train_act.yaml \
+    -- \
+    --seed "${seed}" \
+    --overwrite
+done
+```
+
+### Experimental Procedure in Step 7
+- Baseline A
+	- ACT
+```text
+RGB + q_robot
+```
+- Baseline B
+	- force-conditioned ACT
+```text
+RGB + q_robot + force/torque
+```
+- Force Ablation Connect
+```text
+RGB + q_robot + normalized-zero force
+```
+	- For the ablation, zero force after normalization
+```python3
+normalized_ft = torch.zeros_like(
+    normalized_ft
+)
+```
+
+#### Evaluation metrics
+- metrics
+	- held-out L1 action error
+	- per-joint action error
+	- action-chunk endpoint error
+	- prediction smoothness
+	- inference latency
+	- physical success rate
+	- contact-phase success rate
+- for the force contribution
+	- non-contact
+	- contact onset
+	- sustained contact
+	- contact release
+
+#### Sensor Preprocessing cautions
+- Bias removal
+	- Estimate wrench bias while unloaded:
+```text
+ft_corrected = ft_raw - ft_bias = ft_raw - ft_avg(first 10 inputs)
+```
+- Gravity/tool compensation
+	- A wrist force sensor measures gravity and inertial effects from the tool and bat. If possible, compensate:
+		- sensor zero offset;
+		- tool weight;
+		- tool center of mass;
+		- orientation-dependent gravity;
+		- inertial wrench during rapid motion.
+	- Otherwise, the policy may learn orientation as a proxy for wrench.
+
+### File structure
+```text
+imitation_ws/
+├── touch_pkg/
+│   ├── touch_pkg/
+│   │   ├── __init__.py 				(DONE)
+│   │   ├── config.py					(DONE)
+│   │   ├── dataset_validator.py		(DONE)
+│   │   ├── force.py					(DONE)
+│   │   ├── observation_buffer.py	 	(DONE)
+│   │   ├── prepare_force_episodes.py 	(DONE)
+│   │   ├── prepare_force.py 			(DONE)
+│   │   ├── train_force_act.py			(DONE)
+│   │   └── runner.py					(DONE)
+│   ├── config/
+│   │   └── step7_force_act.yaml 		(DONE)
+│   ├── resource/
+│   │   └── touch_pkg 					(DONE)
+│   ├── package.xml
+│   ├── pyproject.toml
+│   ├── setup.cfg
+│   └── setup.py
+├── scripts/
+│   └── install_step7.sh
+├── requirements_touch_train.txt
+└── STEP7_IMPLEMENTATION.md
+```
+
+## Step 8 : force-dreaming ACT
+
+```text
+Inputs:
+  RGB
+  q_robot
+  current ft
+
+Outputs:
+  action chunk
+  future ft chunk during training only
+```
+- objective loss
+	- only force/torque sensor.
+	- no tactile sensor, so remove tactile input or make $\lambda_{\mathrm{tactile}}=0$. 
+$$
+L =
+L_{\mathrm{ACT}}
++
+\lambda_F
+\frac{1}{H}
+\sum_{k=1}^{H}
+\operatorname{SmoothL1}
+\left(
+\hat f_{t+k},
+f_{t+k}
+\right)
+$$
+
+- lambda values
+	- $\lambda_{\mathrm{F}} \in {0.01, 0.05, 0.1}$
+
+#### Sensor Preprocessing cautions
+- Bias removal
+	- Estimate wrench bias while unloaded:
+```text
+ft_corrected = ft_raw - ft_bias = ft_raw - ft_avg(first 10 inputs)
+
+bias removal
+→ physical clipping
+→ optional low-pass filtering
+```
+#### Observation buffer
+At startup:
+- It collects the first 10 finite F/T samples.
+- It computes the average startup bias.
+- It refuses to produce policy observations until calibration is complete.
+- It subtracts the startup bias.
+- It applies force/torque clipping.
+- It standardizes using the training ft_mean and ft_std.
+- It concatenates standardized F/T after q_robot.

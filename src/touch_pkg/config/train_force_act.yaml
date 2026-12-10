@@ -1,0 +1,22 @@
+dataset:
+  repo_id: local/ur5e_batting_force_train
+  root: /workspace/datasets/lerobot/ur5e_batting_force_train
+
+policy:
+  type: act
+  chunk_size: 60
+  execution_horizon: 6
+
+training:
+  batch_size: 16
+  steps: 50000
+  log_every_steps: 500
+  checkpoint_every_steps: 5000
+  device: cuda
+  precision: fp16
+  wandb: true # register log to wandb
+
+output:
+  directory: /workspace/outputs/touch/step7_force_act
+  job_name: ur5e_batting_force_act
+  push_to_hub: false
