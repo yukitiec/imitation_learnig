@@ -2,7 +2,800 @@
 - [reference](https://github.com/chrisyrniu/humanoid-touch-dream)
 - implementation is cloned to `~/imitation_ws/external/humanoid-touch-dream/`
 
-## Dependencies
+We are in **Phase 4** including Step 7 & 8 for touch dreaming which include force/torque information. Please implement necessary files, and if `Dockerfile.training` and `Dockerfile.runtime` are required to update, please update while maintaining its library dependencies.
+- Overall, `touch_pkg` should succeed to `act_pkg` for its design, and some function should be transferred from `act_pkg`.
+- Please show me the step-by-step procedure for implementing `touch_pkg` from building workspace to training and deployment.
+- I guess original paper used tactile information, but I did not use it, so small modification may be necessary to align with my project.
+
+
+## Specifications of my holistic projects
+# Overall
+- Hugging Face LeRobot currently provides standardized robot datasets, ACT, training infrastructure, and Hub integration.
+
+## Design Decisions
+- Two docker images
+### imitation-training
+- What is included
+	- CUDA 11.8 development base;
+	- PyTorch with CUDA 11.8 wheels;
+	- LeRobot with dataset/training extras;
+	- requirements_train.txt;
+	- FFmpeg;
+	- Git LFS;
+	- TensorBoard and other packages from your training requirements.
+
+- It intentionally excludes:
+	- ROS 2;
+	- XIMEA SDK;
+	- RealSense ROS;
+	- ur_rtde;
+	- DynamixelSDK;
+	- MuJoCo;
+	- X11 forwarding.
+
+### imitation-runtime
+- What is included
+	- ROS 2 Humble;
+	- PyTorch CUDA 11.8;
+	- LeRobot;
+	- XIMEA SDK;
+	- RealSense ROS wrapper;
+	- OpenCV and cv_bridge;
+	- ur_rtde;
+	- requirements.txt;
+	- ROS build tools.
+
+- It intentionally excludes:
+	- DynamixelSDK;
+	- GELLO hardware dependencies;
+	- MuJoCo;
+	- X11 forwarding.
+
+### PyTorch and CUDA selection
+```text
+torch==2.6.0
+torchvision==0.21.0
+torchaudio==2.6.0
+CUDA 11.8 wheels
+```
+
+
+# Workspace Architecture
+```
+~/imitation_ws/
+├── src/
+│   ├── ur_pkg/
+│   ├── cam_pkg/
+│   │
+│   ├── act_pkg/
+│   │   ├── act_pkg/
+│   │   │   ├── __init__.py
+│   │   │   ├── common.py
+│   │   │   ├── splits.py
+│   │   │   ├── runner.py
+│   │   │   ├── dataset_converter.py
+│   │   │   ├── train_act.py
+│   │   │   ├── evaluate_act.py
+│   │   │   ├── inference_node.py
+│   │   │   ├── filter_node.py
+│   │   │   ├── observation_buffer.py
+│   │   │   └── policy_adapter.py
+│   │   ├── config/
+│   │   │   ├── dataset.yaml
+│   │   │   ├── train_act.yaml
+│   │   │   └── evaluate_act.yaml
+│   │   │   └── deploy_act.yaml
+│   │   ├── resource/
+│   │   │   └── act_pkg
+│   │   ├── package.xml
+│   │   ├── setup.cfg
+│   │   └── setup.py
+│   │   └── pyproject.toml
+│   │
+│   ├── touch_pkg/ # This is where we are now for Phase 4 (Step 7 & 8)
+│   │   └── implement only after ACT works
+│   │
+│   ├── diffusion_pkg/ # Diffusion Policy & Flow Matching
+│   │   └── implement only after touch_pkg works
+│   │
+│   └── safety_filter_pkg/
+│       └── implement after diffusion_pkg works.
+│
+├── external/
+│   ├── lerobot/ #already cloned and used for act_pkg
+│   ├── humanoid-touch-dream/ # for touch dreaming
+│   └── flow_matching/ #not implemened yet
+│
+├── datasets/
+│   ├── raw/
+│   │   └── episode_000001/
+│   └── lerobot/
+│
+├── outputs/
+│   ├── act/
+│   ├── touch/
+│   └── flow_matching/
+│
+├── docker/
+│   ├── Dockerfile.runtime
+│   └── Dockerfile.training
+│
+├── requirements-runtime.txt
+├── requirements-training.txt
+└── scripts/
+```
+
+# Implementation procedure
+- I will start from **Phase 0** to **Phase 7** one by one.
+
+**Phase 0**
+- (DONE) Step 0 Docker image creation.
+`Dockerfile` 
+`.docker_ignore` 
+`scripts/container_entrypoint.sh` 
+`scripts/launch.py`
+`requirements.txt` : done
+`requirements_dev.txt` : Done
+`requirements_train.txt` : Done
+- [lerobot](https://huggingface.co/docs/lerobot/en/installation)
+```bash
+mkdir -p ~/imitation_ws/external
+
+cd ~/imitation_ws/external
+
+git clone \
+  https://github.com/huggingface/lerobot.git
+
+cd lerobot
+
+git checkout <tested-commit>
+
+# Install relevant extras
+python3 -m pip install \
+  --no-cache-dir \
+  --editable \
+  ".[dataset,training]"
+```
+- Regarding this, you are right but I want to add `runner.py` for each model, to make it easy to manage both offline trainingand online inference. What do you think? Please refactor the docker file according to the current custom. These three are necessary for online deployment, but the following three are unnecessary: DynamixelSDK, X11, and MuJoCo.
+```text
+The training image does not need:
+XIMEA SDK;
+RealSense ROS;
+ur_rtde;
+```
+
+**Phase 1**
+- Step 1  Freeze and validate raw demonstrations
+	- Expected LeRobot Datasets
+- Step 2  Convert raw episodes to LeRobotDataset
+**Phase 2**
+- Step 3  Train ACT
+- image will be downsampled from 1024-by-1024 to 512-by-512.
+	- or maybe adjusted to 
+	- Common capture sizes: 640×480 is a standard baseline across RGB cameras for overhead and workspace views, while some setups use 360×640 across dual overhead and wrist/gripper feeds
+- Step 4  Evaluate ACT offline
+**Phase 3**
+- Step 5  Deploy ACT in ROS 2 with the robot physically disabled
+- Step 6  Deploy ACT at reduced velocity
+**Phase 4**
+- This is different from ACT, and newly proposed method, [whose publish repository is open-sourced](https://github.com/chrisyrniu/humanoid-touch-dream).
+- Step 7  Add force/torque conditioning
+- Step 8  Implement touch-dreaming auxiliary prediction
+**Phase 5**
+- Step 9  Implement flow-matching action generation
+- Context
+```text
+left image
+right image
+q_robot
+optional ee_pose
+optional ft
+```
+- Target
+```text
+A ∈ R^(H×6)
+```
+- Sample
+$$
+A_0 \sim \mathcal{N}(0,I)
+$$
+- Interpolate
+$$
+A_t = (1-t)A_0 + tA_1
+$$
+- Target vector field
+$$
+u_t = A_1-A_0
+$$
+- Train
+$$
+L_{\mathrm{FM}} = \mathbb E \left[ \|v_\theta(A_t,t,c)-u_t\|^2 \right]
+$$
+- At inference
+$$
+\frac{dA_t}{dt} = v_\theta(A_t,t,c)
+$$
+- Integrate with
+	- test with
+		- ACT
+		- Flow matching, 4 ODE steps
+		- Flow matching, 8 ODE steps
+		- Flow matching, 16 ODE steps
+```text
+Euler: 4, 8, 16 steps
+midpoint: 4, 8 steps
+```
+- Evaluation
+```text
+held-out action error
+multimodal coverage
+inference latency
+control smoothness
+physical success rate
+```
+**Phase 6**
+- Step 10 Add optical flow
+- Do not overlay flow color directly onto RGB for the first experiment because that destroys some raw color information.
+- Use separate inputs
+```text
+observation.images.left_rgb
+observation.images.right_rgb
+observation.flow.left
+observation.flow.right
+```
+- Or concatenate : This may be preferrable.
+```text
+RGB: 3 channels
+flow: 2 channels, dx and dy
+total: 5 channels per camera
+```
+- Experimental order
+```text
+A: current RGB only
+B: stacked current and previous RGB
+C: RGB + optical flow
+D: RGB + flow + force
+```
+**Phase 7**
+- Step 11 Add CBF/CLF safety filtering
+
+$$
+\dot q_{\mathrm{safe}} = \arg\min_{\dot q} \frac{1}{2} \|\dot q-\dot q_{\mathrm{learned}}\|_W^2 + \rho\delta^2
+$$
+subject to
+```text
+joint velocity limits \\
+joint acceleration limits \\
+joint position barrier constraints \\
+self-collision barrier constraints \\
+bat-to-robot barrier constraints \\
+workspace obstacle constraints \\
+uncertainty-scaled constraints \\
+CLF task-progress constraint with slack δ \\
+```
+- Workspace definition for CBF
+- An offline feasible 3D end-effector workspace alone is insufficient for the bat:
+	- the same end-effector position can correspond to different orientations;
+	- the bat is an extended rigid body;
+	- self-collision depends on the complete robot configuration;
+	- environmental clearance depends on the swept volume.
+- Use configuration-dependent signed-distance constraints:
+$$
+h_k(q)=d_k(q)-d_{\mathrm{safe}}
+$$
+- and velocity-level CBF constraints:
+$$
+\nabla h_k(q)^T\dot q + \alpha h_k(q) \ge 0
+$$
+- Model the bat as a capsule or a chain of capsules attached to the tool frame.
+- For the first version:
+```text
+robot links: capsules
+bat: capsule
+ball machine / environment: boxes or capsules
+```
+- Collision library
+```text
+hpp-fcl
+Pinocchio collision geometry
+```
+
+- CLF caution
+	- candidate task coordinates
+```text
+bat sweet-spot position error \\
+bat orientation error \\
+impact-time error \\
+swing-plane error
+```
+
+- Use slack on the CLF constraint. 
+- Safety CBF constraints should remain hard where possible.
+
+## `docker/Dockerfile.training`
+```text
+# syntax=docker/dockerfile:1
+FROM nvidia/cuda:11.8.0-devel-ubuntu22.04
+
+ARG PYTORCH_VERSION=2.6.0
+ARG TORCHVISION_VERSION=0.21.0
+ARG TORCHAUDIO_VERSION=2.6.0
+ARG SETUPTOOLS_VERSION=79.0.1
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=en_US.UTF-8 \
+    LC_ALL=en_US.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    HF_HOME=/workspace/.cache/huggingface \
+    TORCH_HOME=/workspace/.cache/torch \
+    PYTHONPATH=/workspace/src:/workspace/external/lerobot/src
+
+WORKDIR /workspace
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates cmake curl ffmpeg git git-lfs locales \
+    libgl1 libglib2.0-0 libjpeg-dev libpng-dev libsm6 libxext6 \
+    libxrender1 nano pkg-config python3 python3-dev python3-pip \
+    python3-setuptools python3-venv python3-yaml unzip wget \
+    && locale-gen en_US en_US.UTF-8 \
+    && git lfs install --system \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m pip install --no-cache-dir --upgrade \
+      "pip<25" "setuptools==${SETUPTOOLS_VERSION}" wheel
+
+
+# =============================================================================
+# PyTorch CUDA 11.8
+# =============================================================================
+
+RUN python3 -m pip install \
+    --no-cache-dir \
+    "torch==${PYTORCH_VERSION}" \
+    "torchvision==${TORCHVISION_VERSION}" \
+    "torchaudio==${TORCHAUDIO_VERSION}" \
+    --index-url \
+    https://download.pytorch.org/whl/cu118
+
+
+# =============================================================================
+# Pinned LeRobot
+# =============================================================================
+
+COPY external/lerobot /opt/lerobot
+
+RUN set -eux; \
+    test -f /opt/lerobot/pyproject.toml; \
+    test "$(git -C /opt/lerobot describe --tags --exact-match)" = "v0.4.3"; \
+    python3 -m pip install \
+      --no-cache-dir \
+      --editable \
+      /opt/lerobot
+
+
+# =============================================================================
+# Project-specific training dependencies
+# =============================================================================
+
+COPY requirements_train.txt \
+    /tmp/requirements_train.txt
+
+RUN python3 -m pip install \
+      --no-cache-dir \
+      --requirement \
+      /tmp/requirements_train.txt; \
+    python3 -m pip check; \
+    rm -f \
+      /tmp/requirements_train.txt
+
+
+COPY scripts/container_entrypoint.sh /usr/local/bin/imitation-entrypoint
+RUN chmod 0755 /usr/local/bin/imitation-entrypoint && \
+    mkdir -p /workspace/datasets/raw /workspace/datasets/lerobot \
+      /workspace/outputs/act /workspace/outputs/touch \
+      /workspace/outputs/flow_matching /workspace/.cache
+
+ENTRYPOINT ["/usr/local/bin/imitation-entrypoint"]
+CMD ["bash"]
+
+```
+
+## `docker/Dockerfile.runtime`
+```text
+# syntax=docker/dockerfile:1.7
+
+FROM nvidia/cuda:11.8.0-devel-ubuntu22.04
+
+ARG ROS_DISTRO=humble
+ARG UR_RTDE_REF=master
+ARG XIMEA_SDK_URL=https://updates.ximea.com/public/ximea_linux_sp_beta.tgz
+ARG LEROBOT_TAG=v0.4.3
+
+ARG PYTORCH_VERSION=2.6.0
+ARG TORCHVISION_VERSION=0.21.0
+ARG TORCHAUDIO_VERSION=2.6.0
+ARG TORCHCODEC_VERSION=0.2.1
+ARG CMAKE_PY_VERSION=3.31.6
+ARG OPENCV_PY_VERSION=4.11.0.86
+ARG SETUPTOOLS_VERSION=79.0.1
+ARG NUMPY_VERSION=1.26.4
+ARG PACKAGING_VERSION=25.0
+ARG PANDAS_VERSION=2.2.3
+ARG DATASETS_VERSION=4.1.1
+ARG PYARROW_VERSION=21.0.0
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    ROS_DISTRO=${ROS_DISTRO} \
+    LANG=en_US.UTF-8 \
+    LC_ALL=en_US.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_ROOT_USER_ACTION=ignore \
+    CMAKE_PREFIX_PATH=/usr/local \
+    LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib64:/usr/local/lib/x86_64-linux-gnu:/usr/lib \
+    HF_HOME=/workspace/.cache/huggingface \
+    TORCH_HOME=/workspace/.cache/torch \
+    MPLCONFIGDIR=/workspace/.cache/matplotlib \
+    PYTHONPATH=/workspace/src:/opt/lerobot/src
+
+WORKDIR /workspace
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# -----------------------------------------------------------------------------
+# Ubuntu build/runtime dependencies
+# -----------------------------------------------------------------------------
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+    apt-transport-https \
+    build-essential \
+    ca-certificates \
+    cmake \
+    curl \
+    ffmpeg \
+    git \
+    git-lfs \
+    gnupg2 \
+    locales \
+    lsb-release \
+    nano \
+    pkg-config \
+    software-properties-common \
+    udev \
+    unzip \
+    usbutils \
+    wget \
+    libcairo2-dev \
+    libboost-program-options-dev \
+    libboost-system-dev \
+    libboost-thread-dev \
+    libeigen3-dev \
+    libgl1 \
+    libglib2.0-0 \
+    libhidapi-dev \
+    libjpeg-dev \
+    libopencv-dev \
+    libpng-dev \
+    libsm6 \
+    libssl-dev \
+    libtiff-dev \
+    libusb-1.0-0-dev \
+    libxext6 \
+    libxrender1 \
+    libavcodec-dev \
+    libavdevice-dev \
+    libavfilter-dev \
+    libavformat-dev \
+    libavutil-dev \
+    libswresample-dev \
+    libswscale-dev \
+    python3 \
+    python3-cairo \
+    python3-dev \
+    python3-opencv \
+    python3-pip \
+    python3-setuptools \
+    python3-venv \
+    python3-yaml \
+ && locale-gen en_US en_US.UTF-8 \
+ && git lfs install --system \
+ && rm -rf /var/lib/apt/lists/*
+
+# -----------------------------------------------------------------------------
+# ROS 2 Humble runtime, development support, and standard CLI extensions
+# -----------------------------------------------------------------------------
+RUN curl -fsSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
+      -o /usr/share/keyrings/ros-archive-keyring.gpg \
+ && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu $(. /etc/os-release && echo ${UBUNTU_CODENAME}) main" \
+      > /etc/apt/sources.list.d/ros2.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+    python3-colcon-common-extensions \
+    python3-rosdep \
+    ros-${ROS_DISTRO}-ros-base \
+    ros-${ROS_DISTRO}-ament-cmake \
+    ros-${ROS_DISTRO}-ament-cmake-python \
+    ros-${ROS_DISTRO}-camera-info-manager \
+    ros-${ROS_DISTRO}-compressed-image-transport \
+    ros-${ROS_DISTRO}-control-msgs \
+    ros-${ROS_DISTRO}-cv-bridge \
+    ros-${ROS_DISTRO}-geometry-msgs \
+    ros-${ROS_DISTRO}-image-transport \
+    ros-${ROS_DISTRO}-launch \
+    ros-${ROS_DISTRO}-launch-ros \
+    ros-${ROS_DISTRO}-message-filters \
+    ros-${ROS_DISTRO}-rclcpp \
+    ros-${ROS_DISTRO}-rclpy \
+    ros-${ROS_DISTRO}-realsense2-camera \
+    ros-${ROS_DISTRO}-realsense2-description \
+    ros-${ROS_DISTRO}-robot-state-publisher \
+    ros-${ROS_DISTRO}-ros2action \
+    ros-${ROS_DISTRO}-ros2bag \
+    ros-${ROS_DISTRO}-ros2cli \
+    ros-${ROS_DISTRO}-ros2component \
+    ros-${ROS_DISTRO}-ros2doctor \
+    ros-${ROS_DISTRO}-ros2interface \
+    ros-${ROS_DISTRO}-ros2launch \
+    ros-${ROS_DISTRO}-ros2node \
+    ros-${ROS_DISTRO}-ros2param \
+    ros-${ROS_DISTRO}-ros2pkg \
+    ros-${ROS_DISTRO}-ros2run \
+    ros-${ROS_DISTRO}-ros2service \
+    ros-${ROS_DISTRO}-ros2topic \
+    ros-${ROS_DISTRO}-rosidl-default-generators \
+    ros-${ROS_DISTRO}-rosidl-default-runtime \
+    ros-${ROS_DISTRO}-sensor-msgs \
+    ros-${ROS_DISTRO}-std-msgs \
+    ros-${ROS_DISTRO}-std-srvs \
+    ros-${ROS_DISTRO}-tf2 \
+    ros-${ROS_DISTRO}-tf2-geometry-msgs \
+    ros-${ROS_DISTRO}-tf2-ros \
+    ros-${ROS_DISTRO}-trajectory-msgs \
+    ros-${ROS_DISTRO}-xacro \
+ && rm -rf /var/lib/apt/lists/* \
+ && if [[ ! -f /etc/ros/rosdep/sources.list.d/20-default.list ]]; then rosdep init; fi \
+ && rosdep update --rosdistro "${ROS_DISTRO}"
+
+# Fail during image construction if a standard CLI extension is missing.
+RUN set -eux; \
+    set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u; \
+    command -v ros2; \
+    for verb in action bag component doctor interface launch node param pkg run service topic; do \
+      ros2 "${verb}" --help >/dev/null; \
+    done
+
+# -----------------------------------------------------------------------------
+# XIMEA userspace SDK
+# -----------------------------------------------------------------------------
+RUN set -eux; \
+    mkdir -p \
+      /tmp/ximea \
+      /opt/XIMEA/include/m3api \
+      /opt/XIMEA/samples/_libs/xiAPIplusOpenCV; \
+    wget --progress=dot:giga -O /tmp/ximea.tgz "${XIMEA_SDK_URL}"; \
+    tar -xzf /tmp/ximea.tgz -C /tmp/ximea; \
+    package_dir="$(find /tmp/ximea -maxdepth 3 -type d -name package -print -quit)"; \
+    [[ -n "${package_dir}" ]] || package_dir=/tmp/ximea; \
+    header="$(find "${package_dir}" -type f -name xiApi.h -print -quit)"; \
+    library="$(find "${package_dir}" -type f -name 'libm3api.so.*' -print | sort -V | tail -n 1)"; \
+    wrapper="$(find "${package_dir}" -type f -name xiApiPlusOcv.hpp -print -quit)"; \
+    test -n "${header}"; \
+    test -n "${library}"; \
+    test -n "${wrapper}"; \
+    cp -a "$(dirname "${header}")"/. /opt/XIMEA/include/m3api/; \
+    ln -sfn /opt/XIMEA/include/m3api/xiApi.h /opt/XIMEA/include/xiApi.h; \
+    install -m 0755 "${library}" "/usr/local/lib/$(basename "${library}")"; \
+    ln -sfn "$(basename "${library}")" /usr/local/lib/libm3api.so; \
+    ln -sfn /usr/local/lib/libm3api.so /usr/lib/libm3api.so; \
+    cp -a "$(dirname "${wrapper}")"/. /opt/XIMEA/samples/_libs/xiAPIplusOpenCV/; \
+    ldconfig; \
+    test -f /opt/XIMEA/include/m3api/xiApi.h; \
+    test -f /opt/XIMEA/samples/_libs/xiAPIplusOpenCV/xiApiPlusOcv.cpp; \
+    rm -rf /tmp/ximea /tmp/ximea.tgz
+
+# -----------------------------------------------------------------------------
+# ur_rtde C++ library
+# -----------------------------------------------------------------------------
+RUN set -eux; \
+    git clone --recursive --branch "${UR_RTDE_REF}" --depth 1 \
+      https://gitlab.com/sdurobotics/ur_rtde.git /tmp/ur_rtde; \
+    cmake -S /tmp/ur_rtde -B /tmp/ur_rtde/build \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DPYTHON_BINDINGS=OFF \
+      -DEXAMPLES=OFF; \
+    cmake --build /tmp/ur_rtde/build --parallel "$(nproc)"; \
+    cmake --install /tmp/ur_rtde/build; \
+    ldconfig; \
+    test -f /usr/local/include/ur_rtde/rtde_control_interface.h; \
+    test -f /usr/local/lib/librtde.so; \
+    rm -rf /tmp/ur_rtde
+
+# -----------------------------------------------------------------------------
+# Python foundation and CUDA 11.8 PyTorch
+# NumPy 1.26.4 is retained for the ROS Humble cv_bridge ABI.
+# -----------------------------------------------------------------------------
+RUN python3 -m pip install --no-cache-dir --upgrade \
+    "pip<25" \
+    "setuptools==${SETUPTOOLS_VERSION}" \
+    wheel \
+    "numpy==${NUMPY_VERSION}" \
+    "packaging==${PACKAGING_VERSION}"
+
+RUN python3 -m pip install --no-cache-dir \
+    "torch==${PYTORCH_VERSION}" \
+    "torchvision==${TORCHVISION_VERSION}" \
+    "torchaudio==${TORCHAUDIO_VERSION}" \
+    --index-url https://download.pytorch.org/whl/cu118
+
+# LeRobot declares a Python cmake distribution. OpenCV 4.11 remains compatible
+# with NumPy 1.x, and TorchCodec 0.2.1 matches PyTorch 2.6.
+RUN python3 -m pip install --no-cache-dir \
+    "cmake==${CMAKE_PY_VERSION}" \
+    "opencv-python-headless==${OPENCV_PY_VERSION}" \
+    "torchcodec==${TORCHCODEC_VERSION}"
+
+# -----------------------------------------------------------------------------
+# Project Python requirements
+# Compatibility-sensitive packages are managed by this Dockerfile.
+# pin/cmeel-boost are excluded because their Python 3.10 wheels require NumPy 2.
+# -----------------------------------------------------------------------------
+COPY requirements.txt /tmp/requirements.in
+RUN set -eux; \
+    sed -E \
+      -e '/^[[:space:]]*(#|$)/d' \
+      -e '/^[[:space:]]*(cmake|numpy|setuptools|packaging|pandas|pyarrow|datasets|opencv-python|opencv-python-headless|rerun-sdk|torchcodec|cmeel-boost|pin|ur-rtde|zmq)([<>=!~ ].*)?$/Id' \
+      /tmp/requirements.in > /tmp/requirements.runtime.txt; \
+    python3 -m pip install --no-cache-dir -r /tmp/requirements.runtime.txt; \
+    rm -f /tmp/requirements.in /tmp/requirements.runtime.txt
+
+# -----------------------------------------------------------------------------
+# LeRobot 0.4.3 ACT runtime
+# Rerun is removed only from this ACT-only package metadata because the declared
+# rerun-sdk range is incompatible with the NumPy-1 ROS ABI used by this image.
+# -----------------------------------------------------------------------------
+COPY external/lerobot /opt/lerobot
+RUN touch /opt/lerobot/COLCON_IGNORE
+
+RUN set -eux; \
+    test -f /opt/lerobot/pyproject.toml; \
+    test "$(git -C /opt/lerobot describe --tags --exact-match)" = "${LEROBOT_TAG}"; \
+    cp /opt/lerobot/pyproject.toml /opt/lerobot/pyproject.toml.upstream; \
+    sed -i -E '/^[[:space:]]*"rerun-sdk([^\"]*)",?[[:space:]]*$/d' \
+      /opt/lerobot/pyproject.toml; \
+    ! grep -Eq '^[[:space:]]*"rerun-sdk' /opt/lerobot/pyproject.toml; \
+    python3 -m pip install --no-cache-dir \
+      "accelerate>=1.2,<2" \
+      "av>=15,<16" \
+      "datasets==${DATASETS_VERSION}" \
+      "deepdiff>=7.0.1,<9" \
+      "diffusers>=0.27.2,<0.36" \
+      "draccus==0.10.0" \
+      "einops>=0.8,<1" \
+      "gymnasium>=1.1.1,<2" \
+      "huggingface-hub[cli,hf-transfer]>=0.34.2,<0.36" \
+      "imageio>=2.34,<3" \
+      "jsonlines>=4,<5" \
+      "pandas==${PANDAS_VERSION}" \
+      "pyarrow==${PYARROW_VERSION}" \
+      "pynput>=1.7.7,<1.9" \
+      "pyserial>=3.5,<4" \
+      "safetensors>=0.4,<1" \
+      "wandb>=0.24,<0.25"; \
+    python3 -m pip install --no-cache-dir --no-build-isolation --editable /opt/lerobot; \
+    python3 -m pip install --no-cache-dir --force-reinstall --no-deps \
+      "numpy==${NUMPY_VERSION}" \
+      "packaging==${PACKAGING_VERSION}" \
+      "pandas==${PANDAS_VERSION}" \
+      "pyarrow==${PYARROW_VERSION}" \
+      "opencv-python-headless==${OPENCV_PY_VERSION}"; \
+    python3 -m pip check
+
+# -----------------------------------------------------------------------------
+# Build-time ROS, Python, ABI, and ACT validation
+# -----------------------------------------------------------------------------
+RUN set -eux; \
+    set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u; \
+    ros2 pkg prefix rosidl_default_generators; \
+    ros2 pkg prefix rosidl_default_runtime; \
+    for verb in action bag component doctor interface launch node param pkg run service topic; do \
+      ros2 "${verb}" --help >/dev/null; \
+    done; \
+    python3 -m pip check; \
+    python3 - <<'PY'
+import cairo
+import cmake
+import cv2
+import datasets
+import numpy as np
+import packaging
+import pandas
+import pyarrow
+import rclpy
+import setuptools
+import torch
+import torchcodec
+from cv_bridge import CvBridge
+from datasets import Dataset
+from lerobot.policies.act.modeling_act import ACTPolicy
+
+assert np.__version__ == "1.26.4", np.__version__
+assert packaging.__version__ == "25.0", packaging.__version__
+assert setuptools.__version__ == "79.0.1", setuptools.__version__
+assert pandas.__version__ == "2.2.3", pandas.__version__
+assert pyarrow.__version__ == "21.0.0", pyarrow.__version__
+assert datasets.__version__ == "4.1.1", datasets.__version__
+assert cv2.__version__ == "4.11.0", cv2.__version__
+assert torch.__version__.startswith("2.6.0"), torch.__version__
+assert torch.version.cuda == "11.8", torch.version.cuda
+assert Dataset is not None
+assert ACTPolicy is not None
+
+bridge = CvBridge()
+source = np.zeros((4, 4, 3), dtype=np.uint8)
+message = bridge.cv2_to_imgmsg(source, encoding="bgr8")
+restored = bridge.imgmsg_to_cv2(message, desired_encoding="bgr8")
+assert restored.shape == source.shape
+assert np.array_equal(restored, source)
+
+print("No broken requirements found.")
+print("pycairo: OK")
+print("cv_bridge: OK")
+print("rclpy: OK")
+print("OpenCV:", cv2.__version__)
+print("TorchCodec:", torchcodec.__version__)
+print("setuptools:", setuptools.__version__)
+print("PyTorch:", torch.__version__)
+print("CUDA build:", torch.version.cuda)
+PY
+
+# -----------------------------------------------------------------------------
+# Entrypoint and persistent workspace paths
+# The wrapper writes COLCON_IGNORE after runtime bind mounts are applied.
+# -----------------------------------------------------------------------------
+COPY scripts/container_entrypoint.sh /usr/local/bin/imitation-entrypoint.real
+
+RUN chmod 0755 /usr/local/bin/imitation-entrypoint.real \
+ && cat > /usr/local/bin/imitation-entrypoint <<'SH'
+#!/usr/bin/env bash
+set -e
+
+if [[ -d /workspace/external/lerobot ]]; then
+  touch /workspace/external/lerobot/COLCON_IGNORE
+fi
+
+exec /usr/local/bin/imitation-entrypoint.real "$@"
+SH
+
+RUN chmod 0755 /usr/local/bin/imitation-entrypoint \
+ && mkdir -p \
+    /workspace/build \
+    /workspace/install \
+    /workspace/log \
+    /workspace/datasets \
+    /workspace/outputs \
+    /workspace/.cache/entrypoint \
+    /workspace/.cache/huggingface \
+    /workspace/.cache/torch \
+    /workspace/.cache/matplotlib \
+ && test -x /opt/ros/${ROS_DISTRO}/bin/ros2 \
+ && test -d /opt/ros/${ROS_DISTRO}/share/rosidl_default_generators \
+ && test -d /opt/ros/${ROS_DISTRO}/share/rosidl_default_runtime \
+ && test -d /opt/ros/${ROS_DISTRO}/share/ros2run \
+ && test -d /opt/ros/${ROS_DISTRO}/share/ros2topic \
+ && test -d /opt/ros/${ROS_DISTRO}/share/ros2node \
+ && test -d /opt/ros/${ROS_DISTRO}/share/ros2service \
+ && test -d /opt/ros/${ROS_DISTRO}/share/ros2param \
+ && test -f /usr/local/include/ur_rtde/rtde_control_interface.h \
+ && test -L /usr/lib/libm3api.so \
+ && test -f /opt/XIMEA/include/m3api/xiApi.h \
+ && test -f /opt/XIMEA/samples/_libs/xiAPIplusOpenCV/xiApiPlusOcv.cpp
+
+ENTRYPOINT ["/usr/local/bin/imitation-entrypoint"]
+CMD ["bash"]
+```
+
+## Dependencies for touch dreaming
 - `external/humanoid-touch-dream/htd_poicy/requirements.txt`
 ```text
 einops

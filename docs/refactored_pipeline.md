@@ -50,35 +50,6 @@ CUDA 11.8 wheels
 
 
 # Workspace Architecture
-```text
-~/imitation_ws/
-├── .dockerignore
-│
-├── docker/
-│   ├── Dockerfile.runtime
-│   └── Dockerfile.training
-│
-├── scripts/
-│   ├── build_images.sh
-│   ├── container_entrypoint.sh
-│   └── launch.py
-│
-├── external/
-│   └── lerobot/
-│
-├── src/
-│   ├── ur_pkg/
-│   ├── cam_pkg/
-│   └── act_pkg/
-│
-├── datasets/
-├── outputs/
-│
-├── requirements.txt
-├── requirements_dev.txt
-└── requirements_train.txt
-```
-
 ```
 ~/imitation_ws/
 ├── src/
@@ -88,22 +59,27 @@ CUDA 11.8 wheels
 │   ├── act_pkg/
 │   │   ├── act_pkg/
 │   │   │   ├── __init__.py
+│   │   │   ├── common.py
+│   │   │   ├── splits.py
 │   │   │   ├── runner.py
 │   │   │   ├── dataset_converter.py
 │   │   │   ├── train_act.py
 │   │   │   ├── evaluate_act.py
 │   │   │   ├── inference_node.py
+│   │   │   ├── filter_node.py
 │   │   │   ├── observation_buffer.py
 │   │   │   └── policy_adapter.py
 │   │   ├── config/
 │   │   │   ├── dataset.yaml
 │   │   │   ├── train_act.yaml
+│   │   │   └── evaluate_act.yaml
 │   │   │   └── deploy_act.yaml
-│   │   ├── launch/
-│   │   │   └── act_deployment.launch.py
+│   │   ├── resource/
+│   │   │   └── act_pkg
 │   │   ├── package.xml
 │   │   ├── setup.cfg
 │   │   └── setup.py
+│   │   └── pyproject.toml
 │   │
 │   ├── touch_pkg/
 │   │   └── implement only after ACT works
@@ -115,10 +91,9 @@ CUDA 11.8 wheels
 │       └── implement after model deployment
 │
 ├── external/
-│   ├── lerobot/
-│   ├── act/
-│   ├── touch_dreaming/
-│   └── flow_matching/
+│   ├── lerobot/ #already cloned and used for act_pkg
+│   ├── humanoid-touch-dream/ # for touch dreaming
+│   └── flow_matching/ #not implemened yet
 │
 ├── datasets/
 │   ├── raw/
@@ -181,235 +156,16 @@ ur_rtde;
 **Phase 1**
 - Step 1  Freeze and validate raw demonstrations
 	- Expected LeRobot Datasets
-```python
-features = {
-    "observation.state": {
-        "dtype": "float32",
-        "shape": (6,),
-        "names": {
-            "axes": [
-                "shoulder_pan",
-                "shoulder_lift",
-                "elbow",
-                "wrist_1",
-                "wrist_2",
-                "wrist_3",
-            ],
-        },
-    },
-    "observation.ee_pose": {
-        "dtype": "float32",
-        "shape": (7,),
-        "names": {
-            "axes": [
-                "x",
-                "y",
-                "z",
-                "qx",
-                "qy",
-                "qz",
-                "qw",
-            ],
-        },
-    },
-    "observation.ee_twist": {
-        "dtype": "float32",
-        "shape": (6,),
-        "names": {
-            "axes": [
-                "vx",
-                "vy",
-                "vz",
-                "wx",
-                "wy",
-                "wz",
-            ],
-        },
-    },
-    "observation.ft": {
-        "dtype": "float32",
-        "shape": (6,),
-        "names": {
-            "axes": [
-                "fx",
-                "fy",
-                "fz",
-                "tx",
-                "ty",
-                "tz",
-            ],
-        },
-    },
-    "observation.images.left": {
-        "dtype": "video",
-        "shape": (3, 480, 640),
-        "names": [
-            "channels",
-            "height",
-            "width",
-        ],
-    },
-    "observation.images.right": {
-        "dtype": "video",
-        "shape": (3, 480, 640),
-        "names": [
-            "channels",
-            "height",
-            "width",
-        ],
-    },
-    "action": {
-        "dtype": "float32",
-        "shape": (6,),
-        "names": {
-            "axes": [
-                "shoulder_pan_velocity",
-                "shoulder_lift_velocity",
-                "elbow_velocity",
-                "wrist_1_velocity",
-                "wrist_2_velocity",
-                "wrist_3_velocity",
-            ],
-        },
-    },
-}
-```
-
 - Step 2  Convert raw episodes to LeRobotDataset
 **Phase 2**
 - Step 3  Train ACT
 - image will be downsampled from 1024-by-1024 to 512-by-512.
 	- or maybe adjusted to 
 	- Common capture sizes: 640×480 is a standard baseline across RGB cameras for overhead and workspace views, while some setups use 360×640 across dual overhead and wrist/gripper feeds
-```yaml
-dataset:
-  fps: 60
-  cameras:
-    - left
-    - right
-
-policy:
-  type: act
-
-  observation_horizon: 1
-
-  # 30 frames = 0.5 s at 60 FPS.
-  chunk_size: 30
-
-  # Execute only a short prefix before replanning.
-  execution_horizon: 6
-
-  state_dim: 6
-  action_dim: 6
-
-  use_ee_pose: false
-  use_ee_twist: false
-  use_ft: false
-
-training:
-  batch_size: 16
-  learning_rate: 0.0001
-  weight_decay: 0.0001
-  steps: 100000
-
-  log_every_steps: 100
-  evaluate_every_steps: 5000
-  checkpoint_every_steps: 5000
-
-  device: cuda
-  precision: bf16
-
-output:
-  directory: /gello/outputs/act/batting_v1
-```
 - Step 4  Evaluate ACT offline
-$$
-\mathrm{MAE}_i = \frac{1}{N} \sum_t \left| \hat{\dot q}_i(t)-\dot q_i(t) \right|
-$$
-and 
-- per-joint MAE
-- per-joint RMSE
-- chunk consistency
-- maximum predicted velocity
-- velocity-limit violation rate
-- acceleration-limit violation rate
-- inference latency
-
-- For uncertainty about ACT
-	- Train five models and for each action dimension
-$$
-\mu_i = \frac{1}{M} \sum_m \dot q_i^{(m)} \\
-
-\sigma_i = \sqrt{ \frac{1}{M-1} \sum_m \left( \dot q_i^{(m)}-\mu_i \right)^2 }
-$$
-- Start with cautionus uncertainty of $σ_i > 0.03 rad/s$.
-
 **Phase 3**
 - Step 5  Deploy ACT in ROS 2 with the robot physically disabled
 - Step 6  Deploy ACT at reduced velocity
-	- Depolyment architecture
-```text
-XIMEA pair
-/q_robot
-/robot_ee_pose
-/robot_ee_twist
-/ur_ft
-        │
-        ▼
-act_inference_node
-        │
-        ├── /learned_qdot_raw
-        ├── /learning_uncertainty
-        └── /learning_controller/status
-                 │
-                 ▼
-learned_safety_controller
-                 │
-                 ├── watchdog
-                 ├── velocity limits
-                 ├── acceleration limits
-                 ├── joint limits
-                 ├── uncertainty gating
-                 └── later CBF/CLF QP
-                 │
-                 ▼
-        /robot_qdot_cmd
-                 │
-                 ▼
-          URDriverNode
-```
-	- Initial Deployment Parameters
-```yaml
-inference_rate_hz: 20.0
-
-maximum_inference_age_sec: 0.10
-maximum_image_age_sec: 0.10
-maximum_state_age_sec: 0.05
-
-maximum_joint_velocity:
-  - 0.03
-  - 0.03
-  - 0.03
-  - 0.05
-  - 0.05
-  - 0.05
-
-maximum_joint_acceleration:
-  - 0.15
-  - 0.15
-  - 0.15
-  - 0.25
-  - 0.25
-  - 0.25
-
-uncertainty_stop_threshold:
-  - 0.03
-  - 0.03
-  - 0.03
-  - 0.05
-  - 0.05
-  - 0.05
-```
 **Phase 4**
 - This is different from ACT, and newly proposed method, [whose publish repository is open-sourced](https://github.com/chrisyrniu/humanoid-touch-dream).
 - Step 7  Add force/torque conditioning
@@ -1185,9 +941,8 @@ cd ~/imitation_ws && python3 scripts/launch.py training -- \
 ```bash
 python3 scripts/launch.py \
   training \
-  --name imitation_training_seeds \
-  --overwrite
-
+  --name imitation_training_seeds 
+  --keep
 # inside docker image
 for seed in 0 1 2
 do

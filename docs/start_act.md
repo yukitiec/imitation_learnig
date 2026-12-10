@@ -27,13 +27,11 @@ cd ~/imitation_ws && python3 scripts/launch.py training -- \
 ```bash
 python3 scripts/launch.py \
   training \
-  --name imitation_training_seeds \
-  --overwrite
-
+  --name imitation_training_seeds 
+  --keep
 # inside docker image
 for seed in 0 1 2
 do
-  python3 scripts/launch.py training -- \
     act_runner train \
     --config \
     /workspace/src/act_pkg/config/train_act.yaml \

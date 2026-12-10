@@ -9,9 +9,9 @@ policy:
   execution_horizon: 6
 training:
   batch_size: 16
-  steps: 20000
+  steps: 50000
   log_every_steps: 100
-  checkpoint_every_steps: 500
+  checkpoint_every_steps: 1000
   seed: 0
   device: cuda
   # BF16 useful for deep learning, where avoiding numerical overflow is important.
