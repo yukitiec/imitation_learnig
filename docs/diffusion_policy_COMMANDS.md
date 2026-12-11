@@ -197,18 +197,26 @@ Robot-enabled: set `physically_disabled: false`, then start:
 ros2 run ur_pkg ur_driver_node --ros-args --params-file /workspace/src/ur_pkg/config/ur_driver.yaml
 
 # Terminal 2: one diffusion configuration
+# Asynchronous version
 # Baseline DP
-diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_baseline.yaml
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_aync_baseline.yaml
 # Force-conditioned DP
-diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_force.yaml
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_aync_force.yaml
 # Force Dreaming
-diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_force_dreaming.yaml
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_aync_force_dreaming.yaml
 
 # Terminal 3 : monitor the protocol
 ros2 topic echo \
   /learning_controller/status
 
 ## Important fields
+#queue_remaining=5, worker_running=false
+#queue_remaining=4, worker_running=false
+#queue_remaining=3, worker_running=false
+#queue_remaining=2, worker_running=true
+#queue_remaining=1, worker_running=true
+#queue_remaining=0, worker_running=true or false
+#queue_remaining=5, worker_running=false
 
 
 # Terminal 4: unchanged model-independent filter
@@ -252,6 +260,38 @@ execute current chunk
                        │
                        ▼
              swap queues before exhaustion
+```
+- t =   0 ms  Pop A4; asynchronously start generating B1–B6
+- t =  50 ms  Pop A5
+- t = 100 ms  Pop A6
+- t = 110 ms  B1–B6 become ready
+- t = 150 ms  Pop B1
+- t = 200 ms  Pop B2
+- t = 250 ms  Pop B3
+- t = 300 ms  Pop B4; start generating C1–C6
+
+![Async. DP Inference](async_dp_inference.png)
+- GPU worker
+ 	- preprocessing
+ 	- image/state transfer to CUDA
+	- DDIM denoising
+	- postprocessing
+	- ensemble averaging
+	- copy completed chunk to CPU
+- CPU ROS thread
+	- copy latest observation
+	- poll worker Future
+	- pop one NumPy action
+	- publish action and uncertainty
+
+```text
+State	Meaning
+PREFILLING	Initial chunk is being generated
+INFERENCE_OK_DISABLED	Action published while physically disabled
+INFERENCE_OK_RAW_ONLY	Action published for the downstream filter
+SAMPLING_OVERRUN	Last GPU sampling exceeded the configured 150 ms limit
+HANDOFF_MISSED	Current queue emptied before the next chunk completed
+INFERENCE_BLOCKED	Stale input, calibration, shape, or policy error
 ```
 
 - DP may regenerate a chunk only every n_action_steps, 
