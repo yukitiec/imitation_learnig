@@ -44,11 +44,7 @@ class _TimedImages:
 
 
 class ObservationBuffer:
-    """Latest-value ACT buffer with sensor QoS and strict freshness checks.
-
-    ``image_size`` is always ``(width, height)``. Optional modalities are
-    subscribed only when enabled, reducing unnecessary DDS and callback load.
-    """
+    """Thread-safe latest-value ACT buffer with freshness validation."""
 
     def __init__(
         self,
@@ -60,6 +56,7 @@ class ObservationBuffer:
         use_ee_pose: bool,
         use_ee_twist: bool,
         use_ft: bool,
+        callback_group=None,
     ) -> None:
         width, height = map(int, image_size)
         if width <= 0 or height <= 0:
@@ -95,27 +92,44 @@ class ObservationBuffer:
                 "/camera/synchronized_images",
                 self._image_callback,
                 sensor_qos,
+                callback_group=callback_group,
             ),
             node.create_subscription(
-                JointState, "/q_robot", self._state_callback, sensor_qos
+                JointState,
+                "/q_robot",
+                self._state_callback,
+                sensor_qos,
+                callback_group=callback_group,
             ),
         ]
         if self._use_ee_pose:
             subscriptions.append(
                 node.create_subscription(
-                    PoseStamped, "/robot_ee_pose", self._pose_callback, sensor_qos
+                    PoseStamped,
+                    "/robot_ee_pose",
+                    self._pose_callback,
+                    sensor_qos,
+                    callback_group=callback_group,
                 )
             )
         if self._use_ee_twist:
             subscriptions.append(
                 node.create_subscription(
-                    TwistStamped, "/robot_ee_twist", self._twist_callback, sensor_qos
+                    TwistStamped,
+                    "/robot_ee_twist",
+                    self._twist_callback,
+                    sensor_qos,
+                    callback_group=callback_group,
                 )
             )
         if self._use_ft:
             subscriptions.append(
                 node.create_subscription(
-                    Float64MultiArray, "/ur_ft", self._wrench_callback, sensor_qos
+                    Float64MultiArray,
+                    "/ur_ft",
+                    self._wrench_callback,
+                    sensor_qos,
+                    callback_group=callback_group,
                 )
             )
         self._subscriptions = tuple(subscriptions)
@@ -151,13 +165,9 @@ class ObservationBuffer:
             if left.size == 0 or right.size == 0:
                 raise ValueError("empty synchronized image")
             if left.shape[:2] != (self._height, self._width):
-                left = cv2.resize(
-                    left, (self._width, self._height), interpolation=cv2.INTER_AREA
-                )
+                left = cv2.resize(left, (self._width, self._height), interpolation=cv2.INTER_AREA)
             if right.shape[:2] != (self._height, self._width):
-                right = cv2.resize(
-                    right, (self._width, self._height), interpolation=cv2.INTER_AREA
-                )
+                right = cv2.resize(right, (self._width, self._height), interpolation=cv2.INTER_AREA)
             expected = (self._height, self._width, 3)
             if left.shape != expected or right.shape != expected:
                 raise ValueError(
@@ -186,12 +196,8 @@ class ObservationBuffer:
             self._state = _TimedValue(stamp_ns, value.copy())
 
     def _pose_callback(self, message: PoseStamped) -> None:
-        position, orientation = message.pose.position, message.pose.orientation
-        value = np.asarray(
-            [position.x, position.y, position.z, orientation.x, orientation.y,
-             orientation.z, orientation.w],
-            dtype=np.float32,
-        )
+        p, q = message.pose.position, message.pose.orientation
+        value = np.asarray([p.x, p.y, p.z, q.x, q.y, q.z, q.w], dtype=np.float32)
         if not np.isfinite(value).all():
             return
         stamp_ns = self._valid_stamp_or_receive_time(message.header.stamp, "EE pose")
@@ -217,9 +223,7 @@ class ObservationBuffer:
         if value.shape != (DOF,) or not np.isfinite(value).all():
             return
         with self._lock:
-            self._wrench = _TimedValue(
-                self._node.get_clock().now().nanoseconds, value.copy()
-            )
+            self._wrench = _TimedValue(self._node.get_clock().now().nanoseconds, value.copy())
 
     def _required_value(
         self,
@@ -245,13 +249,13 @@ class ObservationBuffer:
             pose = self._pose
             twist = self._twist
             wrench = self._wrench
-            if images is not None:
+            if images is None:
+                image_stamp_ns = 0
+                left = right = None
+            else:
                 image_stamp_ns = images.stamp_ns
                 left = images.left_rgb.copy()
                 right = images.right_rgb.copy()
-            else:
-                image_stamp_ns = 0
-                left = right = None
             state_copy = None if state is None else state.value.copy()
             state_stamp_ns = 0 if state is None else state.stamp_ns
 
@@ -266,19 +270,11 @@ class ObservationBuffer:
         if state_age > self._maximum_state_age_sec:
             raise RuntimeError(f"robot state stale: {state_age:.4f} s")
 
-        pose_value, pose_age = self._required_value(
-            pose, self._use_ee_pose, now_ns, "EE pose"
-        )
-        twist_value, twist_age = self._required_value(
-            twist, self._use_ee_twist, now_ns, "EE twist"
-        )
-        wrench_value, wrench_age = self._required_value(
-            wrench, self._use_ft, now_ns, "wrench"
-        )
-        modality_ages = [state_age]
-        modality_ages.extend(
-            age for age in (pose_age, twist_age, wrench_age) if age is not None
-        )
+        pose_value, pose_age = self._required_value(pose, self._use_ee_pose, now_ns, "EE pose")
+        twist_value, twist_age = self._required_value(twist, self._use_ee_twist, now_ns, "EE twist")
+        wrench_value, wrench_age = self._required_value(wrench, self._use_ft, now_ns, "wrench")
+        ages = [state_age]
+        ages.extend(age for age in (pose_age, twist_age, wrench_age) if age is not None)
         return ObservationSnapshot(
             stamp_ns=max(image_stamp_ns, state_stamp_ns),
             state=state_copy,
@@ -288,5 +284,5 @@ class ObservationBuffer:
             ee_twist=twist_value,
             force_torque=wrench_value,
             image_age_sec=image_age,
-            state_age_sec=max(modality_ages),
+            state_age_sec=max(ages),
         )

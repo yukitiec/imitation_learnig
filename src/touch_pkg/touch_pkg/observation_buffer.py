@@ -54,7 +54,7 @@ class _TimedImages:
 
 
 class ForceObservationBuffer:
-    """Single-subscription 12D force observation buffer with calibration."""
+    """Thread-safe 12D force observation buffer with stationary bias calibration."""
 
     def __init__(
         self,
@@ -65,6 +65,7 @@ class ForceObservationBuffer:
         maximum_state_age_sec: float,
         calibration: ForceCalibrationConfig,
         wrench_topic: str = "/ur_ft",
+        callback_group=None,
     ) -> None:
         calibration.validate()
         width, height = map(int, image_size)
@@ -102,12 +103,21 @@ class ForceObservationBuffer:
                 "/camera/synchronized_images",
                 self._image_callback,
                 sensor_qos,
+                callback_group=callback_group,
             ),
             node.create_subscription(
-                JointState, "/q_robot", self._state_callback, sensor_qos
+                JointState,
+                "/q_robot",
+                self._state_callback,
+                sensor_qos,
+                callback_group=callback_group,
             ),
             node.create_subscription(
-                Float64MultiArray, wrench_topic, self._wrench_callback, sensor_qos
+                Float64MultiArray,
+                wrench_topic,
+                self._wrench_callback,
+                sensor_qos,
+                callback_group=callback_group,
             ),
         )
 
@@ -202,22 +212,20 @@ class ForceObservationBuffer:
             if len(self._calibration_samples) < self._calibration.samples:
                 return
             window = np.stack(tuple(self._calibration_samples), axis=0)
-            standard_deviation = window.std(axis=0, dtype=np.float64)
+            std = window.std(axis=0, dtype=np.float64)
             stationary = bool(
-                np.all(standard_deviation[:3] <= self._calibration.maximum_std_force_newton)
-                and np.all(standard_deviation[3:] <= self._calibration.maximum_std_torque_newton_meter)
+                np.all(std[:3] <= self._calibration.maximum_std_force_newton)
+                and np.all(std[3:] <= self._calibration.maximum_std_torque_newton_meter)
             )
             if stationary:
                 self._bias = window.mean(axis=0, dtype=np.float64).astype(np.float32)
                 self._node.get_logger().info(
-                    f"F/T calibration complete: bias={self._bias.tolist()}, "
-                    f"std={standard_deviation.tolist()}"
+                    f"F/T calibration complete: bias={self._bias.tolist()}, std={std.tolist()}"
                 )
             elif stamp_ns - self._last_unstable_warning_ns >= 1_000_000_000:
                 self._last_unstable_warning_ns = stamp_ns
                 self._node.get_logger().warning(
-                    "F/T calibration window is not stationary: "
-                    f"std={standard_deviation.tolist()}"
+                    f"F/T calibration window is not stationary: std={std.tolist()}"
                 )
 
     def snapshot(self) -> ObservationSnapshot:
@@ -228,13 +236,13 @@ class ForceObservationBuffer:
             raw_wrench = self._raw_wrench
             bias = None if self._bias is None else self._bias.copy()
             calibration_count = len(self._calibration_samples)
-            if images is not None:
+            if images is None:
+                image_stamp_ns = 0
+                left = right = None
+            else:
                 image_stamp_ns = images.stamp_ns
                 left = images.left_rgb.copy()
                 right = images.right_rgb.copy()
-            else:
-                image_stamp_ns = 0
-                left = right = None
             q_value = None if q_robot is None else q_robot.value.copy()
             q_stamp_ns = 0 if q_robot is None else q_robot.stamp_ns
             wrench_value = None if raw_wrench is None else raw_wrench.value.copy()
@@ -262,11 +270,13 @@ class ForceObservationBuffer:
 
         calibrated_ft = wrench_value - bias
         calibrated_ft[:3] = np.clip(
-            calibrated_ft[:3], -self._calibration.clip_force_newton,
+            calibrated_ft[:3],
+            -self._calibration.clip_force_newton,
             self._calibration.clip_force_newton,
         )
         calibrated_ft[3:] = np.clip(
-            calibrated_ft[3:], -self._calibration.clip_torque_newton_meter,
+            calibrated_ft[3:],
+            -self._calibration.clip_torque_newton_meter,
             self._calibration.clip_torque_newton_meter,
         )
         state = np.concatenate((q_value, calibrated_ft), axis=0).astype(np.float32, copy=False)

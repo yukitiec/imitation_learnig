@@ -22,13 +22,8 @@ def make_observation_buffer(
     maximum_state_age_sec: float,
     wrench_topic: str,
     calibration: ForceCalibrationConfig,
+    callback_group=None,
 ) -> DiffusionObservationBuffer:
-    """Return the validated ACT or force buffer for a DP deployment mode.
-
-    Diffusion owns no duplicate camera, robot-state, or wrench subscriptions.
-    Baseline DP shares the six-dimensional ACT observation contract; the two
-    force variants share the calibrated twelve-dimensional touch contract.
-    """
     if state_mode not in POLICY_MODES:
         raise ValueError(f"state_mode must be one of {POLICY_MODES}")
     if state_mode == "baseline":
@@ -40,6 +35,7 @@ def make_observation_buffer(
             use_ee_pose=False,
             use_ee_twist=False,
             use_ft=False,
+            callback_group=callback_group,
         )
     return ForceObservationBuffer(
         node,
@@ -48,4 +44,5 @@ def make_observation_buffer(
         maximum_state_age_sec=maximum_state_age_sec,
         calibration=calibration,
         wrench_topic=wrench_topic,
+        callback_group=callback_group,
     )

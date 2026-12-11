@@ -179,9 +179,9 @@ ros2 topic hz /ur_ft   # force variants only
 
 Physically-disabled inference, select exactly one:
 ```bash
-diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_baseline.yaml
-diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_force.yaml
-diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_force_dreaming.yaml
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_async_baseline.yaml
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_async_force.yaml
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_async_force_dreaming.yaml
 ```
 
 Monitor:
@@ -200,11 +200,11 @@ ros2 run ur_pkg ur_driver_node --ros-args --params-file /workspace/src/ur_pkg/co
 # Terminal 2: one diffusion configuration
 # Asynchronous version
 # Baseline DP
-diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_baseline.yaml
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_async_baseline.yaml
 # Force-conditioned DP
-diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_aync_force.yaml
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_async_baseline.yaml
 # Force Dreaming
-diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_aync_force_dreaming.yaml
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_async_force_dreaming.yaml
 
 # Terminal 3 : monitor the protocol
 ros2 topic echo \
@@ -229,7 +229,7 @@ ros2 launch cam_pkg \
   camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml \
   consumer_config:=/workspace/src/cam_pkg/config/display_logger_qos.yaml \
   enable_logger:=true \
-  enable_display:=true
+  enable_display:=false
 ```
 
 - Terminal 6 : 

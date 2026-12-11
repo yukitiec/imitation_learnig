@@ -1,10 +1,12 @@
 diffusion_inference_node:
   ros__parameters:
     policy_mode: force_conditioned
-    checkpoints: [/workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/last/pretrained_model]
+    checkpoints:
+      - /workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/last/pretrained_model
     device: cuda
-    inference_rate_hz: 60.0
-    prefetch_remaining: 3 # # remaining action chunk <= 3, start new DDIM smapling >> 8 for action_steps = 8 
+    executor_threads: 4
+    inference_rate_hz: 20.0 # >> 60 Hz by increasing the n_action_steps to 12
+    prefetch_remaining: 3 # >> 8 if 60 Hz
     maximum_sampling_latency_sec: 0.15
     image_size: [512, 512]
     maximum_image_age_sec: 0.10

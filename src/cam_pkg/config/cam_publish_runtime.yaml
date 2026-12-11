@@ -5,7 +5,7 @@ cam_publish_node:
 
     ximea.width: 1024
     ximea.height: 1024
-    ximea.exposure_us: 11000
+    ximea.exposure_us: 13000
     ximea.gain: 20
     ximea.binning: false
     ximea.leader_serial: "30957651"
