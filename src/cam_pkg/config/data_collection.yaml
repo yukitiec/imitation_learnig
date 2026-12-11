@@ -9,7 +9,7 @@ cam_publish_node:
     max_sync_error_sec: 0.012
     ximea.width: 1024
     ximea.height: 1024
-    ximea.exposure_us: 14000
+    ximea.exposure_us: 11000
     ximea.gain: 20
     ximea.binning: false
     ximea.leader_serial: "30957651"

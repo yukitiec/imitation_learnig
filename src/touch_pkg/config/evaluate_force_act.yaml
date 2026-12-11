@@ -6,7 +6,7 @@ dataset:
 
 evaluation:
   checkpoints:
-    - /workspace/outputs/touch/step7_force_act/seed_0/checkpoints/010000/pretrained_model
+    - /workspace/outputs/touch/step7_force_act/seed_0/checkpoints/last/pretrained_model
     #- /workspace/outputs/touch/step7_force_act/seed_1/checkpoints/last/pretrained_model
     #- /workspace/outputs/touch/step7_force_act/seed_2/checkpoints/last/pretrained_model
   device: cuda
@@ -16,7 +16,7 @@ evaluation:
   maximum_joint_acceleration: [4.71, 4.71, 4.71, 4.71, 4.71, 4.71]
   uncertainty_stop_threshold: [0.03, 0.03, 0.03, 0.05, 0.05, 0.05]
   reconstruction:
-    lowpass_hz: 20.0
+    lowpass_hz: 29.0
     action_abs_limits: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
     plot_directory: /workspace/outputs/touch/step7_force_act/reconstruction_plots
   output: /workspace/outputs/touch/step7_force_act/evaluation.json

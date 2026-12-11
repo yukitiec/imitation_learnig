@@ -82,8 +82,11 @@ act_runner filter \
 
 #terminal 4 : Dashboard, image capturing, logging
 ros2 launch cam_pkg \
-  data_collection.launch.py \
-  config:=/workspace/src/cam_pkg/config/data_collection.yaml
+  camera_pipeline.launch.py \
+  camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml \
+  consumer_config:=/workspace/src/cam_pkg/config/display_logger_qos.yaml \
+  enable_logger:=true \
+  enable_display:=true
 
 #terminal 5 : start gello-based ur controller if alignment is precise enough
 # Reset if required

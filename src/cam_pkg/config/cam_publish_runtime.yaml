@@ -1,0 +1,28 @@
+cam_publish_node:
+  ros__parameters:
+    camera_mode: ximea
+    capture_fps: 60
+
+    ximea.width: 1024
+    ximea.height: 1024
+    ximea.exposure_us: 11000
+    ximea.gain: 20
+    ximea.binning: false
+    ximea.leader_serial: "30957651"
+    ximea.follower_serial: "30958851"
+
+    # Resize before ROS/DDS serialization. The policies already use 512x512.
+    publish_width: 512
+    publish_height: 512
+    publish_mono8: true
+
+    # Synchronization queue is used only for RealSense message_filters.
+    sync_queue_size: 30
+    max_sync_error_sec: 0.012
+
+    # Online control favors the newest image; do not retain old large pairs.
+    publish_queue_depth: 2
+    pair_wait_timeout_ms: 100
+    statistics_period_ms: 5000
+
+

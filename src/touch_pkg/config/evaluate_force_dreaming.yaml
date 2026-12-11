@@ -6,7 +6,7 @@ dataset:
 
 evaluation:
   checkpoints:
-    - /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/seed_0/checkpoints/last/pretrained_model
+    - /workspace/outputs/touch/step8_force_dreaming/lambda_0.1/seed_0/checkpoints/last/pretrained_model
     #- /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/seed_1/checkpoints/050000/pretrained_model
     #- /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/seed_2/checkpoints/050000/pretrained_model
 
@@ -39,7 +39,7 @@ evaluation:
     - 0.05
 
   reconstruction:
-    lowpass_hz: 20.0
+    lowpass_hz: 29.0
 
     action_abs_limits:
       - 3.14

@@ -12,7 +12,9 @@
 #include "cam_pkg/msg/synchronized_images.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -25,6 +27,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -43,12 +46,32 @@ struct TimedSample
   Values values;
 };
 
-bool finitePrefix(const Values & values, const std::size_t count)
+struct LogRecord
+{
+  cam_pkg::msg::SynchronizedImages::ConstSharedPtr images;
+  std::int64_t stamp_ns;
+  double robot_age;
+  double gello_age;
+  double pose_age;
+  double twist_age;
+  double force_age;
+  Values robot;
+  Values gello;
+  Values gripper;
+  Values pose;
+  Values twist;
+  Values force;
+  Values raw;
+  Values command;
+  Values uncertainty;
+};
+
+bool finitePrefix(const Values & values, std::size_t count)
 {
   return values.size() >= count &&
          std::all_of(
-    values.cbegin(), values.cbegin() + static_cast<std::ptrdiff_t>(count),
-    [](const double value) {return std::isfinite(value);});
+           values.cbegin(), values.cbegin() + static_cast<std::ptrdiff_t>(count),
+           [](double value) {return std::isfinite(value);});
 }
 }  // namespace
 
@@ -64,6 +87,7 @@ public:
     max_samples_ = declare_parameter<int>("maximum_buffer_samples", 4000);
     flush_frames_ = declare_parameter<int>("flush_every_n_frames", 30);
     png_compression_ = declare_parameter<int>("png_compression", 2);
+    writer_queue_capacity_ = declare_parameter<int>("writer_queue_capacity", 8);
     require_robot_ = declare_parameter<bool>("require_robot", true);
     require_gello_ = declare_parameter<bool>("require_gello", true);
     require_pose_ = declare_parameter<bool>("require_pose", true);
@@ -73,18 +97,24 @@ public:
     validateParameters();
     initializeEpisode();
     initializeSubscriptions();
-
+    writer_thread_ = std::thread(&DataLoggerNode::writerLoop, this);
     RCLCPP_INFO(
-      get_logger(), "Recording synchronized episode: %s", episode_dir_.c_str());
+      get_logger(),
+      "Recording episode=%s image_qos=BEST_EFFORT depth=2 writer_queue=%d",
+      episode_dir_.c_str(), writer_queue_capacity_);
   }
 
   ~DataLoggerNode() override
   {
+    stop_writer_.store(true);
+    writer_condition_.notify_all();
+    if (writer_thread_.joinable()) {
+      writer_thread_.join();
+    }
     if (csv_.is_open()) {
       csv_.flush();
       csv_.close();
     }
-
     try {
       writeMetadata();
     } catch (const std::exception & exception) {
@@ -95,20 +125,11 @@ public:
 private:
   void validateParameters() const
   {
-    if (output_root_.empty() || episode_name_.empty()) {
-      throw std::invalid_argument("output_root and episode_name must not be empty");
-    }
-    if (max_age_sec_ <= 0.0) {
-      throw std::invalid_argument("max_state_age_sec must be greater than zero");
-    }
-    if (max_samples_ < 2) {
-      throw std::invalid_argument("maximum_buffer_samples must be at least 2");
-    }
-    if (flush_frames_ < 1) {
-      throw std::invalid_argument("flush_every_n_frames must be at least 1");
-    }
-    if (png_compression_ < 0 || png_compression_ > 9) {
-      throw std::invalid_argument("png_compression must be in [0, 9]");
+    if (output_root_.empty() || episode_name_.empty() || max_age_sec_ <= 0.0 ||
+      max_samples_ < 2 || flush_frames_ < 1 || png_compression_ < 0 ||
+      png_compression_ > 9 || writer_queue_capacity_ < 1)
+    {
+      throw std::invalid_argument("Invalid data-logger parameters");
     }
   }
 
@@ -118,31 +139,31 @@ private:
     image1_dir_ = episode_dir_ / "images" / "image1";
     image2_dir_ = episode_dir_ / "images" / "image2";
     const fs::path csv_path = episode_dir_ / "data.csv";
-
     if (fs::exists(csv_path)) {
       throw std::runtime_error("Episode already exists: " + episode_dir_.string());
     }
-
     fs::create_directories(image1_dir_);
     fs::create_directories(image2_dir_);
-
     csv_.open(csv_path, std::ios::out | std::ios::trunc);
     if (!csv_.is_open()) {
       throw std::runtime_error("Cannot create CSV file: " + csv_path.string());
     }
-
     writeHeader();
     csv_.flush();
   }
 
   void initializeSubscriptions()
   {
+    const auto image_qos = rclcpp::SensorDataQoS().keep_last(2);
     const auto state_qos = rclcpp::SensorDataQoS().keep_last(1000);
 
+    // Must match the refactored BEST_EFFORT camera publisher. The callback
+    // performs only nearest-sample lookup and bounded enqueue. PNG compression
+    // and disk I/O run on writer_thread_.
     image_subscription_ = create_subscription<cam_pkg::msg::SynchronizedImages>(
-      "/camera/synchronized_images", rclcpp::QoS(120).reliable(),
+      "/camera/synchronized_images", image_qos,
       [this](cam_pkg::msg::SynchronizedImages::ConstSharedPtr message) {
-        record(*message);
+        enqueueRecord(std::move(message));
       });
 
     robot_subscription_ = create_subscription<sensor_msgs::msg::JointState>(
@@ -150,287 +171,247 @@ private:
       [this](sensor_msgs::msg::JointState::ConstSharedPtr message) {
         push(robot_samples_, message->position, validStamp(message->header.stamp), kDof, "robot");
       });
-
     gello_subscription_ = create_subscription<std_msgs::msg::Float64MultiArray>(
       "/q_gello", state_qos,
       [this](std_msgs::msg::Float64MultiArray::ConstSharedPtr message) {
         push(gello_samples_, message->data, now().nanoseconds(), kDof, "gello");
       });
-
     gripper_subscription_ = create_subscription<std_msgs::msg::Float64>(
       "/gripper_gello", state_qos,
       [this](std_msgs::msg::Float64::ConstSharedPtr message) {
         push(gripper_samples_, Values{message->data}, now().nanoseconds(), 1, "gripper");
       });
-
     pose_subscription_ = create_subscription<geometry_msgs::msg::PoseStamped>(
       "/robot_ee_pose", state_qos,
       [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr message) {
-        const auto & position = message->pose.position;
-        const auto & orientation = message->pose.orientation;
+        const auto & p = message->pose.position;
+        const auto & q = message->pose.orientation;
         push(
-          pose_samples_,
-          Values{
-            position.x, position.y, position.z,
-            orientation.x, orientation.y, orientation.z, orientation.w},
+          pose_samples_, Values{p.x, p.y, p.z, q.x, q.y, q.z, q.w},
           validStamp(message->header.stamp), 7, "pose");
       });
-
     twist_subscription_ = create_subscription<geometry_msgs::msg::TwistStamped>(
       "/robot_ee_twist", state_qos,
       [this](geometry_msgs::msg::TwistStamped::ConstSharedPtr message) {
-        const auto & linear = message->twist.linear;
-        const auto & angular = message->twist.angular;
+        const auto & l = message->twist.linear;
+        const auto & a = message->twist.angular;
         push(
-          twist_samples_,
-          Values{linear.x, linear.y, linear.z, angular.x, angular.y, angular.z},
+          twist_samples_, Values{l.x, l.y, l.z, a.x, a.y, a.z},
           validStamp(message->header.stamp), kDof, "twist");
       });
-
     force_subscription_ = create_subscription<std_msgs::msg::Float64MultiArray>(
       "/ur_ft", state_qos,
       [this](std_msgs::msg::Float64MultiArray::ConstSharedPtr message) {
         push(force_samples_, message->data, now().nanoseconds(), kDof, "force");
       });
-
     raw_subscription_ = create_subscription<std_msgs::msg::Float64MultiArray>(
-      "/learned_qdot_raw", rclcpp::QoS(10),
+      "/learned_qdot_raw", state_qos,
       [this](std_msgs::msg::Float64MultiArray::ConstSharedPtr message) {
         push(raw_samples_, message->data, now().nanoseconds(), kDof, "raw action");
       });
-
     command_subscription_ = create_subscription<std_msgs::msg::Float64MultiArray>(
-      "/robot_qdot_cmd", rclcpp::QoS(10),
+      "/robot_qdot_cmd", state_qos,
       [this](std_msgs::msg::Float64MultiArray::ConstSharedPtr message) {
         push(command_samples_, message->data, now().nanoseconds(), kDof, "command");
       });
-
     uncertainty_subscription_ = create_subscription<std_msgs::msg::Float64MultiArray>(
-      "/learning_uncertainty", rclcpp::QoS(10),
+      "/learning_uncertainty", state_qos,
       [this](std_msgs::msg::Float64MultiArray::ConstSharedPtr message) {
-        push(
-          uncertainty_samples_, message->data, now().nanoseconds(), kDof,
-          "uncertainty");
+        push(uncertainty_samples_, message->data, now().nanoseconds(), kDof, "uncertainty");
       });
   }
 
   std::int64_t validStamp(const builtin_interfaces::msg::Time & stamp) const
   {
-    const std::int64_t stamp_ns = rclcpp::Time(stamp).nanoseconds();
-    return stamp_ns > 0 ? stamp_ns : now().nanoseconds();
+    const std::int64_t value = rclcpp::Time(stamp).nanoseconds();
+    return value > 0 ? value : now().nanoseconds();
   }
 
   void push(
-    std::deque<TimedSample> & queue, const Values & values, const std::int64_t stamp_ns,
-    const std::size_t count, const char * stream_name)
+    std::deque<TimedSample> & queue, const Values & values,
+    std::int64_t stamp_ns, std::size_t count, const char * stream_name)
   {
     if (stamp_ns <= 0 || !finitePrefix(values, count)) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 2000, "Rejected invalid %s sample", stream_name);
       return;
     }
-
     Values sample(values.cbegin(), values.cbegin() + static_cast<std::ptrdiff_t>(count));
     std::lock_guard<std::mutex> lock(samples_mutex_);
     queue.push_back(TimedSample{stamp_ns, std::move(sample)});
-
-    const auto maximum = static_cast<std::size_t>(max_samples_);
-    while (queue.size() > maximum) {
+    while (queue.size() > static_cast<std::size_t>(max_samples_)) {
       queue.pop_front();
     }
   }
 
   bool nearest(
-    const std::deque<TimedSample> & queue, const std::int64_t target_ns,
-    const std::size_t count, Values & output, double & age_sec) const
+    const std::deque<TimedSample> & queue, std::int64_t target_ns,
+    std::size_t count, Values & output, double & age_sec) const
   {
     if (queue.empty()) {
       return false;
     }
-
-    const auto nearest_sample = std::min_element(
+    const auto sample = std::min_element(
       queue.cbegin(), queue.cend(),
       [target_ns](const TimedSample & left, const TimedSample & right) {
         return std::llabs(left.stamp_ns - target_ns) <
                std::llabs(right.stamp_ns - target_ns);
       });
-
-    age_sec = static_cast<double>(std::llabs(nearest_sample->stamp_ns - target_ns)) * 1.0e-9;
-    if (age_sec > max_age_sec_ || !finitePrefix(nearest_sample->values, count)) {
+    age_sec = static_cast<double>(std::llabs(sample->stamp_ns - target_ns)) * 1.0e-9;
+    if (age_sec > max_age_sec_ || !finitePrefix(sample->values, count)) {
       return false;
     }
-
     output.assign(
-      nearest_sample->values.cbegin(),
-      nearest_sample->values.cbegin() + static_cast<std::ptrdiff_t>(count));
+      sample->values.cbegin(), sample->values.cbegin() + static_cast<std::ptrdiff_t>(count));
     return true;
   }
 
-  static Values missing(const std::size_t count)
+  static Values missing(std::size_t count)
   {
     return Values(count, std::numeric_limits<double>::quiet_NaN());
   }
 
-  void record(const cam_pkg::msg::SynchronizedImages & message)
+  void enqueueRecord(cam_pkg::msg::SynchronizedImages::ConstSharedPtr message)
   {
-    const std::int64_t stamp_ns = rclcpp::Time(message.header.stamp).nanoseconds();
+    const std::int64_t stamp_ns = rclcpp::Time(message->header.stamp).nanoseconds();
     if (stamp_ns <= 0) {
-      ++dropped_frames_;
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 2000, "Dropped image with a non-positive timestamp");
+      ++dropped_state_frames_;
       return;
     }
 
-    Values robot;
-    Values gello;
-    Values gripper;
-    Values pose;
-    Values twist;
-    Values force;
-    Values raw;
-    Values command;
-    Values uncertainty;
-
-    double robot_age = 0.0;
-    double gello_age = 0.0;
-    double pose_age = 0.0;
-    double twist_age = 0.0;
-    double force_age = 0.0;
+    LogRecord record;
+    record.images = std::move(message);
+    record.stamp_ns = stamp_ns;
     double optional_age = 0.0;
-
     bool robot_ok = false;
     bool gello_ok = false;
     bool pose_ok = false;
     bool twist_ok = false;
     bool force_ok = false;
-
     {
       std::lock_guard<std::mutex> lock(samples_mutex_);
-      robot_ok = nearest(robot_samples_, stamp_ns, kDof, robot, robot_age);
-      gello_ok = nearest(gello_samples_, stamp_ns, kDof, gello, gello_age);
-      pose_ok = nearest(pose_samples_, stamp_ns, 7, pose, pose_age);
-      twist_ok = nearest(twist_samples_, stamp_ns, kDof, twist, twist_age);
-      force_ok = nearest(force_samples_, stamp_ns, kDof, force, force_age);
-
-      if (!nearest(gripper_samples_, stamp_ns, 1, gripper, optional_age)) {
-        gripper = missing(1);
+      robot_ok = nearest(robot_samples_, stamp_ns, kDof, record.robot, record.robot_age);
+      gello_ok = nearest(gello_samples_, stamp_ns, kDof, record.gello, record.gello_age);
+      pose_ok = nearest(pose_samples_, stamp_ns, 7, record.pose, record.pose_age);
+      twist_ok = nearest(twist_samples_, stamp_ns, kDof, record.twist, record.twist_age);
+      force_ok = nearest(force_samples_, stamp_ns, kDof, record.force, record.force_age);
+      if (!nearest(gripper_samples_, stamp_ns, 1, record.gripper, optional_age)) {
+        record.gripper = missing(1);
       }
-      if (!nearest(raw_samples_, stamp_ns, kDof, raw, optional_age)) {
-        raw = missing(kDof);
+      if (!nearest(raw_samples_, stamp_ns, kDof, record.raw, optional_age)) {
+        record.raw = missing(kDof);
       }
-      if (!nearest(command_samples_, stamp_ns, kDof, command, optional_age)) {
-        command = missing(kDof);
+      if (!nearest(command_samples_, stamp_ns, kDof, record.command, optional_age)) {
+        record.command = missing(kDof);
       }
-      if (!nearest(uncertainty_samples_, stamp_ns, kDof, uncertainty, optional_age)) {
-        uncertainty = missing(kDof);
+      if (!nearest(uncertainty_samples_, stamp_ns, kDof, record.uncertainty, optional_age)) {
+        record.uncertainty = missing(kDof);
       }
     }
 
-    const bool missing_required_stream =
-      (require_robot_ && !robot_ok) ||
-      (require_gello_ && !gello_ok) ||
-      (require_pose_ && !pose_ok) ||
-      (require_twist_ && !twist_ok) ||
-      (require_force_ && !force_ok);
-
-    if (missing_required_stream) {
-      ++dropped_frames_;
+    if ((require_robot_ && !robot_ok) || (require_gello_ && !gello_ok) ||
+      (require_pose_ && !pose_ok) || (require_twist_ && !twist_ok) ||
+      (require_force_ && !force_ok))
+    {
+      ++dropped_state_frames_;
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 2000,
         "Dropped image: robot=%d gello=%d pose=%d twist=%d force=%d",
-        static_cast<int>(robot_ok), static_cast<int>(gello_ok),
-        static_cast<int>(pose_ok), static_cast<int>(twist_ok),
-        static_cast<int>(force_ok));
+        robot_ok, gello_ok, pose_ok, twist_ok, force_ok);
       return;
     }
+    if (!robot_ok) {record.robot = missing(kDof); record.robot_age = NAN;}
+    if (!gello_ok) {record.gello = missing(kDof); record.gello_age = NAN;}
+    if (!pose_ok) {record.pose = missing(7); record.pose_age = NAN;}
+    if (!twist_ok) {record.twist = missing(kDof); record.twist_age = NAN;}
+    if (!force_ok) {record.force = missing(kDof); record.force_age = NAN;}
 
-    if (!robot_ok) {
-      robot = missing(kDof);
+    {
+      std::lock_guard<std::mutex> lock(writer_mutex_);
+      // Logging must never backpressure camera DDS. Drop the oldest unwritten
+      // record when disk/PNG compression cannot sustain the camera rate.
+      if (writer_queue_.size() >= static_cast<std::size_t>(writer_queue_capacity_)) {
+        writer_queue_.pop_front();
+        ++dropped_writer_frames_;
+      }
+      writer_queue_.push_back(std::move(record));
     }
-    if (!gello_ok) {
-      gello = missing(kDof);
-    }
-    if (!pose_ok) {
-      pose = missing(7);
-    }
-    if (!twist_ok) {
-      twist = missing(kDof);
-    }
-    if (!force_ok) {
-      force = missing(kDof);
-    }
+    writer_condition_.notify_one();
+  }
 
-    try {
-      writeFrame(
-        message, stamp_ns, robot_age, gello_age, pose_age, twist_age, force_age,
-        robot, gello, gripper, pose, twist, force, raw, command, uncertainty);
-    } catch (const std::exception & exception) {
-      ++dropped_frames_;
-      RCLCPP_ERROR(get_logger(), "Logging failed: %s", exception.what());
+  void writerLoop()
+  {
+    while (true) {
+      LogRecord record;
+      {
+        std::unique_lock<std::mutex> lock(writer_mutex_);
+        writer_condition_.wait(lock, [this]() {
+          return stop_writer_.load() || !writer_queue_.empty();
+        });
+        if (writer_queue_.empty() && stop_writer_.load()) {
+          break;
+        }
+        record = std::move(writer_queue_.front());
+        writer_queue_.pop_front();
+      }
+      try {
+        writeFrame(record);
+      } catch (const std::exception & exception) {
+        ++write_failures_;
+        RCLCPP_ERROR_THROTTLE(
+          get_logger(), *get_clock(), 2000, "Logging failed: %s", exception.what());
+      }
     }
   }
 
-  void writeFrame(
-    const cam_pkg::msg::SynchronizedImages & message, const std::int64_t stamp_ns,
-    const double robot_age, const double gello_age, const double pose_age,
-    const double twist_age, const double force_age, const Values & robot,
-    const Values & gello, const Values & gripper, const Values & pose,
-    const Values & twist, const Values & force, const Values & raw,
-    const Values & command, const Values & uncertainty)
+  void writeFrame(const LogRecord & record)
   {
     const std::string index = padded(frame_count_);
-    const fs::path relative_image1 = fs::path("images") / "image1" / (index + ".png");
-    const fs::path relative_image2 = fs::path("images") / "image2" / (index + ".png");
-
-    const cv::Mat image1 =
-      cv_bridge::toCvCopy(message.image1, message.image1.encoding)->image;
-    const cv::Mat image2 =
-      cv_bridge::toCvCopy(message.image2, message.image2.encoding)->image;
+    const fs::path relative1 = fs::path("images") / "image1" / (index + ".png");
+    const fs::path relative2 = fs::path("images") / "image2" / (index + ".png");
+    const cv::Mat image1 = cv_bridge::toCvCopy(
+      record.images->image1, record.images->image1.encoding)->image;
+    const cv::Mat image2 = cv_bridge::toCvCopy(
+      record.images->image2, record.images->image2.encoding)->image;
     if (image1.empty() || image2.empty()) {
-      throw std::runtime_error("Received an empty synchronized image");
+      throw std::runtime_error("Received empty synchronized image");
     }
-
-    const std::vector<int> write_options{cv::IMWRITE_PNG_COMPRESSION, png_compression_};
-    if (!cv::imwrite((episode_dir_ / relative_image1).string(), image1, write_options)) {
+    const std::vector<int> options{cv::IMWRITE_PNG_COMPRESSION, png_compression_};
+    if (!cv::imwrite((episode_dir_ / relative1).string(), image1, options)) {
       throw std::runtime_error("Failed to write image1");
     }
-    if (!cv::imwrite((episode_dir_ / relative_image2).string(), image2, write_options)) {
-      fs::remove(episode_dir_ / relative_image1);
+    if (!cv::imwrite((episode_dir_ / relative2).string(), image2, options)) {
+      fs::remove(episode_dir_ / relative1);
       throw std::runtime_error("Failed to write image2");
     }
-
     if (!started_) {
-      first_stamp_ns_ = stamp_ns;
+      first_stamp_ns_ = record.stamp_ns;
       started_ = true;
     }
 
     csv_ << std::fixed << std::setprecision(9)
-         << static_cast<double>(stamp_ns - first_stamp_ns_) * 1.0e-9 << ','
-         << frame_count_ << ',' << stamp_ns << ','
-         << csvEscape(message.source) << ','
-         << csvEscape(message.image1_name) << ','
-         << csvEscape(message.image2_name) << ','
-         << message.synchronization_error_sec << ','
-         << robot_age << ',' << gello_age << ',' << pose_age << ','
-         << twist_age << ',' << force_age << ',';
-
-    writeValues(gello);
-    writeValues(gripper);
-    writeValues(robot);
-    writeValues(pose);
-    writeValues(twist);
-    writeValues(force);
-    writeValues(raw);
-    writeValues(command);
-    writeValues(uncertainty);
-
-    csv_ << csvEscape(relative_image1.generic_string()) << ','
-         << csvEscape(relative_image2.generic_string()) << '\n';
-
+         << static_cast<double>(record.stamp_ns - first_stamp_ns_) * 1.0e-9 << ','
+         << frame_count_ << ',' << record.stamp_ns << ','
+         << csvEscape(record.images->source) << ','
+         << csvEscape(record.images->image1_name) << ','
+         << csvEscape(record.images->image2_name) << ','
+         << record.images->synchronization_error_sec << ','
+         << record.robot_age << ',' << record.gello_age << ',' << record.pose_age << ','
+         << record.twist_age << ',' << record.force_age << ',';
+    writeValues(record.gello);
+    writeValues(record.gripper);
+    writeValues(record.robot);
+    writeValues(record.pose);
+    writeValues(record.twist);
+    writeValues(record.force);
+    writeValues(record.raw);
+    writeValues(record.command);
+    writeValues(record.uncertainty);
+    csv_ << csvEscape(relative1.generic_string()) << ','
+         << csvEscape(relative2.generic_string()) << '\n';
     if (!csv_) {
       throw std::runtime_error("CSV write failed");
     }
-
     ++frame_count_;
     if (frame_count_ % static_cast<std::uint64_t>(flush_frames_) == 0U) {
       csv_.flush();
@@ -442,12 +423,12 @@ private:
 
   void writeValues(const Values & values)
   {
-    for (const double value : values) {
+    for (double value : values) {
       csv_ << value << ',';
     }
   }
 
-  static std::string padded(const std::uint64_t value)
+  static std::string padded(std::uint64_t value)
   {
     std::ostringstream stream;
     stream << std::setw(10) << std::setfill('0') << value;
@@ -459,67 +440,42 @@ private:
     if (value.find_first_of(",\"\n\r") == std::string::npos) {
       return value;
     }
-
-    std::string escaped;
-    escaped.reserve(value.size() + 2);
-    escaped.push_back('"');
-    for (const char character : value) {
-      if (character == '"') {
-        escaped.push_back('"');
-      }
+    std::string escaped{"\""};
+    for (char character : value) {
+      if (character == '\"') {escaped.push_back('\"');}
       escaped.push_back(character);
     }
-    escaped.push_back('"');
+    escaped.push_back('\"');
     return escaped;
   }
 
   void writeHeader()
   {
     csv_ << "time,frame_index,stamp_ns,camera_source,image1_name,image2_name,"
-            "sync_error_sec,robot_age_sec,gello_age_sec,pose_age_sec,"
-            "twist_age_sec,force_age_sec,";
-
-    for (std::size_t index = 0; index < kDof; ++index) {
-      csv_ << "q_gello_" << index << ',';
-    }
+            "sync_error_sec,robot_age_sec,gello_age_sec,pose_age_sec,twist_age_sec,force_age_sec,";
+    for (std::size_t i = 0; i < kDof; ++i) {csv_ << "q_gello_" << i << ',';}
     csv_ << "gripper_gello,";
-
-    for (std::size_t index = 0; index < kDof; ++index) {
-      csv_ << "q_robot_" << index << ',';
-    }
-
+    for (std::size_t i = 0; i < kDof; ++i) {csv_ << "q_robot_" << i << ',';}
     csv_ << "ee_x,ee_y,ee_z,ee_qx,ee_qy,ee_qz,ee_qw,"
-            "ee_vx,ee_vy,ee_vz,ee_wx,ee_wy,ee_wz,"
-            "fx,fy,fz,tx,ty,tz,";
-
-    for (std::size_t index = 0; index < kDof; ++index) {
-      csv_ << "learned_qdot_raw_" << index << ',';
-    }
-    for (std::size_t index = 0; index < kDof; ++index) {
-      csv_ << "robot_qdot_cmd_" << index << ',';
-    }
-    for (std::size_t index = 0; index < kDof; ++index) {
-      csv_ << "learning_uncertainty_" << index << ',';
-    }
-
+            "ee_vx,ee_vy,ee_vz,ee_wx,ee_wy,ee_wz,fx,fy,fz,tx,ty,tz,";
+    for (std::size_t i = 0; i < kDof; ++i) {csv_ << "learned_qdot_raw_" << i << ',';}
+    for (std::size_t i = 0; i < kDof; ++i) {csv_ << "robot_qdot_cmd_" << i << ',';}
+    for (std::size_t i = 0; i < kDof; ++i) {csv_ << "learning_uncertainty_" << i << ',';}
     csv_ << "image1_path,image2_path\n";
   }
 
   void writeMetadata() const
   {
-    if (episode_dir_.empty()) {
-      return;
-    }
-
-    const fs::path metadata_path = episode_dir_ / "metadata.json";
-    std::ofstream metadata(metadata_path, std::ios::out | std::ios::trunc);
+    if (episode_dir_.empty()) {return;}
+    std::ofstream metadata(episode_dir_ / "metadata.json", std::ios::out | std::ios::trunc);
     if (!metadata.is_open()) {
-      throw std::runtime_error("Cannot create metadata file: " + metadata_path.string());
+      throw std::runtime_error("Cannot write metadata.json");
     }
-
     metadata << "{\n"
              << "  \"frames\": " << frame_count_ << ",\n"
-             << "  \"dropped_frames\": " << dropped_frames_ << ",\n"
+             << "  \"dropped_state_frames\": " << dropped_state_frames_.load() << ",\n"
+             << "  \"dropped_writer_frames\": " << dropped_writer_frames_.load() << ",\n"
+             << "  \"write_failures\": " << write_failures_.load() << ",\n"
              << "  \"max_state_age_sec\": " << max_age_sec_ << "\n"
              << "}\n";
   }
@@ -529,11 +485,11 @@ private:
   fs::path episode_dir_;
   fs::path image1_dir_;
   fs::path image2_dir_;
-
   double max_age_sec_{0.05};
   int max_samples_{4000};
   int flush_frames_{30};
   int png_compression_{2};
+  int writer_queue_capacity_{8};
   bool require_robot_{true};
   bool require_gello_{true};
   bool require_pose_{true};
@@ -545,17 +501,19 @@ private:
   bool started_{false};
   std::int64_t first_stamp_ns_{0};
   std::uint64_t frame_count_{0};
-  std::uint64_t dropped_frames_{0};
+  std::atomic<std::uint64_t> dropped_state_frames_{0};
+  std::atomic<std::uint64_t> dropped_writer_frames_{0};
+  std::atomic<std::uint64_t> write_failures_{0};
 
-  std::deque<TimedSample> robot_samples_;
-  std::deque<TimedSample> gello_samples_;
-  std::deque<TimedSample> gripper_samples_;
-  std::deque<TimedSample> pose_samples_;
-  std::deque<TimedSample> twist_samples_;
-  std::deque<TimedSample> force_samples_;
-  std::deque<TimedSample> raw_samples_;
-  std::deque<TimedSample> command_samples_;
-  std::deque<TimedSample> uncertainty_samples_;
+  std::deque<TimedSample> robot_samples_, gello_samples_, gripper_samples_;
+  std::deque<TimedSample> pose_samples_, twist_samples_, force_samples_;
+  std::deque<TimedSample> raw_samples_, command_samples_, uncertainty_samples_;
+
+  std::atomic<bool> stop_writer_{false};
+  std::thread writer_thread_;
+  std::mutex writer_mutex_;
+  std::condition_variable writer_condition_;
+  std::deque<LogRecord> writer_queue_;
 
   rclcpp::Subscription<cam_pkg::msg::SynchronizedImages>::SharedPtr image_subscription_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr robot_subscription_;
@@ -573,7 +531,12 @@ private:
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
-  rclcpp::spin(std::make_shared<cam_pkg::DataLoggerNode>());
-  rclcpp::shutdown();
+  rclcpp::executors::MultiThreadedExecutor executor;
+  auto node = std::make_shared<cam_pkg::DataLoggerNode>();
+  executor.add_node(node);
+  executor.spin();
+  if (rclcpp::ok()) {
+    rclcpp::shutdown();
+  }
   return 0;
 }

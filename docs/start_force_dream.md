@@ -533,7 +533,7 @@ cd ~/imitation_ws && python3 scripts/launch.py runtime --name imitation_runtime_
 set +u && source /opt/ros/humble/setup.bash && set -u
 
 cd /workspace && colcon build --symlink-install \
-  --packages-select ur_pkg cam_pkg act_pkg touch_pkg \
+  --packages-select ur_pkg cam_pkg act_pkg touch_pkg diffusion_pkg \
   --event-handlers console_direct+
 
 set +u && source /workspace/install/setup.bash && set -u
@@ -623,8 +623,12 @@ act_runner filter --ros-args \
   --params-file /workspace/src/act_pkg/config/deploy_act.yaml
 
 # Terminal 4
-ros2 launch cam_pkg data_collection.launch.py \
-  config:=/workspace/src/cam_pkg/config/data_collection.yaml
+ros2 launch cam_pkg \
+  camera_pipeline.launch.py \
+  camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml \
+  consumer_config:=/workspace/src/cam_pkg/config/display_logger_qos.yaml \
+  enable_logger:=true \
+  enable_display:=true
 ```
 
 Arm only after `/q_robot`, `/ur_ft`, images, raw predictions, status, and

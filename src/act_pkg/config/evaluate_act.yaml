@@ -9,13 +9,13 @@ dataset:
 
 evaluation:
   # For single model
-  #checkpoints:
-  #  - /workspace/outputs/act/batting_v1/seed_2/checkpoints/001000/pretrained_model
-  # For ensemble models
   checkpoints:
-  - /workspace/outputs/act/batting_v1/seed_0/checkpoints/last/pretrained_model
-  - /workspace/outputs/act/batting_v1/seed_1/checkpoints/last/pretrained_model
-  - /workspace/outputs/act/batting_v1/seed_2/checkpoints/last/pretrained_model
+    - /workspace/outputs/act/batting_v1/seed_0/checkpoints/last/pretrained_model
+  # For ensemble models
+  #checkpoints:
+  #- /workspace/outputs/act/batting_v1/seed_0/checkpoints/last/pretrained_model
+  #- /workspace/outputs/act/batting_v1/seed_1/checkpoints/last/pretrained_model
+  #- /workspace/outputs/act/batting_v1/seed_2/checkpoints/last/pretrained_model
   #- /workspace/outputs/act/batting_v1/seed_3/checkpoints/last/pretrained_model
   #- /workspace/outputs/act/batting_v1/seed_4/checkpoints/last/pretrained_model
 

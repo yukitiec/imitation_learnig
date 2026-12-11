@@ -168,12 +168,13 @@ cd /workspace && colcon build \
 set +u && source /opt/ros/humble/setup.bash && source /workspace/install/setup.bash &&set -u
 ```
 
-Preflight:
+- Preflight:
 ```bash
 ros2 topic hz /q_robot
 ros2 topic hz /camera/synchronized_images
 ros2 topic hz /ur_ft   # force variants only
 ```
+
 #### Start from HERE ##################
 
 Physically-disabled inference, select exactly one:
@@ -199,7 +200,7 @@ ros2 run ur_pkg ur_driver_node --ros-args --params-file /workspace/src/ur_pkg/co
 # Terminal 2: one diffusion configuration
 # Asynchronous version
 # Baseline DP
-diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_aync_baseline.yaml
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_baseline.yaml
 # Force-conditioned DP
 diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_aync_force.yaml
 # Force Dreaming
@@ -223,7 +224,12 @@ ros2 topic echo \
 act_runner filter --ros-args --params-file /workspace/src/act_pkg/config/deploy_act.yaml
 
 # Terminal 5 : dashboard and camera handling
-ros2 launch cam_pkg data_collection.launch.py config:=/workspace/src/cam_pkg/config/data_collection.yaml
+ros2 launch cam_pkg \
+  camera_pipeline.launch.py \
+  camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml \
+  consumer_config:=/workspace/src/cam_pkg/config/display_logger_qos.yaml \
+  enable_logger:=true \
+  enable_display:=true
 ```
 
 - Terminal 6 : 

@@ -3,13 +3,13 @@ diffusion_inference_node:
     policy_mode: force_dreaming
     checkpoints: [/workspace/outputs/diffusion/force_dreaming/lambda_0.05/seed_0/checkpoints/last/pretrained_model]
     device: cuda
-    inference_rate_hz: 20.0
-    prefetch_remaining: 3 # remaining action chunk <= 3, start new DDIM smapling
+    inference_rate_hz: 60.0
+    prefetch_remaining: 3 # remaining action chunk <= 3, start new DDIM smapling >> 8 for action_steps = 12
     maximum_sampling_latency_sec: 0.15
     image_size: [512, 512]
     maximum_image_age_sec: 0.10
     maximum_state_age_sec: 0.05
-    physically_disabled: false # true : do not move robot
+    physically_disabled: true
     wrench_topic: /ur_ft
     ft_calibration_samples: 20
     calibration_max_force_std: 0.5

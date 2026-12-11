@@ -5,7 +5,7 @@ dataset:
 policy:
   horizon: 64 # should be multiples of (2^3)
   n_obs_steps: 2
-  n_action_steps: 6
+  n_action_steps: 6 # >> 12 to make a margin on real-time deployment.
   num_inference_steps: 16 # should be varied (4,8,16). the greater, the slower but higher quality.
   noise_scheduler_type: DDIM
   down_dims: [512, 1024, 2048]

@@ -8,6 +8,7 @@ dataset:
 model:
   initial_policy: /workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/last/pretrained_model
   horizon: 64 # should be multiple of 2^3
+  n_action_steps: 6 # >> 12 to make a margin on real-time deployment.
   lambda_force: 0.05 # should varied (0.01,0.05,0.10)
 
 training:

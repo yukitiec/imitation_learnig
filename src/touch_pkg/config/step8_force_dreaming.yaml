@@ -8,11 +8,11 @@ dataset:
 model:
   # Start from the successfully trained Step 7 force-conditioned ACT policy.
   initial_policy: /workspace/outputs/touch/step7_force_act/seed_0/checkpoints/last/pretrained_model
-  horizon: 60
-  force_dim: 6
+  horizon: 60 # actin chunk horizon
+  force_dim: 6 
   lambda_force: 0.05
   tactile_enabled: false # tactile sensor is not used, so remove from the original HTD.
-  lambda_tactile: 0.0
+  lambda_tactile: 0.0 # no tactile information is used.
 
 training:
   output_root: /workspace/outputs/touch/step8_force_dreaming

@@ -20,12 +20,12 @@ dataset:
 
 evaluation:
   checkpoints:
-    - /workspace/outputs/diffusion/force_dreaming/lambda_0.05/seed_0/checkpoints/last/pretrained_model
+    - /workspace/outputs/diffusion/force_dreaming/lambda_0.1/seed_0/checkpoints/last/pretrained_model
 
   device: cuda
   batch_size: 1
   num_workers: 4
 
-  plot_directory: /workspace/outputs/diffusion/force_dreaming/lambda_0.05/evaluation_plots
+  plot_directory: /workspace/outputs/diffusion/force_dreaming/lambda_0.1/evaluation_plots
 
-  output: /workspace/outputs/diffusion/force_dreaming/lambda_0.05/evaluation.json
+  output: /workspace/outputs/diffusion/force_dreaming/lambda_0.1/evaluation.json

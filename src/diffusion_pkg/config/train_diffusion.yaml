@@ -7,8 +7,8 @@ policy:
   # 64 is the closest valid horizon above the previous ACT horizon of 60.
   horizon: 64 # should be multiples of (2^3)
   n_obs_steps: 2
-  n_action_steps: 6
-  num_inference_steps: 16 # should be varied 4,8,16 (the greater, the slower, but the higher qulality)
+  n_action_steps: 6 # action steps : 6/60 = 0.1 sec -> 12
+  num_inference_steps: 16 # should be varied 4,8,16 (the greater, the slower, but the higher qulality) 
   noise_scheduler_type: DDIM
   down_dims: [512, 1024, 2048]
 

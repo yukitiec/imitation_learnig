@@ -8,15 +8,18 @@ force_act_inference_node:
       #- /workspace/outputs/touch/step7_force_act/seed_2/checkpoints/last/pretrained_model
 
     device: cuda
-    inference_rate_hz: 20.0
+    inference_rate_hz: 60.0 
+    # executed number of steps is same as `execution_horizon` in train_act.yaml. 
+    # Now 6 step / 60 Hz = 0.1 sec.
+    # if ACT inference time is large, i.e. over 16.7 ms, increasing execution_horizon would be good.
     image_size: [512, 512]
-    maximum_inference_age_sec: 0.25
+    maximum_inference_age_sec: 0.15
     maximum_image_age_sec: 0.10
     maximum_state_age_sec: 0.05
-    physically_disabled: false # true : disable the output.
+    physically_disabled: true # true : disable the output.
 
     wrench_topic: /ur_ft
-    ft_calibration_samples: 15 # 15 frames for stationay wrench calibration. 
+    ft_calibration_samples: 60 # 15 frames for stationay wrench calibration. 
     calibration_max_force_std: 0.5
     calibration_max_torque_std: 0.05
     clip_force_newton: 200.0

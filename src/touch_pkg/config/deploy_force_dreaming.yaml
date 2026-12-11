@@ -6,15 +6,15 @@ force_act_inference_node:
       #- /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/seed_1/checkpoints/last/pretrained_model
       #- /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/seed_2/checkpoints/last/pretrained_model
     device: cuda
-    inference_rate_hz: 20.0
+    inference_rate_hz: 60.0 # executed number of steps is same as `execution_horizon` in train_act.yaml. Now 6 step / 60 Hz = 0.1 sec.
     image_size: [512, 512]
-    maximum_inference_age_sec: 0.25 # admissible gap between each act infenrece. 4 Hz
+    maximum_inference_age_sec: 0.1 # admissible gap between each act infenrece. 4 Hz
     maximum_image_age_sec: 0.10
     maximum_state_age_sec: 0.05
-    physically_disabled: false # true : not move robot.
+    physically_disabled: true
 
     wrench_topic: /ur_ft
-    ft_calibration_samples: 15 # 15 frames for stationary wrench calibration.
+    ft_calibration_samples: 60 # 15 frames for stationary wrench calibration.
     calibration_max_force_std: 0.5
     calibration_max_torque_std: 0.05
     clip_force_newton: 200.0

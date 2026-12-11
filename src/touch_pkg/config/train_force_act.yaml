@@ -4,8 +4,8 @@ dataset:
 
 policy:
   type: act
-  chunk_size: 60
-  execution_horizon: 6
+  chunk_size: 60  # effective horizon in CVAE training
+  execution_horizon: 6 # actually executed horizon : 0.1 seconds
 
 training:
   batch_size: 16

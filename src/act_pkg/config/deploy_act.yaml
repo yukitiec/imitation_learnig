@@ -4,9 +4,9 @@ act_inference_node:
       - "/workspace/outputs/act/batting_v1/seed_2/checkpoints/010000/pretrained_model"
 
     device: "cuda"
-    inference_rate_hz: 20.0
+    inference_rate_hz: 60.0 # executed number of steps is same as `execution_horizon` in train_act.yaml. Now 6 step / 60 Hz = 0.1 sec.
     image_size: [512, 512]
-    maximum_inference_age_sec: 0.15
+    maximum_inference_age_sec: 0.05
     maximum_image_age_sec: 0.10
     maximum_state_age_sec: 0.05
 
@@ -19,8 +19,8 @@ act_inference_node:
 act_command_filter_node:
   ros__parameters:
     control_rate_hz: 100.0
-    command_timeout_sec: 0.50 # tolearant watchdog for maximum discrepancy for each action.
-    action_lowpass_hz: 20.0
+    command_timeout_sec: 0.30 # tolearant watchdog for maximum discrepancy for each action.
+    action_lowpass_hz: 15.0
 
     maximum_joint_velocity:
       - 3.14
