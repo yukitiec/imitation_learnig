@@ -1,0 +1,18 @@
+diffusion_inference_node:
+  ros__parameters:
+    policy_mode: force_conditioned
+    checkpoints:
+      - /workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/last/pretrained_model
+    device: cuda
+    inference_rate_hz: 20.0 # 100+ ms for DDIM sampling
+    image_size: [512, 512]
+    maximum_inference_age_sec: 0.50
+    maximum_image_age_sec: 0.10
+    maximum_state_age_sec: 0.05
+    physically_disabled: false # true will not move robot.
+    wrench_topic: /ur_ft
+    ft_calibration_samples: 15
+    calibration_max_force_std: 0.5
+    calibration_max_torque_std: 0.05
+    clip_force_newton: 200.0
+    clip_torque_newton_meter: 20.0

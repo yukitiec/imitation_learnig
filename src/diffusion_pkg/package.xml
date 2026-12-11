@@ -3,11 +3,16 @@
   <name>diffusion_pkg</name>
   <version>0.1.0</version>
   <description>UR5e Diffusion Policy</description>
-  <maintainer email="user@example.com">user</maintainer>
+  <maintainer email="kawawaki-yuki628@g.ecc.u-tokyo.ac.jp">yukitiec</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>ament_python</buildtool_depend>
   <exec_depend>rclpy</exec_depend>
+  <exec_depend>rcl_interfaces</exec_depend>
   <exec_depend>std_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>cv_bridge</exec_depend>
+  <exec_depend>cam_pkg</exec_depend>
   <exec_depend>act_pkg</exec_depend>
   <exec_depend>touch_pkg</exec_depend>
   <export>

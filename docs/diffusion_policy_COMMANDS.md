@@ -125,22 +125,183 @@ diffusion_runner evaluate --config /workspace/src/diffusion_pkg/config/evaluate_
 diffusion_runner evaluate --config /workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml
 ```
 
-## Runtime build:
-```bash
-colcon build --symlink-install --packages-select act_pkg touch_pkg diffusion_pkg
-```
-Deployment keeps `act_runner filter`; only the raw policy producer changes.
-
 ## Deployment
-- The package includes the deployment adapter and ROS entry point, but I would not enable robot motion with the included inference_node.py yet.
+- Launch Dockere Image
+```bash
+# on building
+cd ~/imitation_ws && ./run_imitation.sh
 
-- Reason: the initial node inherits ACTInferenceNode, whose constructor creates an ACTPolicyAdapter. Merely subclassing it does not replace the already-created ACT adapter with DiffusionPolicyAdapter. That node is therefore architectural scaffolding, not yet a safe final deployment node.
-
-Before reduced-velocity deployment, refactor it using the same structure as your force node:
-```text
-standalone DiffusionInferenceNode
-→ declare checkpoints
-→ select baseline or force observation buffer
-→ instantiate DiffusionPolicyAdapter
-→ publish only /learned_qdot_raw
+# on deployment
+cd ~/imitation_ws && ./start_imitation_tmux.sh
 ```
+
+```bash
+# runtime
+cd ~/imitation_ws && python3 scripts/launch.py \
+  runtime \
+  --name imitation_runtime_touch_build \
+  --keep
+
+#training
+cd ~/imitation_ws && python3 scripts/launch.py \
+  training \
+  --name imitation_training_touch \
+  --keep
+```
+
+### Diffusion Policy real-robot deployment
+
+Build once in runtime:
+```bash
+set +u && source /opt/ros/humble/setup.bash && set -u
+
+cd /workspace && colcon build \
+  --symlink-install \
+  --packages-select \
+  ur_pkg \
+  cam_pkg \
+  act_pkg \
+  touch_pkg \
+  diffusion_pkg \
+  --event-handlers console_direct+
+
+set +u && source /opt/ros/humble/setup.bash && source /workspace/install/setup.bash &&set -u
+```
+
+Preflight:
+```bash
+ros2 topic hz /q_robot
+ros2 topic hz /camera/synchronized_images
+ros2 topic hz /ur_ft   # force variants only
+```
+#### Start from HERE ##################
+
+Physically-disabled inference, select exactly one:
+```bash
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_baseline.yaml
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_force.yaml
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_force_dreaming.yaml
+```
+
+Monitor:
+```bash
+ros2 topic hz /learned_qdot_raw
+ros2 topic echo /learning_controller/status
+ros2 topic echo /learning_uncertainty
+ros2 topic info /robot_qdot_cmd --verbose
+```
+
+Robot-enabled: set `physically_disabled: false`, then start:
+```bash
+# Terminal 1
+ros2 run ur_pkg ur_driver_node --ros-args --params-file /workspace/src/ur_pkg/config/ur_driver.yaml
+
+# Terminal 2: one diffusion configuration
+# Baseline DP
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_baseline.yaml
+# Force-conditioned DP
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_force.yaml
+# Force Dreaming
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_force_dreaming.yaml
+
+# Terminal 3 : monitor the protocol
+ros2 topic echo \
+  /learning_controller/status
+
+## Important fields
+
+
+# Terminal 4: unchanged model-independent filter
+act_runner filter --ros-args --params-file /workspace/src/act_pkg/config/deploy_act.yaml
+
+# Terminal 5 : dashboard and camera handling
+ros2 launch cam_pkg data_collection.launch.py config:=/workspace/src/cam_pkg/config/data_collection.yaml
+```
+
+- Terminal 6 : 
+	- Reset policy queues, and force calibration for force modes:
+```bash
+ros2 service call /diffusion_policy/reset std_srvs/srv/Trigger "{}"
+```
+
+	- Arm only after status is healthy and raw actions are finite:
+```bash
+ros2 service call /learning_controller/reset_stop std_srvs/srv/Trigger "{}"
+ros2 service call /learning_controller/arm std_srvs/srv/SetBool "{data: true}"
+```
+	- Disarm:
+```bash
+ros2 service call /learning_controller/arm std_srvs/srv/SetBool "{data: false}"
+```
+
+### Latency in DP inference
+![Real-time DP Inference](DP_deploy_diagram.png)
+
+- latency
+```python
+started = time.perf_counter()
+action, uncertainty = adapter.predict(observation)
+latency = time.perf_counter() - started
+```
+- Even when n_action_steps=6, the current implementation does not sample the next trajectory asynchronously while executing the present chunk.
+- The stronger version
+```text
+execute current chunk
+             │
+             └── asynchronously generate next chunk
+                       │
+                       ▼
+             swap queues before exhaustion
+```
+
+- DP may regenerate a chunk only every n_action_steps, 
+- but regeneration latency can be hundreds of milliseconds. 
+- Measure status `latency_ms`; 
+- use DDIM 4 or 8 inference steps if 16 steps exceeds the watchdog.
+
+- The adapter calls select_action() every control tick, 
+- but LeRobot Diffusion Policy only performs a new trajectory sample when its internal action queue is empty. 
+- It then executes n_action_steps sequential actions.
+
+With:
+
+- n_action_steps: 6
+- inference_rate_hz: 20
+- the policy regenerates approximately every:
+	- 6 / 20 = 0.3 seconds
+
+- The intervening action selections should be inexpensive queue pops.
+- However, the regeneration tick may take substantially longer because it executes multiple denoising U-Net passes. 
+- The provided configurations start with:
+	- maximum_inference_age_sec: 0.50
+- This is suitable for physically disabled profiling, not necessarily robot control.
+```text
+Measure:
+
+{
+  "latency_ms": ...
+}
+```
+- in /learning_controller/status.
+
+- If 16-step DDIM sampling exceeds the acceptable watchdog:
+	- train or configure an 8-step inference policy;
+	- then test 4 steps;
+	- compare offline action error and physical performance;
+	- tighten maximum_inference_age_sec only after observing normal latency.
+- Do not simply raise the latency limit to hide periodic 500 ms stalls.
+
+### Limitations
+3. Dataset rate versus control rate
+
+Cnverted datasets appear to use approximately 60 Hz, while deployment publishes at 20 Hz. Consecutive predicted actions in the model were trained approximately 16.7 ms apart, but deployment applies them 50 ms apart.
+
+That is a separate temporal mismatch from sampling latency.
+
+You should eventually do one of the following:
+
+- train the Diffusion Policy action deltas at 20 Hz;
+- downsample demonstrations to 20 Hz;
+- or select every third predicted action for 20 Hz control.
+
+- Do not change this simultaneously with the asynchronous prefetch test. First validate the scheduler physically disabled, then evaluate the action-rate correction separately.

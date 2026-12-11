@@ -1,0 +1,12 @@
+diffusion_inference_node:
+  ros__parameters:
+    policy_mode: baseline
+    checkpoints:
+      - /workspace/outputs/diffusion/baseline/seed_0/checkpoints/last/pretrained_model
+    device: cuda
+    inference_rate_hz: 20.0 # DP takes 100+ ms for DDIM sampling
+    image_size: [512, 512]
+    maximum_inference_age_sec: 0.50
+    maximum_image_age_sec: 0.10
+    maximum_state_age_sec: 0.05
+    physically_disabled: false # true : do not move robot

@@ -540,7 +540,18 @@ set +u && source /workspace/install/setup.bash && set -u
 ```
 
 ################### Start from here tomorrow ##############################
+
+- Launch Dockere Image
+```bash
+# on building
+cd ~/imitation_ws && ./run_imitation.sh
+
+# on deployment
+cd ~/imitation_ws && ./start_imitation_tmux.sh
+```
+
 ## Preflight
+
 
 ```bash
 ros2 topic hz /q_robot

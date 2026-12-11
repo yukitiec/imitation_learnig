@@ -611,8 +611,15 @@ touch_pkg_step8_force_dreaming/
 │   ├── force_dreaming_dataset.py
 │   ├── force_dreaming_model.py
 │   └── train_force_dreaming.py
+│   ├── observation_buffer.py
+│   ├── policy_adapter.py
+│   ├── inference_node.py
+│   └── runner.py
 ├── config/
 │   └── step8_force_dreaming.yaml
+│   ├── deploy_diffusion_baseline.yaml
+│   ├── deploy_diffusion_force.yaml
+│   └── deploy_diffusion_force_dreaming.yaml
 ├── setup_cfg_additions.txt
 └── STEP8_IMPLEMENTATION.md
 ```
@@ -702,6 +709,40 @@ $$
 
 - lambda values
 	- $\lambda_{\mathrm{F}} \in {0.01, 0.05, 0.1}$
+
+
+### Runtime architecture
+```text
+/camera/synchronized_images
+/q_robot
+/ur_ft, force modes only
+          │
+          ▼
+Diffusion observation-buffer factory
+          │
+          ├── baseline
+          │     act_pkg.ObservationBuffer
+          │     state = q_robot [6]
+          │
+          └── force_conditioned / force_dreaming
+                touch_pkg.ForceObservationBuffer
+                state = [q_robot, calibrated F/T] [12]
+          │
+          ▼
+DiffusionPolicyAdapter
+          │
+          ▼
+DiffusionInferenceNode
+          ├── /learned_qdot_raw
+          ├── /learning_uncertainty
+          └── /learning_controller/status
+          │
+          ▼
+unchanged act_pkg filter
+          │
+          ▼
+/robot_qdot_cmd
+```
 
 #### Sensor Preprocessing cautions
 - Bias removal
