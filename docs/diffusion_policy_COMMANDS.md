@@ -202,7 +202,7 @@ ros2 run ur_pkg ur_driver_node --ros-args --params-file /workspace/src/ur_pkg/co
 # Baseline DP
 diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_async_baseline.yaml
 # Force-conditioned DP
-diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_async_baseline.yaml
+diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_async_force.yaml
 # Force Dreaming
 diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_async_force_dreaming.yaml
 

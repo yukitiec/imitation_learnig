@@ -2,7 +2,7 @@ force_act_inference_node:
   ros__parameters:
     policy_mode: force_dreaming
     checkpoints: # for ensemble action output : designate multiple pretrained models.
-      - /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/seed_0/checkpoints/last/pretrained_model
+      - /workspace/outputs/touch/step8_force_dreaming/lambda_0.01/seed_0/checkpoints/last/pretrained_model
       #- /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/seed_1/checkpoints/last/pretrained_model
       #- /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/seed_2/checkpoints/last/pretrained_model
     device: cuda

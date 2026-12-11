@@ -1,7 +1,7 @@
 act_inference_node:
   ros__parameters:
     checkpoints:
-      - "/workspace/outputs/act/batting_v1/seed_2/checkpoints/010000/pretrained_model"
+      - "/workspace/outputs/act/batting_v1/seed_0/checkpoints/last/pretrained_model"
 
     device: "cuda"
     inference_rate_hz: 60.0 # executed number of steps is same as `execution_horizon` in train_act.yaml. Now 6 step / 60 Hz = 0.1 sec.

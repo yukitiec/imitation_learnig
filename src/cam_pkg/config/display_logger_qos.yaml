@@ -2,7 +2,7 @@ data_logger_node:
   ros__parameters:
     # Change both episode_name and dashboard_video before each ACT trial.
     output_root: /workspace/datasets/runtime_logs
-    episode_name: act_test_000001
+    episode_name: fforce_dreaming_diffusion_test_000001
     max_state_age_sec: 0.050
     maximum_buffer_samples: 2000
     flush_every_n_frames: 30
@@ -18,7 +18,7 @@ data_logger_node:
 
 display_node:
   ros__parameters:
-    dashboard_video: /workspace/datasets/runtime_logs/act_test_000001/dashboard.mp4
+    dashboard_video: /workspace/datasets/runtime_logs/fforce_dreaming_diffusion_test_000001/dashboard.mp4
     dashboard_fps: 30
     history_samples: 300
     show_window: true

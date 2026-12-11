@@ -2,7 +2,7 @@ diffusion_inference_node:
   ros__parameters:
     policy_mode: force_dreaming
     checkpoints:
-      - /workspace/outputs/diffusion/force_dreaming/lambda_0.05/seed_0/checkpoints/last/pretrained_model
+      - /workspace/outputs/diffusion/force_dreaming/lambda_0.01/seed_0/checkpoints/last/pretrained_model
     device: cuda
     executor_threads: 4
     inference_rate_hz: 20.0 # >> 60 Hz by increasing the n_action_steps to 12
