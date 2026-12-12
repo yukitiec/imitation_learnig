@@ -7,9 +7,9 @@ policy:
   action_dim: 6
   horizon: 32 # effective horizon : 32 = 0.53 sec
   n_obs_steps: 2
-  n_action_steps: 10 # actually exectuable step : 0.153 sec
+  n_action_steps: 10 # 6 would be sufficient enough # actually exectuable step : 0.153 sec
   hidden_dim: 256
-  image_dim: 128
+  image_dim: 128 
   layers: 4
   ode_steps: 8 # ODE steps: 4, 8, 16
   force_dreaming: false
@@ -20,6 +20,11 @@ training:
   steps: 1000
   lr: 0.0001
   checkpoint_every_steps: 1000
+  # W&B configuration
   wandb: true
+  wandb_project: ur5e_flow_force_batting
+  wandb_entity: null
+  wandb_run_name: null
+  wandb_mode: online
 output:
   directory: /workspace/outputs/flow/force

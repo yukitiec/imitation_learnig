@@ -7,7 +7,7 @@ policy:
   action_dim: 6
   horizon: 32 # effective horizon : 32 ~ 0.53 sec: until hitting, 0.5~1.0 sec
   n_obs_steps: 2
-  n_action_steps: 10 # actually exectuable step : 0.15 sec
+  n_action_steps: 10 # 6 would be sufficient enough. 0.1 sec. actually exectuable step : 0.15 sec
   hidden_dim: 256
   image_dim: 128
   layers: 4
@@ -17,9 +17,14 @@ training:
   device: cuda
   batch_size: 16
   num_workers: 2
-  steps: 1000
+  steps: 10000
   lr: 0.0001
-  checkpoint_every_steps: 1000
+  checkpoint_every_steps: 10000
+  # W&B configuration
   wandb: true
+  wandb_project: ur5e_flow_baseline_batting
+  wandb_entity: null
+  wandb_run_name: null
+  wandb_mode: online
 output:
   directory: /workspace/outputs/flow/baseline

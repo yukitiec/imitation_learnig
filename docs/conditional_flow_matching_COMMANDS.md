@@ -33,7 +33,7 @@ cd ~/imitation_ws && python3 scripts/launch.py \
 # inside the docker image
 cd /workspace 
 set +u && source /opt/ros/humble/setup.bash && set -u
-colcon build --symlink-install --packages-select act_pkg touch_pkg diffusion_pkg flow_pkg --event-handlers console_direct+
+colcon build --symlink-install --packages-select act_pkg touch_pkg diffusion_pkg flow_pkg cam_pkg ur_pkg --event-handlers console_direct+
 set +u source /workspace/install/setup.bash && set -u
 ros2 pkg executables flow_pkg
 ```
@@ -105,6 +105,15 @@ ros2 service call /flow_policy/reset std_srvs/srv/Trigger '{}'
 **Do not arm** until image QoS, state timing, output units, physical action limits, inference deadlines and trained policy quality have been verified. The unchanged `act_runner filter` is the downstream command filter, but the flow model must first be validated in a physically disabled test.
 
 ## Deployment by moving robot
+- Launch Dockere Image
+```bash
+# on building
+cd ~/imitation_ws && ./run_imitation.sh
+
+# on deployment
+cd ~/imitation_ws && ./start_imitation_tmux.sh
+```
+
 ```bash
 # Terminal 1
 ros2 run ur_pkg ur_driver_node --ros-args --params-file /workspace/src/ur_pkg/config/ur_driver.yaml

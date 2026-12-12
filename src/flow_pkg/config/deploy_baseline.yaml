@@ -6,7 +6,7 @@ flow_inference_node:
     device: cuda
     executor_threads: 4
     inference_rate_hz: 60.0 # 60 Hz
-    prefetch_remaining: 3   # how many action is enough to compensate for sampling time. 110 ms -> 8 for action_steps _ 12
+    prefetch_remaining: 1 # sampling time is so fast. ~5 ms  # how many action is enough to compensate for sampling time. 110 ms -> 8 for action_steps _ 12
     maximum_sampling_latency_sec: 0.15
     image_size:
     - 512
