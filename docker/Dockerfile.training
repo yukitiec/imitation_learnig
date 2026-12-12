@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+# Training image: intentionally does not install ROS 2 or the runtime camera SDKs.
 FROM nvidia/cuda:11.8.0-devel-ubuntu22.04
 
 ARG PYTORCH_VERSION=2.6.0
@@ -13,9 +14,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     HF_HOME=/workspace/.cache/huggingface \
     TORCH_HOME=/workspace/.cache/torch \
-    PYTHONPATH=/workspace/src:/workspace/external/lerobot/src
+    PYTHONPATH=/workspace/src:/workspace/external/lerobot/src \
+    PATH=/workspace/install/flow_pkg/lib/flow_pkg:/workspace/install/lib/flow_pkg:${PATH}
 
 WORKDIR /workspace
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential ca-certificates cmake curl ffmpeg git git-lfs locales \
@@ -27,58 +30,38 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN python3 -m pip install --no-cache-dir --upgrade \
-      "pip<25" "setuptools==${SETUPTOOLS_VERSION}" wheel
+    "pip<25" "setuptools==${SETUPTOOLS_VERSION}" wheel
 
-
-# =============================================================================
-# PyTorch CUDA 11.8
-# =============================================================================
-
-RUN python3 -m pip install \
-    --no-cache-dir \
+# Preserve the existing CUDA 11.8 PyTorch versions.
+RUN python3 -m pip install --no-cache-dir \
     "torch==${PYTORCH_VERSION}" \
     "torchvision==${TORCHVISION_VERSION}" \
     "torchaudio==${TORCHAUDIO_VERSION}" \
-    --index-url \
-    https://download.pytorch.org/whl/cu118
+    --index-url https://download.pytorch.org/whl/cu118
 
-
-# =============================================================================
-# Pinned LeRobot
-# =============================================================================
-
+# Preserve the exact LeRobot checkout and its existing dependency resolution.
 COPY external/lerobot /opt/lerobot
-
 RUN set -eux; \
     test -f /opt/lerobot/pyproject.toml; \
     test "$(git -C /opt/lerobot describe --tags --exact-match)" = "v0.4.3"; \
-    python3 -m pip install \
-      --no-cache-dir \
-      --editable \
-      /opt/lerobot
+    python3 -m pip install --no-cache-dir --editable /opt/lerobot
 
-
-# =============================================================================
-# Project-specific training dependencies
-# =============================================================================
-
-COPY requirements_train.txt \
-    /tmp/requirements_train.txt
-
-RUN python3 -m pip install \
-      --no-cache-dir \
-      --requirement \
-      /tmp/requirements_train.txt; \
+COPY requirements_train.txt /tmp/requirements_train.txt
+RUN set -eux; \
+    python3 -m pip install --no-cache-dir -r /tmp/requirements_train.txt; \
     python3 -m pip check; \
-    rm -f \
-      /tmp/requirements_train.txt
+    rm -f /tmp/requirements_train.txt
 
-
+# Do not build workspace packages here: /workspace/src is normally bind-mounted.
+# The entrypoint installs workspace Python packages with --no-deps when needed.
 COPY scripts/container_entrypoint.sh /usr/local/bin/imitation-entrypoint
-RUN chmod 0755 /usr/local/bin/imitation-entrypoint && \
-    mkdir -p /workspace/datasets/raw /workspace/datasets/lerobot \
-      /workspace/outputs/act /workspace/outputs/touch \
-      /workspace/outputs/flow_matching /workspace/.cache
+RUN chmod 0755 /usr/local/bin/imitation-entrypoint \
+    && mkdir -p /workspace/build /workspace/install /workspace/log \
+       /workspace/datasets/raw /workspace/datasets/lerobot \
+       /workspace/outputs/act /workspace/outputs/touch \
+       /workspace/outputs/flow_matching /workspace/outputs/flow \
+       /workspace/.cache/entrypoint /workspace/.cache/huggingface \
+       /workspace/.cache/torch /workspace/.cache/matplotlib
 
 ENTRYPOINT ["/usr/local/bin/imitation-entrypoint"]
 CMD ["bash"]
