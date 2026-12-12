@@ -7,17 +7,18 @@ dataset:
 
 model:
   initial_policy: /workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/last/pretrained_model
-  horizon: 64 # should be multiple of 2^3
-  n_action_steps: 6 # >> 12 to make a margin on real-time deployment.
-  lambda_force: 0.05 # should varied (0.01,0.05,0.10)
+  # ball detection ~ hitting : 0.5 ~ 1.0 seconds.
+  horizon: 32 # should be multiple of 2^3
+  n_action_steps: 12 # >> 12 to make a margin on real-time deployment.
+  lambda_force: 0.001 # smaller than 0.01 would be better.
 
 training:
   output_root: /workspace/outputs/diffusion/force_dreaming
   device: cuda
-  batch_size: 8
+  batch_size: 16
   num_workers: 4
   steps: 10000
-  learning_rate: 0.000005
+  learning_rate: 0.00001
   weight_decay: 0.0001
   max_grad_norm: 15.0
   log_every_steps: 1000

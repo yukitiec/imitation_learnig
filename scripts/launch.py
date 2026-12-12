@@ -16,7 +16,7 @@ DEFAULT_IMAGES: Final = {
     "runtime": "imitation-runtime:latest",
 }
 SECRET_ENVIRONMENT_VARIABLES: Final = ("HF_TOKEN", "WANDB_API_KEY")
-PYTHON_PACKAGES: Final = ("act_pkg", "touch_pkg", "diffusion_pkg")
+PYTHON_PACKAGES: Final = ("act_pkg", "touch_pkg", "diffusion_pkg","flow_pkg")
 
 
 def require_command(command: str) -> None:
@@ -83,7 +83,7 @@ def parse_args() -> argparse.Namespace:
         "--install-workspace-python",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="In training mode, install act_pkg, touch_pkg and diffusion_pkg editable before the requested command.",
+        help="In training mode, install act_pkg, touch_pkg, diffusion_pkg and flow_pkg editable before the requested command.",
     )
     arguments, command = parser.parse_known_args()
     if command[:1] == ["--"]:

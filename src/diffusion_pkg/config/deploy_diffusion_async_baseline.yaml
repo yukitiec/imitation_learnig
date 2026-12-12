@@ -5,8 +5,8 @@ diffusion_inference_node:
       - /workspace/outputs/diffusion/baseline/seed_0/checkpoints/last/pretrained_model
     device: cuda
     executor_threads: 4
-    inference_rate_hz: 20.0 # >> 60 Hz by increasing the n_action_steps to 12
-    prefetch_remaining: 3 # >> 8 if 60 Hz
+    inference_rate_hz: 60.0 # >> 60 Hz by increasing the n_action_steps to 12
+    prefetch_remaining: 8 # >> 8 if 60 Hz
     maximum_sampling_latency_sec: 0.15
     image_size: [512, 512]
     maximum_image_age_sec: 0.10

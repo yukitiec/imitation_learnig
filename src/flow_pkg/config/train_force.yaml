@@ -1,0 +1,25 @@
+dataset:
+  repo_id: local/ur5e_batting_force_train
+  root: /workspace/datasets/lerobot/ur5e_batting_force_train
+  fps: 60
+policy:
+  state_dim: 12
+  action_dim: 6
+  horizon: 32 # effective horizon : 32 = 0.53 sec
+  n_obs_steps: 2
+  n_action_steps: 10 # actually exectuable step : 0.153 sec
+  hidden_dim: 256
+  image_dim: 128
+  layers: 4
+  ode_steps: 8 # ODE steps: 4, 8, 16
+  force_dreaming: false
+training:
+  device: cuda
+  batch_size: 16
+  num_workers: 2
+  steps: 1000
+  lr: 0.0001
+  checkpoint_every_steps: 1000
+  wandb: true
+output:
+  directory: /workspace/outputs/flow/force

@@ -1,0 +1,17 @@
+dataset:
+  repo_id: local/ur5e_batting_ximea_train
+  root: /workspace/datasets/lerobot/ur5e_batting_ximea_train
+  fps: 60
+evaluation:
+  checkpoints:
+  - /workspace/outputs/flow/baseline/seed_0/checkpoints/last/pretrained_model
+  device: cuda
+  batch_size: 1
+  noise_seeds:
+  - 0
+  - 1
+  - 2
+  - 3
+  - 4
+  max_batches: 100
+  output: /workspace/outputs/flow/baseline/evaluation.json

@@ -8,9 +8,10 @@ dataset:
 model:
   # Start from the successfully trained Step 7 force-conditioned ACT policy.
   initial_policy: /workspace/outputs/touch/step7_force_act/seed_0/checkpoints/last/pretrained_model
-  horizon: 60 # actin chunk horizon
+  horizon: 30 # actin chunk horizon
+  execution_horizon: 8 # actually executed horizon : 0.133 seconds
   force_dim: 6 
-  lambda_force: 0.05
+  lambda_force: 0.001 # smaller than 0.01 is better.
   tactile_enabled: false # tactile sensor is not used, so remove from the original HTD.
   lambda_tactile: 0.0 # no tactile information is used.
 
@@ -20,7 +21,7 @@ training:
   batch_size: 8
   num_workers: 4
   steps: 10000
-  learning_rate: 0.000002 # if grad norm is over 10-> 0.00001 to 0.000005
+  learning_rate: 0.00001 # if grad norm is over 10-> 0.00001 to 0.000005
   weight_decay: 0.0001
   max_grad_norm: 15.0
   precision: bf16 # BF16 avoids the narrow FP16 exponent range.

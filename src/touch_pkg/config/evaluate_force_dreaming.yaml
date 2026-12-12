@@ -39,7 +39,7 @@ evaluation:
     - 0.05
 
   reconstruction:
-    lowpass_hz: 29.0
+    lowpass_hz: 20.0
 
     action_abs_limits:
       - 3.14
@@ -49,6 +49,6 @@ evaluation:
       - 3.14
       - 3.14
 
-    plot_directory: /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/evaluation/reconstruction_plots
+    plot_directory: /workspace/outputs/touch/step8_force_dreaming/lambda_0.1/evaluation/reconstruction_plots
 
-  output: /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/evaluation/evaluation.json
+  output: /workspace/outputs/touch/step8_force_dreaming/lambda_0.1/evaluation/evaluation.json

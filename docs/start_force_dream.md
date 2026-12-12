@@ -512,7 +512,7 @@ The auxiliary force head is not needed for action-policy metrics.
 
 ```bash
 python3 scripts/launch.py training -- \
-  touch_runner evaluate \
+touch_runner evaluate \
   --config /workspace/src/touch_pkg/config/evaluate_force_dreaming.yaml \
   --dataset-config /workspace/src/touch_pkg/config/dataset_force_act.yaml \
   --step7-config /workspace/src/touch_pkg/config/step7_force_act.yaml
@@ -619,8 +619,9 @@ touch_runner infer \
   --params-file /workspace/src/touch_pkg/config/deploy_force_dreaming.yaml
 
 # Terminal 3, unchanged safety owner
-act_runner filter --ros-args \
-  --params-file /workspace/src/act_pkg/config/deploy_act.yaml
+act_runner filter \
+  --ros-args \
+  --params-file  /workspace/src/act_pkg/config/deploy_act.yaml
 
 # Terminal 4
 ros2 launch cam_pkg \

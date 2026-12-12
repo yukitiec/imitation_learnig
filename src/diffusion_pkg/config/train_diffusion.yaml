@@ -5,9 +5,10 @@ dataset:
 policy:
   # Three U-Net downsampling levels require a multiple of 2^3 = 8.
   # 64 is the closest valid horizon above the previous ACT horizon of 60.
-  horizon: 64 # should be multiples of (2^3)
+  # from ball detection to hitting : 0.5 seconds, so adopt about 30.
+  horizon: 32 # should be multiples of (2^3)
   n_obs_steps: 2
-  n_action_steps: 6 # action steps : 6/60 = 0.1 sec -> 12
+  n_action_steps: 12 # action steps : 6/60 = 0.1 sec -> 12
   num_inference_steps: 16 # should be varied 4,8,16 (the greater, the slower, but the higher qulality) 
   noise_scheduler_type: DDIM
   down_dims: [512, 1024, 2048]
@@ -15,6 +16,9 @@ policy:
 training:
   device: cuda
   batch_size: 16
+  learning_rate: 0.00001
+  weight_decay: 0.0001
+  max_grad_norm: 15.0
   steps: 10000
   log_every_steps: 1000
   checkpoint_every_steps: 5000

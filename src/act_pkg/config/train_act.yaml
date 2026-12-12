@@ -5,8 +5,11 @@ dataset:
 policy:
   type: act
   observation_horizon: 1
-  chunk_size: 60 # 1.0 s.
-  execution_horizon: 6
+  # chunksize, horizon describes how far the policy predicts into the future.
+  # n_action_steps describes how many predicted actions are actually executed before switching to another prediction.
+  # This is conceptually similar to receding-horizon model predictive control.
+  chunk_size: 30 # 0.5 s for dynamic task.
+  execution_horizon: 8 # execute 0.133-sec action
 training:
   batch_size: 16
   steps: 10000
