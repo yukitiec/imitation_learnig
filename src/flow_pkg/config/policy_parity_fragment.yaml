@@ -1,0 +1,20 @@
+policy:
+  architecture: lerobot_conditional_unet1d
+  normalization_mode: MIN_MAX
+  vision_backbone: resnet18
+  image_size: [512, 512]
+  state_dim: 6
+  action_dim: 6
+  horizon: 32
+  n_obs_steps: 2
+  n_action_steps: 6
+  hidden_dim: 256
+  image_dim: 128
+  ode_steps: 16
+  unet_down_dims: [512, 1024, 2048]
+  unet_kernel_size: 5
+  unet_groups: 8
+  time_embed_dim: 128
+  force_dreaming: false
+  force_hidden_dim: 256
+  force_action_detach: false

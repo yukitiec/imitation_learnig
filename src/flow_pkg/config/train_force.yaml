@@ -3,23 +3,36 @@ dataset:
   root: /workspace/datasets/lerobot/ur5e_batting_force_train
   fps: 60
 policy:
+  architecture: lerobot_conditional_unet1d
+  normalization_mode: MIN_MAX
+  vision_backbone: resnet18
+  separate_rgb_encoders : true # different ResNet 18 encoders for each camera
+  image_size: [512, 512]
   state_dim: 12
   action_dim: 6
-  horizon: 32 # effective horizon : 32 = 0.53 sec
+  horizon: 32 # effective horizon (~ action chunk size). should be multiple of 2^3
   n_obs_steps: 2
-  n_action_steps: 6 # 6 would be sufficient enough # actually exectuable step : 0.153 sec
+  n_action_steps: 8 # actually executed action sequence. 0.133 sec
   hidden_dim: 256
-  image_dim: 128 
+  image_dim: 128
   layers: 4
   ode_steps: 16 # ODE steps: 4, 8, 16
+  unet_down_dims: [512, 1024, 2048]
+  unet_kernel_size: 5
+  unet_groups: 8
+  time_embed_dim: 128
   force_dreaming: false
+  force_hidden_dim: 256
+  force_action_detach: false
+
 training:
+  seed : 0
   device: cuda
   batch_size: 16
   num_workers: 2
-  steps: 20000
+  steps: 1000
   lr: 0.0001
-  checkpoint_every_steps: 10000
+  checkpoint_every_steps: 1000
   # W&B configuration
   wandb: true
   wandb_project: ur5e_flow_force_batting
