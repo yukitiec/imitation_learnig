@@ -12,11 +12,11 @@ policy:
   action_dim: 6
   horizon: 32 # effective horizon (~ action chunk size). should be multiple of 2^3
   n_obs_steps: 2
-  n_action_steps: 8 # actually executed action sequence. 0.133 sec
+  n_action_steps: 10 # 0.166sec actually executed action sequence. 
   hidden_dim: 256
   image_dim: 128
   layers: 4
-  ode_steps: 16 # ODE steps: 4, 8, 16
+  ode_steps: 8 # ODE steps: 4, 8, 16
   unet_down_dims: [512, 1024, 2048]
   unet_kernel_size: 5
   unet_groups: 8
@@ -30,9 +30,9 @@ training:
   device: cuda
   batch_size: 16
   num_workers: 2
-  steps: 1000
+  steps: 20000
   lr: 0.0001
-  checkpoint_every_steps: 1000
+  checkpoint_every_steps: 20000
   # W&B configuration
   wandb: true
   wandb_project: ur5e_flow_force_batting

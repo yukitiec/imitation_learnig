@@ -79,6 +79,9 @@ flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_force.yaml
 
 # Force-dreaming
 flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_force_dreaming.yaml
+
+
+flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_baseline.yaml && flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_force.yaml && flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_force_dreaming.yaml
 ```
 
 ## Physically disabled runtime
