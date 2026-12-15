@@ -22,17 +22,22 @@ dataset:
       ranges: [[9, 9]]
       output_root: /workspace/datasets/lerobot/ur5e_batting_ximea_validation
       repo_id: local/ur5e_batting_ximea_validation
+    
   # data augmentation
   augment:
     enabled: true
-    copies_per_episode: 1
+    augmentation_factor: 1.5
     seed: 42
     index_start: 100000
     overwrite: true
+
+    # img brightness
     brightness:
       enabled: true
       min_factor: 0.8
       max_factor: 1.2
+    
+    # img rotation
     rotation:
       enabled: true
-      max_degrees: 2.0
+      max_degrees: 2.0 # \pm [degree]

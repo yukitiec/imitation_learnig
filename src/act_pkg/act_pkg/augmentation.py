@@ -24,9 +24,11 @@ def _check(cfg: dict[str, Any]) -> dict[str, Any]:
         raise ValueError('dataset.augment must be a mapping')
     if 'temporal_skip' in cfg:
         raise ValueError('dataset.augment.temporal_skip is unsupported. Remove the entire section; only brightness and rotation are allowed.')
-    copies = int(cfg.get('copies_per_episode', 1))
-    if not 1 <= copies <= 10:
-        raise ValueError('copies_per_episode must be in [1,10]')
+    if 'copies_per_episode' in cfg or 'episode_fraction' in cfg:
+        raise ValueError('Use augmentation_factor (float), not copies_per_episode or episode_fraction')
+    factor = float(cfg.get('augmentation_factor', 2.0))
+    if not math.isfinite(factor) or not 1.0 <= factor <= 10.0:
+        raise ValueError('augmentation_factor must be a finite float in [1.0,10.0]')
     brightness, rotation = cfg.get('brightness', {}), cfg.get('rotation', {})
     if not isinstance(brightness, dict) or not isinstance(rotation, dict):
         raise ValueError('brightness and rotation must be mappings')
@@ -41,7 +43,7 @@ def _check(cfg: dict[str, Any]) -> dict[str, Any]:
         raise ValueError('index_start must be positive')
     if not brightness.get('enabled', True) and not rotation.get('enabled', False):
         raise ValueError('Enable brightness and/or rotation for augmentation')
-    return dict(copies=copies, brightness=brightness, rotation=rotation,
+    return dict(factor=factor, brightness=brightness, rotation=rotation,
                 low=low, high=high, angle=angle, index_start=start,
                 seed=int(cfg.get('seed', 42)))
 
@@ -133,7 +135,19 @@ def materialize_training_augmentations(dataset_cfg: dict[str, Any]) -> list[int]
     numbers = [int(EPISODE.fullmatch(p.name).group(1)) for p in originals]
     if set(numbers) & validation:
         raise ValueError('Train/validation leakage')
-    ids = list(range(cfg['index_start'], cfg['index_start'] + len(originals) * cfg['copies']))
+    # Round half up to the nearest augmented episode, then choose source
+    # episodes deterministically. For 7 originals and factor 1.5: 4 copies.
+    requested = int(math.floor(len(originals) * (cfg['factor'] - 1.0) + 0.5))
+    full, remainder = divmod(requested, len(originals))
+    schedule = [(source, number, copy)
+                for source, number in zip(originals, numbers, strict=True)
+                for copy in range(1, full + 1)]
+    if remainder:
+        selected = set(random.Random(cfg['seed']).sample(numbers, remainder))
+        schedule.extend((source, number, full + 1)
+                        for source, number in zip(originals, numbers, strict=True)
+                        if number in selected)
+    ids = list(range(cfg['index_start'], cfg['index_start'] + len(schedule)))
     if set(ids) & (set(numbers) | validation):
         raise ValueError('Augmentation indices overlap original splits')
     for idx in ids:
@@ -143,18 +157,18 @@ def materialize_training_augmentations(dataset_cfg: dict[str, Any]) -> list[int]
         if dest.exists() and not augment.get('overwrite', False):
             raise FileExistsError(dest)
     report = []
-    cursor = 0
-    for source, number in zip(originals, numbers, strict=True):
-        for copy in range(1, cfg['copies'] + 1):
-            idx = ids[cursor]
-            cursor += 1
-            meta = _copy_episode(source, raw_root / f'episode_{idx:06d}', cfg,
-                                 cfg['seed'] + number * 10007 + copy * 101,
-                                 overwrite=bool(augment.get('overwrite', False)),
-                                 source_number=number, copy_number=copy)
-            report.append({'augmented_episode': f'episode_{idx:06d}', **meta})
+    for idx, (source, number, copy) in zip(ids, schedule, strict=True):
+        meta = _copy_episode(source, raw_root / f'episode_{idx:06d}', cfg,
+                             cfg['seed'] + number * 10007 + copy * 101,
+                             overwrite=bool(augment.get('overwrite', False)),
+                             source_number=number, copy_number=copy)
+        report.append({'augmented_episode': f'episode_{idx:06d}', **meta})
     (raw_root / 'augmentation_manifest.json').write_text(json.dumps({
         'augmentation_schema': 2, 'augmentation_type': 'image_only',
+        'augmentation_factor_requested': cfg['factor'],
+        'augmentation_factor_actual': (len(originals) + len(ids)) / len(originals),
+        'original_episode_count': len(originals),
+        'augmented_episode_count': len(ids),
         'training_source_episodes': [p.name for p in originals],
         'augmented_episode_indices': ids,
         'validation_episode_indices': sorted(validation),
