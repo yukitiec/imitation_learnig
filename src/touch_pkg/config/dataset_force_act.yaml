@@ -4,6 +4,10 @@ dataset:
   fps: 60
   image_size: [512, 512]
   summary: /workspace/datasets/lerobot/force_conversion_summary.json
+
+  # Automatically include ACT-generated training augmentations.
+  include_augmented_training: true
+
   splits:
     train:
       repo_id: local/ur5e_batting_force_train

@@ -20,6 +20,7 @@ from .common import (
     write_json,
 )
 from .splits import select_episode_directories, validate_disjoint_splits
+from .augmentation import materialize_training_augmentations
 
 DOF = 6
 DEFAULT_IMAGE_SIZE = (512, 512)
@@ -461,6 +462,15 @@ def convert(config_path: str, requested_split: str = "all") -> None:
     if not isinstance(splits, dict) or not splits:
         raise ValueError("dataset.splits must define train and validation splits")
     validate_disjoint_splits(splits)
+
+    # Generate training-only raw copies before LeRobot conversion. The YAML's
+    # original ranges remain unchanged; derived ranges are appended in memory.
+    if requested_split in ("all", "train"):
+        new_indices = materialize_training_augmentations(dataset_config)
+        if new_indices:
+            # Augmented indices are contiguous and reserved by augmentation.py.
+            splits["train"]["ranges"].append([new_indices[0], new_indices[-1]])
+            validate_disjoint_splits(splits)
 
     selected_names = list(splits) if requested_split == "all" else [requested_split]
     unknown = [name for name in selected_names if name not in splits]

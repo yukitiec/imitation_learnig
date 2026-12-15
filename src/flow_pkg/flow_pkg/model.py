@@ -157,7 +157,16 @@ class FlowPolicy(nn.Module):
         for i in range(count):
             t = torch.full((shape[0],), i/count, device=x.device, dtype=x.dtype)
             x = x + self.velocity(x, t, condition)/count
+        # no clamping of actions
         actions = self.normalizer.denormalize_action(x)
+        # clamping actions
+        #normalized_actions = x.clamp(
+        #    min=-1.0,
+        #    max=1.0,
+        #)
+        #actions = self.normalizer.denormalize_action(
+        #    normalized_actions
+        #)
         if return_force:
             return actions, self.predict_force(condition)
         return actions

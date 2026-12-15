@@ -1,7 +1,15 @@
 dataset:
   repo_id: local/ur5e_batting_force_train
   root: /workspace/datasets/lerobot/ur5e_batting_force_train
+
+  raw_root: /workspace/datasets/raw
   prepared_root: /workspace/datasets/touch_step7
+
+  split_config: /workspace/src/touch_pkg/config/dataset_force_act.yaml
+
+  # include augmented data.
+  include_augmented_training: true
+
   fps: 60
   episode_ranges: [[2, 8]]
 

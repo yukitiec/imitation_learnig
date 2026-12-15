@@ -12,7 +12,7 @@ policy:
   action_dim: 6
   horizon: 32 # effective horizon (~ action chunk size). should be multiple of 2^3
   n_obs_steps: 2
-  n_action_steps: 10 # 0.166sec actually executed action sequence. 
+  n_action_steps: 10 # 8 (0.133 sec) would be good. 0.166sec actually executed action sequence. 
   hidden_dim: 256
   image_dim: 128
   layers: 4

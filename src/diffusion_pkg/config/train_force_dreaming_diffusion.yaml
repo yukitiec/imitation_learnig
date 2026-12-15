@@ -9,8 +9,12 @@ model:
   initial_policy: /workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/last/pretrained_model
   # ball detection ~ hitting : 0.5 ~ 1.0 seconds.
   horizon: 32 # should be multiple of 2^3
+  n_obs_steps: 2
   n_action_steps: 12 # >> 12 to make a margin on real-time deployment.
   lambda_force: 0.001 # smaller than 0.01 would be better.
+  num_inference_steps: 8 # should be varied (4,8,16). the greater, the slower but higher quality.
+  noise_scheduler_type: DDIM
+  down_dims: [512, 1024, 2048]
 
 training:
   output_root: /workspace/outputs/diffusion/force_dreaming

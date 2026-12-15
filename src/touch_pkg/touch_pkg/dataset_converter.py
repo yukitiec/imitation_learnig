@@ -11,6 +11,7 @@ import numpy as np
 from PIL import Image
 
 from .step7_config import load_yaml
+from .split_resolver import resolve
 
 REQUIRED_KEYS = (
     "observation_state",
@@ -169,7 +170,7 @@ def convert_split(config: dict[str, Any], split_name: str, overwrite: bool) -> d
     if image_size != (512, 512):
         raise ValueError("This converter currently requires image_size: [512, 512]")
 
-    episodes = select_episodes(raw_root, validate_split_ranges(require(split, "ranges", f"dataset.splits.{split_name}")))
+    episodes = [raw_root / name for name in resolve(config, split=split_name, require_prepared=True)]
     if output_root.exists():
         if not overwrite:
             raise FileExistsError(f"Output exists: {output_root}; pass --overwrite")
@@ -204,14 +205,16 @@ def convert_split(config: dict[str, Any], split_name: str, overwrite: bool) -> d
                     "observation.q_robot": prepared["observation_q_robot"][prepared_index].astype(np.float32),
                     "observation.ft": prepared["observation_ft"][prepared_index].astype(np.float32),
                     "action": prepared["action"][prepared_index].astype(np.float32),
-                	"task"  : "ur5e batting with force conditioning",
-				},
+                },
+                task="ur5e batting with force conditioning",
             )
         dataset.save_episode()
         converted.append({"episode": episode_dir.name, "frames": len(row_indices)})
         print(f"[{split_name}] adding {episode_dir.name} ({len(row_indices)} frames)", flush=True)
 
-    return {"split": split_name, "repo_id": repo_id, "root": str(output_root), "episodes": converted}
+    report = {"split": split_name, "repo_id": repo_id, "root": str(output_root), "episodes": converted}
+    (output_root / "conversion_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return report
 
 
 def main(argv: list[str] | None = None) -> None:

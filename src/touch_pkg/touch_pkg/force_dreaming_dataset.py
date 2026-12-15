@@ -28,6 +28,8 @@ class ForceDreamingDataset(Dataset):
             raise ValueError("horizon must be positive")
         delta = {"action": [index / float(fps) for index in range(self.horizon)]}
         self.base = LeRobotDataset(repo_id, root=Path(root), delta_timestamps=delta)
+        from .split_resolver import verify_lerobot_order
+        verify_lerobot_order(episode_names, root)
         self.force_sequences: list[torch.Tensor] = []
         prepared = Path(prepared_root)
         for name in episode_names:
@@ -60,7 +62,11 @@ class ForceDreamingDataset(Dataset):
         item = self.base[index]
         episode_index = self._scalar(item["episode_index"])
         frame_index = self._scalar(item["frame_index"])
+        if not 0 <= episode_index < len(self.force_sequences):
+            raise IndexError(f"Invalid LeRobot episode_index {episode_index}")
         sequence = self.force_sequences[episode_index]
+        if not 0 <= frame_index < len(sequence):
+            raise IndexError(f"Invalid frame_index {frame_index} in episode {episode_index}")
         target = torch.zeros((self.horizon, 6), dtype=torch.float32)
         pad = torch.ones(self.horizon, dtype=torch.bool)
         # The paper predicts t+1 ... t+H, not the current wrench at t.
