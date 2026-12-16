@@ -22,22 +22,38 @@ dataset:
       ranges: [[9, 9]]
       output_root: /workspace/datasets/lerobot/ur5e_batting_ximea_validation
       repo_id: local/ur5e_batting_ximea_validation
-    
-  # data augmentation
   augment:
     enabled: true
     augmentation_factor: 1.5
     seed: 42
     index_start: 100000
     overwrite: true
-
-    # img brightness
     brightness:
       enabled: true
       min_factor: 0.8
       max_factor: 1.2
-    
-    # img rotation
     rotation:
       enabled: true
-      max_degrees: 2.0 # \pm [degree]
+      max_degrees: 2.0
+
+  # Image operation experiment. Disabled by default for existing ACT/DP/FM datasets.
+  # Test: python3 -m act_pkg.test_img_process --root /workspace/datasets/raw/episode_000002/images --config /workspace/src/act_pkg/config/dataset.yaml --method dis
+  image_processing: 
+    enabled: false  # Do not change model inputs until training and inference are updated.
+    method: dis      # none | dis (first choice) | bgs (second choice : strobo-like image)
+    dis:
+      enabled: true
+      baseline_frames: 3 # 1: too noisy, 3~6 : moderate, 12: large deformation and delay. 
+      # forward&backward optical flow -> can estimate the trajectory.. 
+      # 0.05 s at 60 fps
+      preset: ULTRAFAST    # ULTRAFAST (57 fps) | FAST (50 fps) | MEDIUM (34 fps)
+      max_visual_motion_px: 20.0
+    bgs: # a bit noisy.
+      enabled: false
+      baseline_frames: 30  # 0.5 s at 60 fps
+      n_overlay: 3       # 3: 50 fps. comparisons at offsets 10, 20, 30
+      threshold: 15
+      morph_kernel: 3
+      dilation_iterations: 2
+      min_bbox_size: 15 # length (width, height)
+      max_bbox_size: 100 # length (width, height)
