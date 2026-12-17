@@ -8,8 +8,8 @@ dataset:
   # Shared ACT DIS processor. none = two RGB; dis = two RGB plus two flow RGB.
   # ACT uses a shared visual backbone, not four independently trained CNNs.
   image_processing:
-    enabled: true
-    method: dis
+    enabled: true # false : if not use optflow. true : if use optflow.
+    method: dis   # none : if not use optflow. dis : if use optflow.
     dis:
       enabled: true
       baseline_frames: 3  # 50 ms at 60 Hz

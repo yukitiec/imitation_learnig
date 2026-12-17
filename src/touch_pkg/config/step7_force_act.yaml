@@ -5,11 +5,23 @@ method: force_conditioned_act
 force_torque:
   dimension: 6
   frame: tool
-  # Average the first 10 unloaded, stationary sensor samples.
-  calibration_samples: 10
+  
+  # Average the first 30 unloaded, stationary sensor samples.
+  calibration_samples: 30
+
   # Use 1.0 initially unless the deployment buffer implements the identical
   # stateful filter used during offline preprocessing.
-  low_pass_alpha: 0.9 # EMA for force measurement
+  # Current observation_buffer does not use EMA, so set low_pass_alpha = 1.0 unless any modification.
+  # $F_t^{filtered}=\alpha F_t^{raw}+(1-\alpha)F_{t-1}^{filtered}$
+  low_pass_alpha: 1.0 # EMA for force measurement
+  # $f_{c}​ = \frac{f_{s}​​}{2 \pi} \cdot \cos^{−1}\left( 1−\frac{\alpha^{2}}{2(1−\alpha)} \right)$
+  # $f_{c}$ : −3 dB cutoff frequency, $f_{s}$ sampling frequency, $\alpha$ : low_pass_alpha
+  # low_pass_alpha at $f_{s}=$60 Hz. 
+  # alpha=0.9     >> 25 Hz (Very responsive)
+  # alpha=0.7     >> 13 Hz (Moderate filtering)
+  # alpha = 0.5   >> 7 Hz (Stronger smoothing)
+  # alpha = 0.3   >> 3.4 Hz  (Strong smoothing)
+
   clip_force_newton: 200.0 # force maximum value : 200 N
   clip_torque_newton_meter: 20.0 #torque maximum value : 20 N*m
   standardization_epsilon: 1.0e-6
@@ -29,6 +41,14 @@ dataset:
   
   action_feature: action
   minimum_episodes: 2
+
+  # should match `act_pkg/config/dataset.yaml`
+  # q_robot remains the 6D proprioceptive state.
+  action_source: q_gello_velocity  # or q_robot_velocity
+  # Same ACT common.py 4th-order zero-phase filter.
+  action_lowpass_hz: 5.0
+  # Joint velocity clipping in rad/s.
+  action_abs_limits: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
 
 policy:
   type: act
