@@ -16,23 +16,56 @@ dataset:
 model:
   # Start from the successfully trained Step 7 force-conditioned ACT policy.
   initial_policy: /workspace/outputs/touch/step7_force_act/seed_0/checkpoints/last/pretrained_model
-  horizon: 30 # actin chunk horizon
-  execution_horizon: 8 # actually executed horizon : 0.133 seconds
+  horizon: 32 # actin chunk horizon
+  execution_horizon: 8 # actually executed horizon : 0.1 seconds
   force_dim: 6 
-  lambda_force: 0.001 # smaller than 0.01 is better.
+
+  # For wrench-dreaming
+  lambda_force: 0.002 
+  # select from (0.0005,0.001,0.002,0.003,0.004,0.005,0.006,0.007,0.008,0.009,0.01, 0.05, 0.1)
+  # 0.0005 : 	Very conservative auxiliary learning
+  # 0.001 : Recommended starting point
+  # 0.002 : Moderate alternative
+  # 0.005 : Higher-priority force learning
+  # 0.01  : 	Previously problematic
+  # Weight of auxiliary future F/T prediction loss.
+  # Force targets are standardized using training-set F/T statistics.
+  # Smaller values prioritize action imitation.
+  # Compare 0.0005, 0.001, 0.002 and 0.005.
+  # Then calculate:
+  # $R_F=\frac{\lambda_F\mathcal L_{\mathrm{force}}}{\mathcal L_{\mathrm{diffusion}}+\epsilon}$
+  # This gives a useful initial diagnostic.
+  # Initially aim for:
+  # \boxed{R_F \lesssim 0.1}
+  # In other words, the weighted auxiliary loss should initially be no more than approximately 10% of the diffusion loss.
+  # R_F< 0.01	Very small auxiliary loss contribution
+  # R_F 0.01–0.05	Conservative contribution
+  # R_F 0.05–0.10	Moderate contribution
+  # R_F 0.10–0.30	Increasing influence worth monitoring
+  # R_F > 0.30	Investigate possible interference with action learning
+  
   tactile_enabled: false # tactile sensor is not used, so remove from the original HTD.
   lambda_tactile: 0.0 # no tactile information is used.
 
 training:
   output_root: /workspace/outputs/touch/step8_force_dreaming
   device: cuda
-  batch_size: 8
+  batch_size: 16
   num_workers: 4
-  steps: 10000
+  steps: 20000
   learning_rate: 0.00001 # if grad norm is over 10-> 0.00001 to 0.000005
   weight_decay: 0.0001
   max_grad_norm: 15.0
   precision: bf16 # BF16 avoids the narrow FP16 exponent range.
   log_every_steps: 1000
-  checkpoint_every_steps: 5000
+  checkpoint_every_steps: 10000
+
   wandb: true # register log to wandb
+  wandb_project: ur5e-force-dreaming-act
+
+  best_checkpoint:
+    enabled: true
+    metric: train_loss
+    selection_mode: min
+
+  best_window_steps: 100

@@ -13,25 +13,17 @@ class ForceDreamingLoss:
     act: Tensor
     force: Tensor
     valid_force_elements: int
+    weighted_force: Tensor
+    R_F: Tensor
 
 
 class ForceDreamingACT(nn.Module):
     """ACT plus a training-only future-wrench head.
 
-	ACT decoder tokens
-	├── action_head → action chunk
-	└── force_head  → future F/T chunk
-
     A forward-pre-hook captures the ACT decoder tokens immediately before the
     standard action head. The force head therefore reads the same shared decoder
     representation as the action head. Gradients from the auxiliary force loss
     update both the force head and ACT's shared visual/transformer trunk.
-
-	force loss
-	→ force head
-	→ shared decoder tokens
-	→ transformer decoder
-	→ transformer encoder and visual/state representation
 
     At deployment, use ``act_policy`` alone. The hook and force head are not
     needed for action inference.
@@ -84,8 +76,11 @@ class ForceDreamingACT(nn.Module):
             force_loss = element_loss.sum() * 0.0
         else:
             force_loss = (element_loss * valid).sum() / valid.sum()
-        total = act_loss + float(lambda_force) * force_loss
+        weighted_force = float(lambda_force) * force_loss
+        # Ratio of scalar objective contributions, not a gradient ratio.
+        R_F = weighted_force.detach() / act_loss.detach().abs().clamp_min(1e-8)
+        total = act_loss + weighted_force
         return (
-            ForceDreamingLoss(total, act_loss, force_loss, valid_count),
+            ForceDreamingLoss(total, act_loss, force_loss, valid_count, weighted_force, R_F),
             predicted_ft,
         )

@@ -1,9 +1,28 @@
 # Shell script to run training in a unified shell script
+
+- **Run training of all models** 
 ```bash
 chmod +x ~/imitation_ws/scripts/train_all_models.sh
 # simply use "sudo" removes global variable
 cd ~/imitation_ws && sudo \
   --preserve-env=WANDB_API_KEY,HF_TOKEN \
+  ./scripts/train_all_models.sh
+```
+- **Run training of designated models**
+```bash
+cd ~/imitation_ws && sudo --preserve-env=WANDB_API_KEY,HF_TOKEN \
+  env MODELS=flow,force_flow,force_dream_flow \
+  ./scripts/train_all_models.sh
+```
+- **Update lambda_force**
+	- update values in `scripts/train_all_models.sh`
+```sh
+LAMBDAS="0.001 0.005"
+```
+	- From terminal
+```bash
+sudo --preserve-env=WANDB_API_KEY,HF_TOKEN \
+  env LAMBDAS="0.001 0.005 0.01" \
   ./scripts/train_all_models.sh
 ```
 
@@ -20,10 +39,9 @@ python3 scripts/launch.py \
 # inside docker image
 # all the model is seed = 0
 act_runner train \
-    --config \
-    /workspace/src/act_pkg/config/train_act.yaml \
-    --seed 0 \
-	--overwrite
+  --config \
+  /workspace/src/act_pkg/config/train_act.yaml \
+  --seed 0
 ```
 - Force-conditioned ACT
 ```bash
@@ -35,7 +53,7 @@ touch_runner train \
 ```
 - Force-dreaming ACT
 ```bash
-for lambda_force in 0.01 0.05 0.1; do
+for lambda_force in 0.001 0.005; do
 	touch_runner dream-train \
       --config /workspace/src/touch_pkg/config/step8_force_dreaming.yaml \
       --lambda-force "${lambda_force}" \
@@ -54,16 +72,35 @@ diffusion_runner train --config /workspace/src/diffusion_pkg/config/train_force_
 ```
 - Force-dreaming Diffusion
 ```bash
-for lambda_force in 0.01 0.05 0.1
+for lambda_force in 0.001 0.005
 do
-  for seed in 0 
-  do
-    diffusion_runner dream-train \
-      --config \
-      /workspace/src/diffusion_pkg/config/train_force_dreaming_diffusion.yaml \
-      --lambda-force "${lambda_force}" \
-      --seed "${seed}" \
-      --overwrite
-  done
+	diffusion_runner dream-train \
+		--config \
+		/workspace/src/diffusion_pkg/config/train_force_dreaming_diffusion.yaml \
+		--lambda-force "${lambda_force}" \
+		--seed 0 \
+		--overwrite
+done
+```
+
+- Baseline Conditional FLow Matching (CFM)
+```bash
+flow_runner train --config /workspace/src/flow_pkg/config/train_baseline.yaml --seed 0 --overwrite
+```
+
+- Force CFM
+```bash
+flow_runner train --config /workspace/src/flow_pkg/config/train_force.yaml --seed 0 --overwrite
+```
+
+- Force-Dreaming CFM
+```bash
+for lambda_force in 0.001 0.005
+do
+    flow_runner train \
+        --config /workspace/src/flow_pkg/config/train_force_dreaming.yaml \
+        --lambda-force "${lambda_force}" \
+        --seed 0 \
+        --overwrite
 done
 ```

@@ -1,655 +1,273 @@
-"""Flow training and deterministic-noise evaluation with model-owned MEAN_STD."""
-
+"""Flow training with optional DIS inputs and force-loss ratio diagnostics."""
 from __future__ import annotations
-
 import argparse
 import json
+import math
+import os
+import random
 import shutil
 import time
 from pathlib import Path
 from typing import Any
-
 import numpy as np
 import torch
 import yaml
 from torch.utils.data import DataLoader
-
 from .data import FlowDataset
 from .model import FlowConfig, FlowPolicy
 from .statistics import fit_training_stats, write_stats
 
 
-# ============================================================
-# Configuration
-# ============================================================
-
 def read_config(path: str | Path) -> dict[str, Any]:
-    """Load a YAML configuration file."""
+    with Path(path).open(encoding='utf-8') as stream:
+        value = yaml.safe_load(stream)
+    if not isinstance(value, dict):
+        raise ValueError('YAML root must be a mapping')
+    return value
 
-    with open(path, "r", encoding="utf-8") as stream:
-        config = yaml.safe_load(stream)
 
-    if not isinstance(config, dict):
-        raise ValueError("Configuration must be a YAML mapping.")
-
+def policy_from_config(cfg: dict[str, Any]) -> FlowConfig:
+    policy = dict(cfg['policy'])
+    processing = cfg['dataset'].get('image_processing', {})
+    mode = processing.get('method', 'none') if processing.get('enabled', False) else 'none'
+    if mode not in ('none', 'dis'):
+        raise ValueError('Only none and dis are supported')
+    policy['image_processing_method'] = mode
+    shared = bool(policy.get('shared_image_encoder', not policy.get('separate_rgb_encoders', False)))
+    policy['shared_image_encoder'] = shared
+    policy['separate_rgb_encoders'] = not shared
+    config = FlowConfig(**policy)
+    config.validate()
     return config
 
 
-def dataset_from_config(
-    cfg: dict[str, Any],
-    model_config: FlowConfig,
-) -> FlowDataset:
-    """Construct the dataset using the existing FlowDataset interface."""
-
-    data_cfg = cfg["dataset"]
-
-    return FlowDataset(
-        data_cfg["repo_id"],
-        data_cfg["root"],
-        model_config,
-        int(data_cfg.get("fps", 60)),
-    )
+def dataset_from_config(cfg, model_config):
+    data = cfg['dataset']
+    return FlowDataset(data['repo_id'], data['root'], model_config, fps=int(data.get('fps', 60)))
 
 
-def resolve_device(name: str) -> torch.device:
-    """Validate and return the requested PyTorch device."""
-
-    device = torch.device(name)
-
-    if device.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError(
-            f"CUDA device '{name}' requested, but CUDA is unavailable."
-        )
-
-    return device
-
-
-def synchronize_device(device: torch.device) -> None:
-    """Synchronize CUDA when accurate timing is required."""
-
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
-
-
-# ============================================================
-# Weights & Biases
-# ============================================================
-
-def initialize_wandb(
-    cfg: dict[str, Any],
-    seed: int,
-    output_dir: Path,
-):
-    """Initialize W&B only when training.wandb is true."""
-
-    training_cfg = cfg["training"]
-    enabled = training_cfg.get("wandb", False)
-
+def initialize_wandb(cfg, seed, root):
+    training = cfg['training']
+    enabled = training.get('wandb', False)
     if not isinstance(enabled, bool):
-        raise ValueError(
-            "training.wandb must be a YAML boolean: true or false."
-        )
-
+        raise ValueError('training.wandb must be boolean')
     if not enabled:
-        print("[W&B] Disabled.", flush=True)
         return None
-
     try:
         import wandb
     except ImportError as exc:
-        raise RuntimeError(
-            "W&B is enabled but not installed. "
-            "Install it using: python3 -m pip install wandb"
-        ) from exc
-
-    project = training_cfg.get("wandb_project", "flow_policy")
-    entity = training_cfg.get("wandb_entity")
-    run_name = training_cfg.get("wandb_run_name")
-
-    if not run_name:
-        experiment = Path(cfg["output"]["directory"]).name
-        run_name = f"{experiment}_seed_{seed}"
-
-    mode = training_cfg.get("wandb_mode", "online")
-
-    if mode not in ("online", "offline", "disabled"):
-        raise ValueError(
-            "training.wandb_mode must be online, offline, or disabled."
-        )
-
-    run = wandb.init(
-        project=project,
-        entity=entity,
-        name=run_name,
-        dir=str(output_dir),
-        config={
-            **cfg,
-            "seed": seed,
-        },
-        mode=mode,
-    )
-
-    if run is None:
-        raise RuntimeError("W&B initialization returned no run.")
-
-    print(
-        f"[W&B] Initialized: {run_name} (mode={mode})",
-        flush=True,
-    )
-
-    return run
+        raise RuntimeError('Install wandb or set training.wandb=false') from exc
+    mode = training.get('wandb_mode', 'online')
+    if mode not in ('online', 'offline', 'disabled'):
+        raise ValueError('wandb_mode must be online/offline/disabled')
+    return wandb.init(project=training.get('wandb_project', 'ur5e_flow'),
+                      entity=training.get('wandb_entity'),
+                      name=training.get('wandb_run_name') or f'{root.parent.name}_seed_{seed}',
+                      mode=mode, dir=str(root), config={**cfg, 'seed': seed})
 
 
-# ============================================================
-# Training utilities
-# ============================================================
-
-def next_batch(iterator, loader):
-    """Retrieve the next batch, restarting the loader when exhausted."""
-
-    try:
-        batch = next(iterator)
-    except StopIteration:
-        iterator = iter(loader)
-        batch = next(iterator)
-
-    return batch, iterator
-
-
-def prepare_training_batch(
-    batch: dict[str, torch.Tensor],
-    device: torch.device,
-    force_dreaming: bool,
-) -> dict[str, Any]:
-    """Move model inputs and optional masks to the training device."""
-
-    inputs = [
-        batch[key].to(device, non_blocking=True)
-        for key in ("state", "left", "right", "action")
-    ]
-
-    future_ft = None
+def prepare_training_batch(batch, device, force_dreaming, mode):
+    keys = ('state', 'left', 'right', 'action')
+    missing = [k for k in keys if k not in batch]
+    if missing:
+        raise KeyError(f'Missing training keys: {missing}')
+    data = {key: batch[key].to(device, non_blocking=True) for key in keys}
+    if mode == 'dis':
+        for key in ('left_flow', 'right_flow'):
+            if key not in batch:
+                raise KeyError(f'Missing DIS image key: {key}')
+            data[key] = batch[key].to(device, non_blocking=True)
     if force_dreaming:
-        future_ft = batch["future_ft"].to(
-            device,
-            non_blocking=True,
-        )
-
-    action_mask = None
-    if "action_valid" in batch:
-        action_mask = batch["action_valid"].to(
-            device,
-            non_blocking=True,
-        )
-
-    force_mask = None
-    if "force_valid" in batch:
-        force_mask = batch["force_valid"].to(
-            device,
-            non_blocking=True,
-        )
-
-    return {
-        "inputs": inputs,
-        "future_ft": future_ft,
-        "action_mask": action_mask,
-        "force_mask": force_mask,
-        "batch_size": int(inputs[0].shape[0]),
-    }
+        if 'future_ft' not in batch:
+            raise KeyError('force_dreaming requires future_ft')
+        data['future_ft'] = batch['future_ft'].to(device, non_blocking=True)
+    for key in ('action_valid', 'force_valid'):
+        if key in batch:
+            data[key] = batch[key].to(device, non_blocking=True)
+    return data
 
 
-def save_checkpoint(
-    model: FlowPolicy,
-    root: Path,
-    step: int,
-) -> None:
-    """Save a numbered checkpoint using the existing model format."""
-
-    path = (
-        root
-        / "checkpoints"
-        / f"{step:06d}"
-        / "pretrained_model"
-    )
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    model.save(path)
-
-    print(f"[Checkpoint] Saved: {path}", flush=True)
+def save_checkpoint(model, root, step):
+    destination = root / 'checkpoints' / f'{step:06d}' / 'pretrained_model'
+    destination.mkdir(parents=True, exist_ok=False)
+    model.save(destination)
+    print(f'[Checkpoint] {destination}', flush=True)
 
 
-def save_last_checkpoint(
-    model: FlowPolicy,
-    root: Path,
-) -> None:
-    """Save the latest model using the existing checkpoint convention."""
+def save_best_checkpoint(model, root: Path, step: int, score: float, metric: str) -> None:
+    """Save the lowest observed training metric as best (not validation-best).
 
-    path = root / "checkpoints" / "last" / "pretrained_model"
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    model.save(path)
-
-    print(f"[Checkpoint] Saved: {path}", flush=True)
-
-
-def log_training_metrics(
-    *,
-    step: int,
-    total_steps: int,
-    total_loss: torch.Tensor,
-    flow_loss: torch.Tensor,
-    force_loss: torch.Tensor,
-    grad_norm: torch.Tensor,
-    optimizer: torch.optim.Optimizer,
-    samples_per_second: float,
-    elapsed_seconds: float,
-    wandb_run,
-) -> None:
-    """Print training metrics and optionally send them to W&B."""
-
-    metrics = {
-        "train/loss": float(total_loss.detach().item()),
-        "train/flow_loss": float(flow_loss.detach().item()),
-        "train/force_loss": float(force_loss.detach().item()),
-        "train/grad_norm": float(grad_norm.detach().item()),
-        "train/learning_rate": float(
-            optimizer.param_groups[0]["lr"]
-        ),
-        "train/samples_per_second": float(samples_per_second),
-        "train/elapsed_seconds": float(elapsed_seconds),
-    }
-
-    print(
-        f"step={step}/{total_steps} "
-        f"loss={metrics['train/loss']:.6f} "
-        f"flow={metrics['train/flow_loss']:.6f} "
-        f"force={metrics['train/force_loss']:.6f} "
-        f"grad={metrics['train/grad_norm']:.4f} "
-        f"speed={samples_per_second:.2f} samples/s",
-        flush=True,
-    )
-
-    if wandb_run is not None:
-        wandb_run.log(metrics, step=step)
+    Write to a temporary sibling, then replace the prior best checkpoint.
+    This avoids treating a partially written checkpoint as complete.
+    """
+    if not math.isfinite(score):
+        raise ValueError('Best checkpoint score must be finite')
+    best_root = root / 'checkpoints' / 'best'
+    temporary = root / 'checkpoints' / 'best_pending'
+    if temporary.exists():
+        shutil.rmtree(temporary)
+    temporary.mkdir(parents=True)
+    model.save(temporary / 'pretrained_model')
+    (temporary / 'best_metric.json').write_text(json.dumps({
+        'step': step, 'metric': metric, 'score': score,
+        'selection_source': 'training_minibatch',
+        'warning': 'Not a validation-selected checkpoint',
+    }, indent=2) + '\n', encoding='utf-8')
+    if best_root.exists():
+        shutil.rmtree(best_root)
+    os.replace(temporary, best_root)
+    print(f'[Best] step={step} {metric}={score:.6f}', flush=True)
 
 
-# ============================================================
-# Training
-# ============================================================
-
-def train(args: argparse.Namespace) -> None:
-    """Train FlowPolicy with model-owned MEAN_STD normalization."""
-
+def train(args):
     cfg = read_config(args.config)
-
-    training_cfg = cfg["training"]
-    policy_config = FlowConfig(**cfg["policy"])
-
-    steps = int(
-        args.max_steps
-        if args.max_steps is not None
-        else training_cfg["steps"]
-    )
-
-    batch_size = int(training_cfg.get("batch_size", 16))
-    num_workers = int(training_cfg.get("num_workers", 2))
-    learning_rate = float(training_cfg.get("lr", 1e-4))
-    lambda_force = float(training_cfg.get("lambda_force", 0.05))
-    grad_clip_norm = float(training_cfg.get("grad_clip_norm", 1.0))
-
-    checkpoint_every = int(
-        training_cfg.get("checkpoint_every_steps", 5000)
-    )
-
-    log_every = int(
-        training_cfg.get("log_every_steps", 100)
-    )
-
-    if steps <= 0:
-        raise ValueError("training.steps must be positive.")
-
-    if batch_size <= 0:
-        raise ValueError("training.batch_size must be positive.")
-
-    if num_workers < 0:
-        raise ValueError("training.num_workers cannot be negative.")
-
-    if learning_rate <= 0:
-        raise ValueError("training.lr must be positive.")
-
-    if grad_clip_norm <= 0:
-        raise ValueError("training.grad_clip_norm must be positive.")
-
-    if checkpoint_every <= 0:
-        raise ValueError(
-            "training.checkpoint_every_steps must be positive."
-        )
-
-    if log_every <= 0:
-        raise ValueError("training.log_every_steps must be positive.")
-
-    device = resolve_device(training_cfg.get("device", "cuda"))
-
-    torch.manual_seed(args.seed)
-
+    policy_config = policy_from_config(cfg)
+    training = cfg['training']
+    steps = int(args.max_steps if args.max_steps is not None else training['steps'])
+    batch_size = int(training.get('batch_size', 16))
+    workers = int(training.get('num_workers', 2))
+    lr = float(training.get('lr', 1e-4))
+    # CLI override takes precedence over YAML, without changing the YAML file.
+    weight = float(args.lambda_force if args.lambda_force is not None else
+                   training.get('lambda_force', 0.001 if policy_config.force_dreaming else 0.0))
+    if args.lambda_force is not None and not policy_config.force_dreaming:
+        raise ValueError('--lambda-force requires policy.force_dreaming=true')
+    # Record the effective value in the run-specific configuration and W&B.
+    cfg['training']['lambda_force'] = weight
+    grad_clip = float(training.get('grad_clip_norm', 1.0))
+    # Without a validation loader, "best" is selected using training minibatch
+    # loss only. For force dreaming, prefer the primary flow loss so the
+    # auxiliary force objective cannot select a worse action policy.
+    best_metric = str(training.get('best_metric', 'flow_loss'))
+    if best_metric not in ('flow_loss', 'total_loss'):
+        raise ValueError('training.best_metric must be flow_loss or total_loss')
+    best_score = float('inf')
+    best_step = None
+    log_every = int(training.get('log_every_steps', 100))
+    checkpoint_every = int(training.get('checkpoint_every_steps', 5000))
+    if min(steps, batch_size, log_every, checkpoint_every) < 1 or workers < 0:
+        raise ValueError('Invalid training counts')
+    if not all(math.isfinite(v) and v > 0 for v in (lr, grad_clip)):
+        raise ValueError('Invalid optimizer parameters')
+    if not math.isfinite(weight) or weight < 0:
+        raise ValueError('lambda_force must be finite and nonnegative')
+    device = torch.device(training.get('device', 'cuda'))
+    if device.type == 'cuda' and not torch.cuda.is_available():
+        raise RuntimeError('CUDA requested but unavailable')
+    random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
-
-    # --------------------------------------------------------
-    # Dataset
-    # --------------------------------------------------------
-
     dataset = dataset_from_config(cfg, policy_config)
-
-    if len(dataset) == 0:
-        raise ValueError("Training dataset is empty.")
-
-    # --------------------------------------------------------
-    # Output directory
-    # --------------------------------------------------------
-
-    root = (
-        Path(cfg["output"]["directory"])
-        / f"seed_{args.seed}"
-    )
-
+    if len(dataset) < batch_size:
+        raise ValueError('Dataset smaller than batch size')
+    output_base = Path(cfg['output']['directory']).expanduser().resolve()
+    # Distinct lambda values must never overwrite one another.
+    if policy_config.force_dreaming:
+        output_base = output_base / f'lambda_{weight:g}'
+    root = output_base / f'seed_{args.seed}'
     if root.exists():
         if not args.overwrite:
-            raise FileExistsError(
-                f"{root} already exists; use --overwrite."
-            )
-
+            raise FileExistsError(f'{root} exists; use --overwrite')
+        if root.is_symlink() or root.name != f'seed_{args.seed}':
+            raise ValueError('Unsafe output directory')
         shutil.rmtree(root)
-
-    root.mkdir(parents=True, exist_ok=True)
-
-    # Preserve the exact configuration used for this run.
-    shutil.copy2(args.config, root / "training_config.yaml")
-
-    # --------------------------------------------------------
-    # Model-owned normalization
-    # --------------------------------------------------------
-
+    root.mkdir(parents=True)
+    # Save the effective configuration, including the CLI lambda override.
+    with (root / 'training_config.yaml').open('w', encoding='utf-8') as stream:
+        yaml.safe_dump(cfg, stream, sort_keys=False)
     model = FlowPolicy(policy_config)
-
+    if policy_config.shared_image_encoder:
+        assert model.left_image_encoder is model.right_image_encoder
+        if policy_config.image_processing_method == 'dis':
+            assert model.left_flow_encoder is model.left_image_encoder
+            assert model.right_flow_encoder is model.left_image_encoder
     stats = fit_training_stats(model, dataset)
-
-    write_stats(
-        root / "training_normalization_stats.json",
-        stats,
-    )
-
-    model = model.to(device)
-    model.train()
-
-    # --------------------------------------------------------
-    # DataLoader
-    # --------------------------------------------------------
-
-    loader = DataLoader(
-        dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=num_workers,
-        pin_memory=(device.type == "cuda"),
-    )
-
-    # --------------------------------------------------------
-    # Optimizer
-    # --------------------------------------------------------
-
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=learning_rate,
-    )
-
-    # --------------------------------------------------------
-    # W&B
-    # --------------------------------------------------------
-
-    wandb_run = initialize_wandb(
-        cfg=cfg,
-        seed=args.seed,
-        output_dir=root,
-    )
-
-    print(
-        f"[Training] device={device} "
-        f"dataset_size={len(dataset)} "
-        f"batch_size={batch_size} "
-        f"steps={steps} "
-        f"force_dreaming={policy_config.force_dreaming}",
-        flush=True,
-    )
-
-    iterator = iter(loader)
-
-    training_start = time.perf_counter()
-    logging_start = training_start
-    interval_samples = 0
-
-    # --------------------------------------------------------
-    # Main training loop
-    # --------------------------------------------------------
-
+    write_stats(root / 'training_normalization_stats.json', stats)
+    model = model.to(device).train()
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=workers,
+                        pin_memory=device.type == 'cuda')
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+    run = initialize_wandb(cfg, args.seed, root)
+    start = time.perf_counter(); interval = start; seen = 0; iterator = iter(loader)
     try:
         for step in range(1, steps + 1):
-
-            batch, iterator = next_batch(iterator, loader)
-
-            prepared = prepare_training_batch(
-                batch,
-                device,
-                policy_config.force_dreaming,
-            )
-
-            interval_samples += prepared["batch_size"]
-
+            try:
+                batch = next(iterator)
+            except StopIteration:
+                iterator = iter(loader); batch = next(iterator)
+            data = prepare_training_batch(batch, device, policy_config.force_dreaming,
+                                          policy_config.image_processing_method)
+            seen += data['state'].shape[0]
             optimizer.zero_grad(set_to_none=True)
-
-            total_loss, flow_loss, force_loss = model(
-                *prepared["inputs"],
-                future_ft=prepared["future_ft"],
-                force_weight=lambda_force,
-                action_mask=prepared["action_mask"],
-                force_mask=prepared["force_mask"],
-            )
-
-            if not torch.isfinite(total_loss).all():
-                raise RuntimeError(
-                    f"Nonfinite training loss at step {step}."
-                )
-
-            total_loss.backward()
-
-            grad_norm = torch.nn.utils.clip_grad_norm_(
-                model.parameters(),
-                grad_clip_norm,
-                error_if_nonfinite=True,
-            )
-
+            total, flow, force = model(data['state'], data['left'], data['right'], data['action'],
+                left_flow=data.get('left_flow'), right_flow=data.get('right_flow'),
+                future_ft=data.get('future_ft'), force_weight=weight,
+                action_mask=data.get('action_valid'), force_mask=data.get('force_valid'))
+            if not torch.isfinite(total):
+                raise FloatingPointError(f'Non-finite loss at step {step}')
+            total.backward()
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip, error_if_nonfinite=True)
             optimizer.step()
-
-            # ------------------------------------------------
-            # Logging
-            # ------------------------------------------------
-
-            should_log = (
-                step == 1
-                or step % log_every == 0
-                or step == steps
-            )
-
-            if should_log:
-                synchronize_device(device)
-
+            if step == 1 or step % log_every == 0 or step == steps:
+                if device.type == 'cuda':
+                    torch.cuda.synchronize(device)
                 now = time.perf_counter()
-                interval_seconds = max(
-                    now - logging_start,
-                    1e-9,
-                )
-
-                samples_per_second = (
-                    interval_samples / interval_seconds
-                )
-
-                elapsed_seconds = now - training_start
-
-                log_training_metrics(
-                    step=step,
-                    total_steps=steps,
-                    total_loss=total_loss,
-                    flow_loss=flow_loss,
-                    force_loss=force_loss,
-                    grad_norm=grad_norm,
-                    optimizer=optimizer,
-                    samples_per_second=samples_per_second,
-                    elapsed_seconds=elapsed_seconds,
-                    wandb_run=wandb_run,
-                )
-
-                logging_start = time.perf_counter()
-                interval_samples = 0
-
-            # ------------------------------------------------
-            # Checkpointing
-            # ------------------------------------------------
-
+                weighted = float(model.last_weighted_force.item())
+                ratio = float(model.last_R_F.item())
+                metrics = {'train/loss': float(total.detach().item()),
+                    'train/flow_loss': float(flow.item()), 'train/force_loss': float(force.item()),
+                    'loss/weighted_force': weighted, 'loss/R_F': ratio,
+                    'train/lambda_force': weight, 'train/grad_norm': float(norm.item()),
+                    'train/learning_rate': lr, 'train/samples_per_second': seen / max(now-interval, 1e-9),
+                    'train/elapsed_seconds': now-start}
+                print(f'step={step}/{steps} flow={metrics["train/flow_loss"]:.6f} '
+                      f'force={metrics["train/force_loss"]:.6f} R_F={ratio:.6f} '
+                      f'grad={metrics["train/grad_norm"]:.4f}', flush=True)
+                if run is not None:
+                    run.log(metrics, step=step)
+                interval = time.perf_counter(); seen = 0
+            # Compare every step, not only periodic checkpoint steps.
+            score = float(flow.item()) if best_metric == 'flow_loss' else float(total.detach().item())
+            if math.isfinite(score) and score < best_score:
+                best_score, best_step = score, step
+                save_best_checkpoint(model, root, step, score, best_metric)
+                if run is not None:
+                    run.summary['best_step'] = best_step
+                    run.summary['best_score'] = best_score
+                    run.summary['best_metric'] = best_metric
             if step % checkpoint_every == 0 or step == steps:
                 save_checkpoint(model, root, step)
-
-        # ----------------------------------------------------
-        # Final checkpoint
-        # ----------------------------------------------------
-
-        save_last_checkpoint(model, root)
-
-        total_time = time.perf_counter() - training_start
-
-        print(
-            f"[Training] Completed {steps} steps "
-            f"in {total_time:.2f} seconds. "
-            f"Output: {root}",
-            flush=True,
-        )
-
-        if wandb_run is not None:
-            wandb_run.summary["completed_steps"] = steps
-            wandb_run.summary["training_seconds"] = total_time
-
+        last = root / 'checkpoints' / 'last' / 'pretrained_model'
+        last.mkdir(parents=True, exist_ok=True)
+        model.save(last)
+        if run is not None:
+            run.summary['completed_steps'] = steps
     finally:
-        if wandb_run is not None:
-            wandb_run.finish()
+        if run is not None:
+            run.finish()
 
 
-# ============================================================
-# Deterministic-noise evaluation
-# ============================================================
-
-# ============================================================
-# Deterministic-noise evaluation and visualization
-# ============================================================
-
-
-def evaluate(args: argparse.Namespace) -> None:
-    """Evaluate FlowPolicy and generate publication-ready figures.
-
-    Evaluation includes:
-      - Deterministic-noise action prediction
-      - Action prediction error
-      - Sampling uncertainty
-      - Joint-angle reconstruction
-      - Joint-angle reconstruction error
-      - Future F/T prediction for force-dreaming models
-
-    All figures are generated by evaluate_figures.py
-    and evaluation_plots.py.
-    """
-
-    from .evaluate_figures import (
-        evaluate_with_figures,
-    )
-
+def evaluate(args):
+    from .evaluate_figures import evaluate_with_figures
     evaluate_with_figures(args)
 
-# ============================================================
-# Command-line interface
-# ============================================================
 
-def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(
-        prog="flow_runner",
-        description=(
-            "FlowPolicy training and deterministic-noise evaluation."
-        ),
-    )
-
-    subparsers = parser.add_subparsers(
-        dest="command",
-        required=True,
-    )
-
-    # --------------------------------------------------------
-    # Train command
-    # --------------------------------------------------------
-
-    train_parser = subparsers.add_parser(
-        "train",
-        help="Train a FlowPolicy model.",
-    )
-
-    train_parser.add_argument(
-        "--config",
-        required=True,
-        help="Path to the training YAML configuration.",
-    )
-
-    train_parser.add_argument(
-        "--seed",
-        type=int,
-        default=0,
-        help="Random seed.",
-    )
-
-    train_parser.add_argument(
-        "--max-steps",
-        type=int,
-        default=None,
-        help="Override training.steps from YAML.",
-    )
-
-    train_parser.add_argument(
-        "--overwrite",
-        action="store_true",
-        help="Overwrite an existing seed output directory.",
-    )
-
-    train_parser.set_defaults(func=train)
-
-    # --------------------------------------------------------
-    # Evaluate command
-    # --------------------------------------------------------
-
-    evaluate_parser = subparsers.add_parser(
-        "evaluate",
-        help="Evaluate FlowPolicy checkpoints.",
-    )
-
-    evaluate_parser.add_argument(
-        "--config",
-        required=True,
-        help="Path to the evaluation YAML configuration.",
-    )
-
-    evaluate_parser.set_defaults(func=evaluate)
-
-    # --------------------------------------------------------
-    # Dispatch
-    # --------------------------------------------------------
-
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='flow_runner')
+    subs = parser.add_subparsers(dest='command', required=True)
+    training = subs.add_parser('train')
+    training.add_argument('--config', required=True)
+    training.add_argument('--seed', type=int, default=0)
+    training.add_argument('--max-steps', type=int)
+    training.add_argument('--lambda-force', type=float, default=None,
+                          help='Override training.lambda_force for force dreaming')
+    training.add_argument('--overwrite', action='store_true')
+    training.set_defaults(func=train)
+    evaluation = subs.add_parser('evaluate')
+    evaluation.add_argument('--config', required=True)
+    evaluation.set_defaults(func=evaluate)
     args = parser.parse_args(argv)
     args.func(args)
 
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

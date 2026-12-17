@@ -2,28 +2,42 @@ dataset:
   repo_id: local/ur5e_batting_ximea_train
   root: /workspace/datasets/lerobot/ur5e_batting_ximea_train
 
+  # Converted by act_pkg.dataset_converter: two RGB + two DIS flow images.
+  # if two original images      >> {enabled: false, method: none}
+  # If use optical flow images  >> {enabled: true, method: dis}
+  image_processing: {enabled: true, method: dis}
+
 policy:
-  # Three U-Net downsampling levels require a multiple of 2^3 = 8.
-  # 64 is the closest valid horizon above the previous ACT horizon of 60.
-  # from ball detection to hitting : 0.5 seconds, so adopt about 30.
-  horizon: 32 # should be multiples of (2^3)
-  n_obs_steps: 2
-  n_action_steps: 12 # action steps : 6/60 = 0.1 sec -> 12
-  num_inference_steps: 8 # should be varied 4,8,16 (the greater, the slower, but the higher qulality) 
+  horizon: 32 # effective horizon to predict. should be multiple of 2^3
+  n_obs_steps: 2 
+  n_action_steps: 8 # 0.133 seconds. actually executed number of action sequence
+  num_inference_steps: 8 # number of inference steps for sampling
   noise_scheduler_type: DDIM
   down_dims: [512, 1024, 2048]
-
+  shared_image_encoder: true # validation-only flag; not forwarded to LeRobot CLI
+  # It was a choice for simple over complicated, mostly for speed of development. : https://github.com/huggingface/lerobot/issues/483
+  # The LeRobot Diffusion implementation has historically used a shared RGB encoder across camera images. 
+  # This was explicitly discussed by LeRobot maintainers
+  
 training:
   device: cuda
   batch_size: 16
-  learning_rate: 0.00001
-  weight_decay: 0.0001
-  max_grad_norm: 15.0
-  steps: 10000
+  #learning_rate: 0.00001
+  #weight_decay: 0.0001
+  #max_grad_norm: 15.0
+  steps: 20000
   log_every_steps: 1000
-  checkpoint_every_steps: 5000
+  checkpoint_every_steps: 10000
+  
   wandb: true
+  #wandb_project: ur5e-baseline-diffusion
 
+  # for saving of best checkpoints
+  best_checkpoint:
+    enabled: true
+    metric: train_loss
+    selection_mode: min
+  
 output:
   directory: /workspace/outputs/diffusion/baseline
   job_name: ur5e_batting_diffusion

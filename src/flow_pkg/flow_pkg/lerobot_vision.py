@@ -7,10 +7,7 @@ class LeRobotVisionEncoder(nn.Module):
                  pretrained_backbone_weights='ResNet18_Weights.IMAGENET1K_V1',
                  use_group_norm=False, spatial_softmax_num_keypoints=32):
         super().__init__()
-        from lerobot.configs.types import (
-            FeatureType,
-            PolicyFeature,
-        )
+        from lerobot.configs import FeatureType, PolicyFeature
         from lerobot.policies.diffusion.configuration_diffusion import DiffusionConfig
         from lerobot.policies.diffusion.modeling_diffusion import DiffusionRgbEncoder
         height, width = map(int, image_size)

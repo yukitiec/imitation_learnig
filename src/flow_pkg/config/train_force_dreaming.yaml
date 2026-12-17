@@ -2,42 +2,76 @@ dataset:
   repo_id: local/ur5e_batting_force_train
   root: /workspace/datasets/lerobot/ur5e_batting_force_train
   fps: 60
+  # {false, none} : two raw images
+  # {true, dis}   : two raw images + two optical flow images.
+  image_processing:
+    enabled: true
+    method: dis
+
 policy:
-  architecture: lerobot_conditional_unet1d
-  normalization_mode: MIN_MAX
-  vision_backbone: resnet18
-  separate_rgb_encoders : true # different ResNet 18 encoders for each camera
-  image_size: [512, 512]
   state_dim: 12
   action_dim: 6
-  horizon: 32  # effective horizon : 32 = 0.53 sec. should be multiple of 2^3
+  horizon: 32 # effective horizon. ~ action chunk. should be multiple of 2^3
   n_obs_steps: 2
-  n_action_steps: 10 # 8 (0.133 sec) would be good. 0.166 sec executed actions.
+  n_action_steps: 8 # actually executed action sequences
   hidden_dim: 256
   image_dim: 128
-  ode_steps: 8 # 4, 8, 16
-  unet_down_dims: [512, 1024, 2048]
-  unet_kernel_size: 5
-  unet_groups: 8
-  time_embed_dim: 128
+  layers: 4
+  ode_steps: 8 # ODE steps : {4 (fast, low-quality), 8, 16 (slow, high-quality)}
   force_dreaming: true
-  force_hidden_dim: 256
-  force_action_detach: false
+  separate_rgb_encoders: false # separate encoder for different cameras.
+  shared_image_encoder: true 
+
+  normalization_mode: MIN_MAX # How to normalize action: MIN_MAX (recommended) or MEAN_STD
+  
 
 training:
-  seed : 0
   device: cuda
   batch_size: 16
   num_workers: 2
   steps: 20000
   lr: 0.0001
-  checkpoint_every_steps: 20000
-  lambda_force: 0.001 # smaller than 0.01 is better.
+  checkpoint_every_steps: 10000
+  lambda_force: 0.002
+  # select from (0.0005,0.001,0.002,0.003,0.004,0.005,0.006,0.007,0.008,0.009,0.01, 0.05, 0.1)
+  # 0.0005 : 	Very conservative auxiliary learning
+  # 0.001 : Recommended starting point
+  # 0.002 : Moderate alternative
+  # 0.005 : Higher-priority force learning
+  # 0.01  : 	Previously problematic
+  # Weight of auxiliary future F/T prediction loss.
+  # Force targets are standardized using training-set F/T statistics.
+  # Smaller values prioritize action imitation.
+  # Compare 0.0005, 0.001, 0.002 and 0.005.
+  # Weight of auxiliary future F/T prediction loss.
+  # Force targets are standardized using training-set F/T statistics.
+  # Smaller values prioritize action imitation.
+  # Compare 0.0005, 0.001, 0.002 and 0.005.
+  # Then calculate:
+  # $R_F=\frac{\lambda_F\mathcal L_{\mathrm{force}}}{\mathcal L_{\mathrm{diffusion}}+\epsilon}$
+  # This gives a useful initial diagnostic.
+  # Initially aim for:
+  # \boxed{R_F \lesssim 0.1}
+  # In other words, the weighted auxiliary loss should initially be no more than approximately 10% of the diffusion loss.
+  # R_F< 0.01	Very small auxiliary loss contribution
+  # R_F 0.01–0.05	Conservative contribution
+  # R_F 0.05–0.10	Moderate contribution
+  # R_F 0.10–0.30	Increasing influence worth monitoring
+  # R_F > 0.30	Investigate possible interference with action learning
+
+  # Recommended for force dreaming.
+  # flow_loss 
+  # because primary objective is reproducing the demonstrated robot trajectory. 
+  # The auxiliary force loss should not determine which action policy is selected.
+  best_metric: flow_loss
+
   # W&B configuration
   wandb: true
   wandb_project: ur5e_flow_force_dreaming_batting
   wandb_entity: null
   wandb_run_name: null
   wandb_mode: online
+  log_every_steps: 1000
+
 output:
   directory: /workspace/outputs/flow/force_dreaming

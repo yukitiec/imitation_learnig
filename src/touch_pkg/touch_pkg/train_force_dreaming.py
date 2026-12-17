@@ -1,5 +1,10 @@
-"""Step 8 ACT force dreaming with manifest-resolved augmented training episodes."""
+"""Force-dreaming ACT training with rolling ACT-loss best checkpoint selection.
+
+The primary ACT loss selects among complete numbered checkpoints. Auxiliary
+force loss remains part of optimization but not checkpoint ranking.
+"""
 from __future__ import annotations
+
 import argparse
 import json
 import math
@@ -7,16 +12,19 @@ import random
 import shutil
 from pathlib import Path
 from typing import Any, Literal
+
 import numpy as np
 import torch
 import yaml
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
+
+from .best_dreaming import BestDreamingCheckpoint
 from .force_dreaming_dataset import ForceDreamingDataset
 from .force_dreaming_model import ForceDreamingACT
 from .split_resolver import resolve, verify_lerobot_order
 
-_ALLOWED_LAMBDAS = (0.001, 0.01, 0.05, 0.1)
+_ALLOWED_LAMBDAS = (0.001,0.002,0.003,0.004,0.005,0.006,0.007,0.008,0.009, 0.01, 0.05, 0.1)
 Precision = Literal['fp32', 'bf16', 'fp16']
 
 
@@ -39,10 +47,16 @@ def require_mapping(document: dict[str, Any], key: str) -> dict[str, Any]:
 
 
 def positive_int(mapping: dict[str, Any], key: str, section: str) -> int:
-    value = int(mapping.get(key, 0))
-    if value < 1:
+    value = mapping.get(key)
+    if isinstance(value, bool):
         raise ValueError(f'{section}.{key} must be positive')
-    return value
+    try:
+        result = int(value)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f'{section}.{key} must be positive') from exc
+    if result < 1:
+        raise ValueError(f'{section}.{key} must be positive')
+    return result
 
 
 def positive_float(mapping: dict[str, Any], key: str, section: str) -> float:
@@ -107,12 +121,12 @@ def move_and_normalize_batch(batch: dict[str, Any], stats: dict[str, Any],
     state_std = stats_vector(stats, 'observation.state', 'std').clamp_min(1e-6).to(device)
     action_mean = stats_vector(stats, 'action', 'mean').to(device)
     action_std = stats_vector(stats, 'action', 'std').clamp_min(1e-6).to(device)
-    result['observation.state'] = (result['observation.state'].float()-state_mean)/state_std
-    result['action'] = (result['action'].float()-action_mean)/action_std
-    future_ft = (result.pop('future_ft').float()-state_mean[-6:])/state_std[-6:]
+    result['observation.state'] = (result['observation.state'].float() - state_mean) / state_std
+    result['action'] = (result['action'].float() - action_mean) / action_std
+    future_ft = (result.pop('future_ft').float() - state_mean[-6:]) / state_std[-6:]
     future_pad = result.pop('future_ft_is_pad').bool()
-    for name, value in [('observation.state', result['observation.state']),
-                        ('action', result['action']), ('future_ft', future_ft)]:
+    for name, value in (('observation.state', result['observation.state']),
+                        ('action', result['action']), ('future_ft', future_ft)):
         if not torch.isfinite(value).all():
             raise FloatingPointError(f'Non-finite normalized tensor: {name}')
     return result, future_ft, future_pad
@@ -162,12 +176,14 @@ def nonfinite_gradient_names(model: nn.Module) -> list[str]:
 def resolve_output(output_root: Any, lambda_force: float, seed: int) -> Path:
     root = Path(output_root).expanduser().resolve()
     output = root / f'lambda_{lambda_force:g}' / f'seed_{seed}'
-    if root not in output.parents or not output.name.startswith('seed_'):
+    if seed < 0 or root not in output.parents or output.name != f'seed_{seed}':
         raise ValueError(f'Unsafe output path: {output}')
     return output
 
 
 def prepare_output(output: Path, overwrite: bool, dry_run: bool) -> None:
+    if output.is_symlink():
+        raise ValueError(f'Refusing symlinked output: {output}')
     if not output.exists():
         if not dry_run:
             output.mkdir(parents=True, exist_ok=False)
@@ -177,8 +193,6 @@ def prepare_output(output: Path, overwrite: bool, dry_run: bool) -> None:
         return
     if not overwrite:
         raise FileExistsError(f'Output exists: {output}; pass --overwrite')
-    if output.is_symlink():
-        raise ValueError(f'Refusing to remove symlinked output: {output}')
     shutil.rmtree(output)
     output.mkdir(parents=True, exist_ok=False)
 
@@ -186,6 +200,7 @@ def prepare_output(output: Path, overwrite: bool, dry_run: bool) -> None:
 def save_checkpoint(output: Path, model: ForceDreamingACT,
                     optimizer: torch.optim.Optimizer, scaler: torch.amp.GradScaler,
                     step: int, metadata: dict[str, Any]) -> None:
+    """Save complete deployable ACT and force-head state before updating last."""
     checkpoint = output / 'checkpoints' / f'{step:06d}'
     checkpoint.mkdir(parents=True, exist_ok=False)
     model.act_policy.save_pretrained(checkpoint / 'pretrained_model')
@@ -193,7 +208,7 @@ def save_checkpoint(output: Path, model: ForceDreamingACT,
     torch.save(optimizer.state_dict(), checkpoint / 'optimizer.pt')
     torch.save(scaler.state_dict(), checkpoint / 'grad_scaler.pt')
     (checkpoint / 'force_dreaming.json').write_text(
-        json.dumps({'step': step, **metadata}, indent=2)+'\n', encoding='utf-8')
+        json.dumps({'step': step, **metadata}, indent=2) + '\n', encoding='utf-8')
     latest = output / 'checkpoints' / 'last'
     if latest.is_symlink() or latest.is_file():
         latest.unlink()
@@ -203,7 +218,7 @@ def save_checkpoint(output: Path, model: ForceDreamingACT,
 
 
 def resolve_training_episodes(config: dict[str, Any], converted_root: Path) -> list[str]:
-    """Validate augmented lineage, prepared NPZs and exact LeRobot episode order."""
+    """Validate augmented lineage, prepared NPZs and exact LeRobot order."""
     names = resolve(config, split='train', require_prepared=True)
     return verify_lerobot_order(names, converted_root)
 
@@ -215,7 +230,7 @@ def train(config_path: str, seed: int, max_steps: int | None,
     dataset_cfg = require_mapping(config, 'dataset')
     model_cfg = require_mapping(config, 'model')
     training_cfg = require_mapping(config, 'training')
-    steps = int(max_steps if max_steps is not None else positive_int(training_cfg, 'steps', 'training'))
+    steps = int(max_steps) if max_steps is not None else positive_int(training_cfg, 'steps', 'training')
     if steps < 1:
         raise ValueError('steps must be positive')
     lambda_force = resolve_lambda(model_cfg.get('lambda_force'), lambda_force_override)
@@ -224,13 +239,14 @@ def train(config_path: str, seed: int, max_steps: int | None,
         raise ValueError('model.force_dim must be 6')
     if bool(model_cfg.get('tactile_enabled', False)) or float(model_cfg.get('lambda_tactile', 0)) != 0:
         raise ValueError('Force-only Step 8 requires tactile_enabled=false and lambda_tactile=0')
+
     root = Path(dataset_cfg['root']).expanduser().resolve()
     prepared_root = Path(dataset_cfg['prepared_root']).expanduser().resolve()
     initial_policy = Path(model_cfg['initial_policy']).expanduser().resolve()
-    for required in (root/'meta'/'info.json', root/'meta'/'stats.json', initial_policy):
+    for required in (root / 'meta' / 'info.json', root / 'meta' / 'stats.json', initial_policy):
         if not required.exists():
             raise FileNotFoundError(required)
-    # Resolve BEFORE output deletion, even for --dry-run.
+    # Resolve augmented episodes before potentially deleting output directories.
     episode_names = resolve_training_episodes(config, root)
     device = torch.device(str(training_cfg.get('device', 'cuda')))
     if device.type == 'cuda' and not torch.cuda.is_available():
@@ -238,12 +254,27 @@ def train(config_path: str, seed: int, max_steps: int | None,
     precision = resolve_precision(training_cfg, precision_override, device)
     amp_enabled, amp_dtype = autocast_settings(precision, device)
     output = resolve_output(training_cfg['output_root'], lambda_force, seed)
+
+    # Best selection is based on rolling primary ACT loss, not total/force loss.
+    best_cfg = training_cfg.get('best_checkpoint', {})
+    if not isinstance(best_cfg, dict):
+        raise ValueError('training.best_checkpoint must be a mapping')
+    best_enabled = best_cfg.get('enabled', True)
+    if not isinstance(best_enabled, bool):
+        raise ValueError('training.best_checkpoint.enabled must be boolean')
+    if best_enabled and (best_cfg.get('metric', 'train_loss') != 'train_loss'
+                         or best_cfg.get('selection_mode', 'min') != 'min'):
+        raise ValueError('Best checkpoint supports metric=train_loss, selection_mode=min')
+    best_window = positive_int({'best_window_steps': training_cfg.get('best_window_steps', 100)},
+                               'best_window_steps', 'training')
     resolved = {'config': str(Path(config_path).expanduser().resolve()),
                 'dataset_root': str(root), 'prepared_root': str(prepared_root),
                 'initial_policy': str(initial_policy), 'lambda_force': lambda_force,
                 'horizon': horizon, 'steps': steps, 'seed': seed,
                 'output': str(output), 'device': str(device), 'precision': precision,
-                'episode_names': episode_names, 'episode_count': len(episode_names)}
+                'episode_names': episode_names, 'episode_count': len(episode_names),
+                'best_checkpoint': {'enabled': best_enabled, 'metric': 'rolling_train_act_loss',
+                                    'window_steps': best_window}}
     print(json.dumps(resolved, indent=2), flush=True)
     prepare_output(output, overwrite, dry_run)
     if dry_run:
@@ -272,9 +303,21 @@ def train(config_path: str, seed: int, max_steps: int | None,
     max_grad_norm = positive_float(training_cfg, 'max_grad_norm', 'training')
     log_every = positive_int(training_cfg, 'log_every_steps', 'training')
     checkpoint_every = positive_int(training_cfg, 'checkpoint_every_steps', 'training')
+    best_tracker = BestDreamingCheckpoint(output, window=best_window) if best_enabled else None
+
+    wandb_run = None
+    if bool(training_cfg.get('wandb', False)):
+        try:
+            import wandb
+        except ImportError as exc:
+            raise RuntimeError('training.wandb=true requires wandb installed') from exc
+        wandb_run = wandb.init(
+            project=str(training_cfg.get('wandb_project', 'ur5e-force-dreaming-act')),
+            name=f'lambda_{lambda_force:g}_seed_{seed}', dir=str(output),
+            config={**resolved, 'wandb': True})
     iterator = iter(loader)
     try:
-        for step in range(1, steps+1):
+        for step in range(1, steps + 1):
             try:
                 raw_batch = next(iterator)
             except StopIteration:
@@ -285,7 +328,7 @@ def train(config_path: str, seed: int, max_steps: int | None,
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
                 losses, _ = model(batch, future_ft, future_pad, lambda_force)
             if not all(bool(torch.isfinite(value).all()) for value in
-                       (losses.total, losses.act, losses.force)):
+                       (losses.total, losses.act, losses.force, losses.weighted_force, losses.R_F)):
                 raise FloatingPointError(f'Non-finite loss at step {step}')
             scaler.scale(losses.total).backward()
             scaler.unscale_(optimizer)
@@ -297,16 +340,39 @@ def train(config_path: str, seed: int, max_steps: int | None,
                 raise FloatingPointError(f'Non-finite gradient norm at step {step}')
             scaler.step(optimizer)
             scaler.update()
+
+            # Observe each step, but select only AFTER saving a full checkpoint.
+            if best_tracker is not None:
+                best_tracker.observe(float(losses.act.detach().item()))
             if step == 1 or step % log_every == 0:
                 print(f'step={step} total={losses.total.item():.6f} '
                       f'act={losses.act.item():.6f} force={losses.force.item():.6f} '
+                      f'weighted_force={losses.weighted_force.item():.6f} '
+                      f'R_F={losses.R_F.item():.6f} '
                       f'lambda_force={lambda_force:g} precision={precision} '
                       f'grad_norm={float(gradient_norm):.6f} '
                       f'valid_force_elements={losses.valid_force_elements}', flush=True)
+            if wandb_run is not None and (step == 1 or step % log_every == 0 or step == steps):
+                wandb_run.log({
+                    'loss/total': float(losses.total.detach().item()),
+                    'loss/act': float(losses.act.detach().item()),
+                    'loss/force': float(losses.force.detach().item()),
+                    'loss/weighted_force': float(losses.weighted_force.detach().item()),
+                    'loss/R_F': float(losses.R_F.detach().item()),
+                    'train/grad_norm': float(gradient_norm),
+                    'train/lambda_force': float(lambda_force),
+                    'train/valid_force_elements': losses.valid_force_elements,
+                }, step=step)
             if step % checkpoint_every == 0 or step == steps:
                 save_checkpoint(output, model, optimizer, scaler, step, resolved)
+                if best_tracker is not None and best_tracker.consider(step):
+                    if wandb_run is not None:
+                        wandb_run.summary['best_step'] = best_tracker.step
+                        wandb_run.summary['best_train_act_loss'] = best_tracker.best
     finally:
         model.close()
+        if wandb_run is not None:
+            wandb_run.finish()
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -321,6 +387,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     train(args.config, args.seed, args.max_steps, args.lambda_force,
           args.precision, args.overwrite, args.dry_run)
+
 
 if __name__ == '__main__':
     main()

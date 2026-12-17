@@ -11,13 +11,21 @@ class FlowDataset(Dataset):
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
         self.config = config
         self.fps = fps
+        self.image_mode = getattr(config, 'image_processing_method', 'none')
+        import json
+        features = json.loads((Path(root) / 'meta' / 'info.json').read_text())['features']
+        self.image_keys = ['observation.images.left', 'observation.images.right']
+        if self.image_mode == 'dis':
+            self.image_keys += ['observation.images.left_flow', 'observation.images.right_flow']
+        actual = {k for k in features if k.startswith('observation.images.')}
+        if actual != set(self.image_keys):
+            raise ValueError(f'Image feature mismatch: {actual} vs {self.image_keys}')
         self.base = LeRobotDataset(
             repo_id, root=Path(root),
             delta_timestamps={
                 'action': [i / fps for i in range(config.horizon)],
                 'observation.state': [i / fps for i in range(1-config.n_obs_steps, 1)],
-                'observation.images.left': [i / fps for i in range(1-config.n_obs_steps, 1)],
-                'observation.images.right': [i / fps for i in range(1-config.n_obs_steps, 1)],
+                **{k: [i / fps for i in range(1-config.n_obs_steps, 1)] for k in self.image_keys},
             },
         )
         self.future_state = None
@@ -45,9 +53,8 @@ class FlowDataset(Dataset):
         if left.ndim == 3:
             left = left.unsqueeze(0)
             right = right.unsqueeze(0)
-        if left.max() > 1.0:
-            left = left / 255.0
-            right = right / 255.0
+        if left.max() > 1.0: left = left / 255.0
+        if right.max() > 1.0: right = right / 255.0
         if state.shape != (self.config.n_obs_steps, self.config.state_dim):
             raise ValueError(f'Unexpected state {tuple(state.shape)}')
         if action.shape != (self.config.horizon, 6):
@@ -55,6 +62,16 @@ class FlowDataset(Dataset):
         # Future F/T targets require a separate prepared future-wrench dataset;
         # they cannot be derived from the *current* 12D observation.
         result = {'state': state, 'left': left, 'right': right, 'action': action}
+        if self.image_mode == 'dis':
+            for side in ('left', 'right'):
+                image = torch.as_tensor(row[f'observation.images.{side}_flow']).float()
+                if image.ndim == 3:
+                    image = image.unsqueeze(0)
+                if image.max() > 1.0:
+                    image = image / 255.0
+                if image.shape != (self.config.n_obs_steps, 3, *tuple(self.config.image_size)):
+                    raise ValueError(f'Invalid {side}_flow shape {tuple(image.shape)}')
+                result[f'{side}_flow'] = image
         if self.future_state is not None:
             future = torch.as_tensor(self.future_state[index]['observation.state']).float()
             if future.shape != (self.config.horizon, 12):

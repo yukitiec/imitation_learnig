@@ -98,6 +98,17 @@ do
   done
 done
 ```
+### Force-dreaming integration
+- Converted image-feature compatibility.
+- Pretrained policy image-feature compatibility.
+- Shared visual encoder structure.
+- Augmented training episode resolution.
+- Its auxiliary force head receives global conditioning from the Diffusion Policy model, which includes the visual and proprioceptive observations.
+- The force prediction target remains:
+$$
+\hat F_{t+1:t+H}
+$$
+- The optical-flow features contribute through the shared conditioning representation.
 
 ## Evaluation:
 - Fair comparison requires one of these protocols:

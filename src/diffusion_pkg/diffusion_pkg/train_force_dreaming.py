@@ -16,8 +16,9 @@ from torch.utils.data import DataLoader
 from .common import load_yaml, write_json
 from .force_dreaming_dataset import ForceDreamingDataset
 from .force_dreaming_model import ForceDreamingDiffusion
+from .image_features import validate_dataset_images, assert_shared_diffusion_encoder
 
-ALLOWED_FORCE_WEIGHTS = (0.01, 0.05, 0.1)
+ALLOWED_FORCE_WEIGHTS = (0.0005, 0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007, 0.008, 0.009, 0.01, 0.05, 0.1)
 
 
 def require_mapping(document: dict[str, Any], key: str) -> dict[str, Any]:
@@ -223,6 +224,8 @@ def train(
     initial_policy = resolve_pretrained_model(model_cfg["initial_policy"])
     if not (dataset_root / "meta" / "info.json").is_file():
         raise FileNotFoundError(dataset_root / "meta" / "info.json")
+    image_info = validate_dataset_images(dataset_root,
+        expected_mode=dataset_cfg.get("image_processing", {}).get("method") if dataset_cfg.get("image_processing", {}).get("enabled", False) else "none")
     output = resolve_output(training_cfg["output_root"], lambda_force, seed)
     prepare_output(output, overwrite, dry_run)
 
@@ -253,6 +256,9 @@ def train(
 
     policy = DiffusionPolicy.from_pretrained(initial_policy).to(device)
     policy.train()
+    assert_shared_diffusion_encoder(policy)
+    if set(policy.config.image_features) != set(image_info["image_features"]):
+        raise ValueError("Pretrained policy image keys differ from converted dataset")
     if int(policy.config.horizon) != horizon:
         raise ValueError(
             f"model.horizon={horizon} does not match checkpoint horizon="
@@ -282,7 +288,7 @@ def train(
         base,
         prepared_root,
         horizon,
-        episode_names(dataset_cfg["episode_ranges"]),
+        _resolve_episode_names(dataset_cfg, dataset_root),
     )
     workers = int(training_cfg.get("num_workers", 4))
     loader = DataLoader(
@@ -310,60 +316,120 @@ def train(
         training_cfg, "checkpoint_every_steps", "training"
     )
 
-    iterator = iter(loader)
-    for step in range(1, steps + 1):
+    # W&B is optional; no import, authentication or network operation when disabled.
+    wandb_run = None
+    if bool(training_cfg.get("wandb", False)):
         try:
-            raw_batch = next(iterator)
-        except StopIteration:
-            iterator = iter(loader)
-            raw_batch = next(iterator)
-
-        future_ft = raw_batch.pop("future_ft").to(device, non_blocking=True).float()
-        future_pad = raw_batch.pop("future_ft_is_pad").to(
-            device, non_blocking=True
-        ).bool()
-        batch = preprocessor(raw_batch)
-        batch = move_batch(batch, device)
-        future_ft = (future_ft - ft_mean) / ft_std
-        if not torch.isfinite(future_ft).all():
-            raise FloatingPointError(f"Non-finite normalized future F/T at step {step}")
-
-        optimizer.zero_grad(set_to_none=True)
-        loss, parts, _ = model(batch, future_ft, future_pad, lambda_force)
-        if not torch.isfinite(loss):
-            raise FloatingPointError(f"Non-finite total loss at step {step}")
-        loss.backward()
-        bad = nonfinite_gradient_names(model)
-        if bad:
-            raise FloatingPointError(
-                f"Non-finite gradients at step {step}; first parameters: {bad[:20]}"
-            )
-        gradient_norm = torch.nn.utils.clip_grad_norm_(
-            model.parameters(), max_grad_norm
+            import wandb
+        except ImportError as exc:
+            raise RuntimeError("training.wandb=true requires pip install wandb") from exc
+        wandb_run = wandb.init(
+            project=str(training_cfg.get("wandb_project", "ur5e-force-dreaming-diffusion")),
+            name=f"lambda_{lambda_force:g}_seed_{seed}",
+            dir=str(output),
+            config={**resolved, "wandb": True},
         )
-        if not torch.isfinite(gradient_norm):
-            raise FloatingPointError(f"Non-finite gradient norm at step {step}")
-        optimizer.step()
+    # A rolling training-loss average is more stable than a single minibatch.
+    # This is TRAINING-best, not validation-best.
+    best_score = float('inf')
+    best_step = None
+    loss_window = []
+    selection_window = positive_int(training_cfg, 'best_window_steps', 'training') if 'best_window_steps' in training_cfg else 100
+    iterator = iter(loader)
+    try:
+        for step in range(1, steps + 1):
+            try:
+                raw_batch = next(iterator)
+            except StopIteration:
+                iterator = iter(loader)
+                raw_batch = next(iterator)
 
-        if step == 1 or step % log_every == 0:
-            print(
-                f"step={step} total={loss.item():.6f} "
-                f"diffusion={parts['diffusion'].item():.6f} "
-                f"force={parts['force'].item():.6f} "
+            future_ft = raw_batch.pop("future_ft").to(device, non_blocking=True).float()
+            future_pad = raw_batch.pop("future_ft_is_pad").to(
+                device, non_blocking=True
+            ).bool()
+            batch = preprocessor(raw_batch)
+            batch = move_batch(batch, device)
+            future_ft = (future_ft - ft_mean) / ft_std
+            if not torch.isfinite(future_ft).all():
+                raise FloatingPointError(f"Non-finite normalized future F/T at step {step}")
+
+            optimizer.zero_grad(set_to_none=True)
+            loss, parts, _ = model(batch, future_ft, future_pad, lambda_force)
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"Non-finite total loss at step {step}")
+            loss.backward()
+            bad = nonfinite_gradient_names(model)
+            if bad:
+                raise FloatingPointError(
+                    f"Non-finite gradients at step {step}; first parameters: {bad[:20]}"
+                )
+            gradient_norm = torch.nn.utils.clip_grad_norm_(
+                model.parameters(), max_grad_norm
+            )
+            if not torch.isfinite(gradient_norm):
+                raise FloatingPointError(f"Non-finite gradient norm at step {step}")
+            optimizer.step()
+            loss_window.append(float(parts['diffusion'].item()))
+            if len(loss_window) > selection_window:
+                loss_window.pop(0)
+
+            if step == 1 or step % log_every == 0:
+                print(
+                    f"step={step} total={loss.item():.6f} "
+                    f"diffusion={parts['diffusion'].item():.6f} "
+                    f"force={parts['force'].item():.6f} "
+                    f"weighted_force={parts['weighted_force'].item():.6f} "
+                    f"R_F={parts['R_F'].item():.6f} "
                 f"grad_norm={float(gradient_norm):.6f}",
-                flush=True,
-            )
-        if step == steps or step % checkpoint_every == 0:
-            checkpoint = save_checkpoint(
-                output=output,
-                step=step,
-                model=model,
-                optimizer=optimizer,
-                preprocessor=preprocessor,
-                postprocessor=postprocessor,
-                metadata=resolved,
-            )
-            print(f"Saved checkpoint: {checkpoint}", flush=True)
+                    flush=True,
+                )
+            if wandb_run is not None and (step == 1 or step % log_every == 0 or step == steps):
+                wandb_run.log({
+                    "loss/total": float(loss.detach().item()),
+                    "loss/diffusion": float(parts["diffusion"].item()),
+                    "loss/force": float(parts["force"].item()),
+                    "loss/weighted_force": float(parts["weighted_force"].item()),
+                    "loss/R_F": float(parts["R_F"].item()),
+                    "train/grad_norm": float(gradient_norm),
+                    "train/lambda_force": lambda_force,
+                }, step=step)
+            if step == steps or step % checkpoint_every == 0:
+                checkpoint = save_checkpoint(
+                    output=output,
+                    step=step,
+                    model=model,
+                    optimizer=optimizer,
+                    preprocessor=preprocessor,
+                    postprocessor=postprocessor,
+                    metadata=resolved,
+                )
+                print(f"Saved checkpoint: {checkpoint}", flush=True)
+                # Select among saved checkpoints using a rolling mean of the
+                # primary action loss. Force loss must not determine action-best.
+                score = float(np.mean(loss_window))
+                if math.isfinite(score) and score < best_score:
+                    best_score, best_step = score, step
+                    best_dir = output / 'checkpoints' / 'best'
+                    # Point to the immutable numbered checkpoint; avoid
+                    # duplicating large diffusion model weights.
+                    if best_dir.is_symlink() or best_dir.is_file():
+                        best_dir.unlink()
+                    elif best_dir.exists():
+                        shutil.rmtree(best_dir)
+                    best_dir.symlink_to(checkpoint.name, target_is_directory=True)
+                    write_json(output / 'checkpoints' / 'best_metric.json', {
+                        'metric': 'rolling_train_diffusion_loss',
+                        'score': best_score, 'step': best_step,
+                        'window_steps': selection_window,
+                        'selection_source': 'training',
+                    })
+                    if wandb_run is not None:
+                        wandb_run.summary['best_step'] = best_step
+                        wandb_run.summary['best_diffusion_loss'] = best_score
+    finally:
+        if wandb_run is not None:
+            wandb_run.finish()
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -383,6 +449,17 @@ def main(argv: list[str] | None = None) -> None:
         args.overwrite,
         args.dry_run,
     )
+
+
+
+
+def _resolve_episode_names(dataset_cfg, dataset_root):
+    """Use Touch split manifest if configured; otherwise legacy ranges."""
+    if dataset_cfg.get("split_config"):
+        from touch_pkg.split_resolver import resolve, verify_lerobot_order
+        names = resolve({"dataset": dataset_cfg}, split="train", require_prepared=True)
+        return verify_lerobot_order(names, dataset_root)
+    return episode_names(dataset_cfg["episode_ranges"])
 
 
 if __name__ == "__main__":

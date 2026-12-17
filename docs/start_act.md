@@ -2,9 +2,23 @@
 - **convet**
 ```bash
 python3 scripts/launch.py training --keep
+
+# convert all the data
 act_runner convert \
   --config /workspace/src/act_pkg/config/dataset.yaml \
   --split all
+  
+# convert training data
+act_runner convert \
+  --config /workspace/src/act_pkg/config/dataset.yaml \
+  --split train
+
+#convert only validation
+python3 scripts/launch.py training -- \
+  act_runner convert \
+  --config \
+  /workspace/src/act_pkg/config/dataset.yaml \
+  --split validation
 ```
 - **training**
 ```bash

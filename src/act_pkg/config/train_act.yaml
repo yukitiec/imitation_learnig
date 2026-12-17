@@ -2,24 +2,33 @@ dataset:
   repo_id: local/ur5e_batting_ximea
   root: /workspace/datasets/lerobot/ur5e_batting_ximea
   fps: 60
+  
 policy:
   type: act
   observation_horizon: 1
   # chunksize, horizon describes how far the policy predicts into the future.
   # n_action_steps describes how many predicted actions are actually executed before switching to another prediction.
   # This is conceptually similar to receding-horizon model predictive control.
-  chunk_size: 30 # 0.5 s for dynamic task.
+  chunk_size: 32 # 0.5 s for dynamic task.
   execution_horizon: 8 # execute 0.133-sec action
+
 training:
   batch_size: 16
-  steps: 10000
+  steps: 20000
   log_every_steps: 1000
-  checkpoint_every_steps: 5000 # checkpoints are so heavy.
+  checkpoint_every_steps: 10000 # checkpoints are so heavy.
   seed: 0
   device: cuda
   # BF16 useful for deep learning, where avoiding numerical overflow is important.
   precision: bf16 
   wandb: true # Wandb log registration 
+
+  # for saving of best checkpoints
+  best_checkpoint:
+    enabled: true
+    metric: train_loss
+    selection_mode: min
+    
 output:
   directory: /workspace/outputs/act/batting_v1
   job_name: ur5e_batting_act
