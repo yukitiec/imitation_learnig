@@ -62,7 +62,7 @@ def run(root, config_path, output, method_override=None, show=False, max_frames=
                   else [BGSProcessor(bgs_cfg),BGSProcessor(bgs_cfg)] if method=='bgs' else [])
     histories = [deque(maxlen=lag+1),deque(maxlen=lag+1)]
     output=Path(output);output.parent.mkdir(parents=True,exist_ok=True)
-    writer=cv2.VideoWriter(str(output),cv2.VideoWriter_fourcc(*'mp4v'),20,(width*2,height*2))
+    writer=cv2.VideoWriter(str(output),cv2.VideoWriter_fourcc(*'mp4v'),fps,(width*2,height*2))
     if not writer.isOpened():
         raise RuntimeError(f'Cannot create {output}')
     count=min(len(left),len(right),max_frames if max_frames is not None else len(left))

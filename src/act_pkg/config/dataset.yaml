@@ -11,17 +11,36 @@ dataset:
   use_ee_pose: false
   use_ee_twist: false
   use_ft: false
-  action_lowpass_hz: 20.0
+
+  # Keep measured UR joint angles as proprioceptive observations.
+  observation_source: q_robot
+  
+  # Choose q_gello_velocity (leader intent) or q_robot_velocity (executed motion).
+  # Both are derivatives of joint POSITIONS using synchronized CSV timestamps.
+  # This is NOT a GELLO position command and must not be sent to a position controller.
+  # test command (visualize which is better.)
+  # Launch docker : cd ~/imitation_ws && python3 scripts/launch.py runtime --name imitation_runtime_touch_build --keep
+  # python3 -m act_pkg.compare_gello_robot --csv /workspace/datasets/raw/episode_000002/data.csv --output-dir /workspace/outputs/gello_robot_comparison --lowpass-hz 20.0
+  action_source: q_gello_velocity
+  
+  # Preserve relatively fast human motion.
+  # Fourth-order Butterworth, zero-phase filtering.
+  action_lowpass_hz: 5.0 # 1.0 Hz: 159 ms, 2.0 Hz : 80 ms, 5.0 Hz : 32 ms.  
+  # to Preserves faster intended motion. 
+  # Most voluntary human movements operate at ~0.5 to 5 Hz for whole-body or limb cycles : https://ieeexplore.ieee.org/document/6290939, https://arxiv.org/html/2511.06796v1 
+  # Per-joint velocity clipping in rad/s; use validated operational limits, not just motor specs.
+  
   action_abs_limits: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
   splits:
     train:
-      ranges: [[2, 8]]
+      ranges: [[1, 100]]
       output_root: /workspace/datasets/lerobot/ur5e_batting_ximea_train
       repo_id: local/ur5e_batting_ximea_train
     validation:
-      ranges: [[9, 9]]
+      ranges: [[101, 124]]
       output_root: /workspace/datasets/lerobot/ur5e_batting_ximea_validation
       repo_id: local/ur5e_batting_ximea_validation
+      
   augment:
     enabled: true
     augmentation_factor: 1.5
@@ -31,23 +50,23 @@ dataset:
     brightness:
       enabled: true
       min_factor: 0.8
-      max_factor: 1.2
+      max_factor: 1.25
     rotation:
       enabled: true
-      max_degrees: 2.0
+      max_degrees: 2.5
 
-  # Image operation experiment. Disabled by default for existing ACT/DP/FM datasets.
-  # Test: python3 -m act_pkg.test_img_process --root /workspace/datasets/raw/episode_000002/images --config /workspace/src/act_pkg/config/dataset.yaml --method dis
-  image_processing: 
-    enabled: false  # Do not change model inputs until training and inference are updated.
-    method: dis      # none | dis (first choice) | bgs (second choice : strobo-like image)
+  # ACT uses the standard LeRobot shared RGB backbone for all four image keys.
+  # No custom architecture fork; feature tokens remain separate by camera key.
+  image_processing:
+    enabled: true       # false means original two RGB cameras only
+    method: dis         # none | dis
     dis:
       enabled: true
-      baseline_frames: 3 # 1: too noisy, 3~6 : moderate, 12: large deformation and delay. 
-      # forward&backward optical flow -> can estimate the trajectory.. 
-      # 0.05 s at 60 fps
-      preset: ULTRAFAST    # ULTRAFAST (57 fps) | FAST (50 fps) | MEDIUM (34 fps)
-      max_visual_motion_px: 20.0
+      baseline_frames: 3  # 0.05 s at 60 Hz
+      preset: ULTRAFAST
+      max_visual_motion_px: 40.0 # 10.0 < 20.0=30.0 = 40.0
+
+    # valid only at test_img_process.py
     bgs: # a bit noisy.
       enabled: false
       baseline_frames: 30  # 0.5 s at 60 fps

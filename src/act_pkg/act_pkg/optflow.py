@@ -11,7 +11,7 @@ import numpy as np
 @dataclass(frozen=True)
 class DISConfig:
     enabled: bool = False
-    baseline_frames: int = 6
+    baseline_frames: int = 3
     preset: str = 'MEDIUM'
     max_visual_motion_px: float = 20.0
 
@@ -45,3 +45,19 @@ class DISProcessor:
         hsv[...,1] = 255
         hsv[...,2] = np.clip(magnitude / self.config.max_visual_motion_px * 255, 0, 255).astype(np.uint8)
         return cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+
+
+def resolve_image_processing(dataset_config):
+    """Single config contract for converter, evaluation and ROS runtime."""
+    mapping = dataset_config.get('image_processing', {})
+    method = str(mapping.get('method', 'none')).lower()
+    if not mapping.get('enabled', False):
+        method = 'none'
+    if method not in ('none', 'dis'):
+        raise ValueError('ACT model input supports image_processing.method none or dis')
+    config = DISConfig.from_mapping(mapping.get('dis', {}))
+    return method, config
+
+
+def flow_feature_names():
+    return ('observation.images.left_flow', 'observation.images.right_flow')

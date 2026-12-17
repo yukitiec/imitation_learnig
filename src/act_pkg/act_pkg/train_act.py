@@ -10,6 +10,7 @@ from typing import Any
 import torch
 
 from .common import load_yaml, write_json
+from .optflow import resolve_image_processing
 
 SUPPORTED_PRECISIONS = {"fp32", "fp16", "bf16"}
 
@@ -81,6 +82,17 @@ def load_resolved_configuration(
         raise ValueError("policy.type must be 'act'")
 
     repo_id, dataset_root = resolve_training_dataset(dataset_config)
+    mode, _ = resolve_image_processing(dataset_config)
+    info_path = dataset_root / "meta" / "info.json"
+    import json
+    metadata = json.loads(info_path.read_text())
+    features = metadata.get("features", {})
+    expected = {"observation.images.left", "observation.images.right"}
+    if mode == "dis":
+        expected |= {"observation.images.left_flow", "observation.images.right_flow"}
+    if not expected.issubset(features) or (mode == "none" and
+        any(k.endswith("_flow") for k in features)):
+        raise ValueError("Converted LeRobot image features do not match dataset.yaml image_processing")
     seed = int(training_config.get("seed", 0) if seed_override is None else seed_override)
     if seed < 0:
         raise ValueError("seed must be non-negative")

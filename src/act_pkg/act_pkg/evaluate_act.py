@@ -395,9 +395,16 @@ def evaluate(config_path: str) -> None:
     if not checkpoint_paths:
         raise ValueError("evaluation.checkpoints must not be empty")
 
+    from .optflow import resolve_image_processing
+    image_method, _ = resolve_image_processing(load_yaml(dataset_config["source"])["dataset"])
+    expected = {"observation.images.left", "observation.images.right"}
+    if image_method == "dis":
+        expected |= {"observation.images.left_flow", "observation.images.right_flow"}
     policies = []
     for checkpoint in checkpoint_paths:
         policy = ACTPolicy.from_pretrained(checkpoint)
+        if set(policy.config.image_features) != expected:
+            raise ValueError("Checkpoint image features do not match evaluation dataset mode")
         policy.eval().to(device)
         policies.append(policy)
 

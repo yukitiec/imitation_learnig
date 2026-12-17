@@ -12,6 +12,7 @@ from PIL import Image
 
 from .step7_config import load_yaml
 from .split_resolver import resolve
+from act_pkg.optflow import DISProcessor, DISConfig
 
 REQUIRED_KEYS = (
     "observation_state",
@@ -107,7 +108,7 @@ def load_prepared(prepared_root: Path, episode_name: str) -> dict[str, np.ndarra
     return result
 
 
-def create_dataset(repo_id: str, root: Path, fps: int):
+def create_dataset(repo_id: str, root: Path, fps: int, use_dis: bool = False):
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
     features = {
@@ -147,6 +148,10 @@ def create_dataset(repo_id: str, root: Path, fps: int):
             "names": {"motors": [f"qdot_{index}" for index in range(6)]},
         },
     }
+    if use_dis:
+        for name in ('observation.images.left_flow', 'observation.images.right_flow'):
+            features[name] = {'dtype': 'image', 'shape': (3, 512, 512),
+                              'names': ['channels', 'height', 'width']}
     return LeRobotDataset.create(
         repo_id=repo_id,
         fps=fps,
@@ -170,13 +175,18 @@ def convert_split(config: dict[str, Any], split_name: str, overwrite: bool) -> d
     if image_size != (512, 512):
         raise ValueError("This converter currently requires image_size: [512, 512]")
 
+    image_cfg = dataset_config.get('image_processing', {})
+    mode = image_cfg.get('method', 'none') if image_cfg.get('enabled', False) else 'none'
+    if mode not in ('none', 'dis'):
+        raise ValueError('Touch image_processing.method must be none or dis')
+    dis_cfg = DISConfig.from_mapping(image_cfg.get('dis', {})) if mode == 'dis' else None
     episodes = [raw_root / name for name in resolve(config, split=split_name, require_prepared=True)]
     if output_root.exists():
         if not overwrite:
             raise FileExistsError(f"Output exists: {output_root}; pass --overwrite")
         shutil.rmtree(output_root)
 
-    dataset = create_dataset(repo_id, output_root, fps)
+    dataset = create_dataset(repo_id, output_root, fps, use_dis=mode == "dis")
     converted = []
     for episode_dir in episodes:
         rows = read_csv_rows(episode_dir)
@@ -193,26 +203,37 @@ def convert_split(config: dict[str, Any], split_name: str, overwrite: bool) -> d
         if len(row_indices) != len(prepared["observation_state"]):
             raise ValueError(f"{episode_dir}: source_row_indices length mismatch")
 
+        # Compute optical flow on the full raw timeline before selecting prepared rows.
+        # This preserves t-3 reference frames even when force preparation filters rows.
+        flow_left = flow_right = None
+        if mode == 'dis':
+            engines = (DISProcessor(dis_cfg), DISProcessor(dis_cfg))
+            raw_left = [np.asarray(image_from_row(episode_dir, row, 'image1_path').resize(image_size), dtype=np.uint8) for row in rows]
+            raw_right = [np.asarray(image_from_row(episode_dir, row, 'image2_path').resize(image_size), dtype=np.uint8) for row in rows]
+            lag = dis_cfg.baseline_frames
+            flow_left = [engines[0].process(raw_left[max(0, i-lag)], raw_left[i]) for i in range(len(rows))]
+            flow_right = [engines[1].process(raw_right[max(0, i-lag)], raw_right[i]) for i in range(len(rows))]
         for prepared_index, csv_index in enumerate(row_indices):
             row = rows[int(csv_index)]
             left = image_from_row(episode_dir, row, "image1_path").resize(image_size)
             right = image_from_row(episode_dir, row, "image2_path").resize(image_size)
-            dataset.add_frame(
-                {
+            frame = {
                     "observation.images.left": left,
                     "observation.images.right": right,
                     "observation.state": prepared["observation_state"][prepared_index].astype(np.float32),
                     "observation.q_robot": prepared["observation_q_robot"][prepared_index].astype(np.float32),
                     "observation.ft": prepared["observation_ft"][prepared_index].astype(np.float32),
                     "action": prepared["action"][prepared_index].astype(np.float32),
-                },
-                task="ur5e batting with force conditioning",
-            )
+                }
+            if mode == 'dis':
+                frame['observation.images.left_flow'] = Image.fromarray(flow_left[int(csv_index)])
+                frame['observation.images.right_flow'] = Image.fromarray(flow_right[int(csv_index)])
+            dataset.add_frame(frame, task="ur5e batting with force conditioning")
         dataset.save_episode()
         converted.append({"episode": episode_dir.name, "frames": len(row_indices)})
         print(f"[{split_name}] adding {episode_dir.name} ({len(row_indices)} frames)", flush=True)
 
-    report = {"split": split_name, "repo_id": repo_id, "root": str(output_root), "episodes": converted}
+    report = {"split": split_name, "repo_id": repo_id, "root": str(output_root), "episodes": converted, "image_processing": image_cfg}
     (output_root / "conversion_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report
 

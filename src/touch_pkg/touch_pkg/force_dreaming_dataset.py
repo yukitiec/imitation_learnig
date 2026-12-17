@@ -31,6 +31,9 @@ class ForceDreamingDataset(Dataset):
         from .split_resolver import verify_lerobot_order
         verify_lerobot_order(episode_names, root)
         self.force_sequences: list[torch.Tensor] = []
+        self.image_features = set(json.loads((Path(root) / 'meta' / 'info.json').read_text())['features'])
+        # No custom image encoder is created here. ACT processes the four keys
+        # with its standard shared visual backbone.
         prepared = Path(prepared_root)
         for name in episode_names:
             path = prepared / f"{name}.npz"

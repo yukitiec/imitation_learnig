@@ -11,7 +11,7 @@ dataset:
   include_augmented_training: true
 
   fps: 60
-  episode_ranges: [[2, 8]]
+  episode_ranges: [[1, 100]]
 
 model:
   # Start from the successfully trained Step 7 force-conditioned ACT policy.

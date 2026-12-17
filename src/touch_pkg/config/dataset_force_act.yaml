@@ -4,16 +4,23 @@ dataset:
   fps: 60
   image_size: [512, 512]
   summary: /workspace/datasets/lerobot/force_conversion_summary.json
-
-  # Automatically include ACT-generated training augmentations.
   include_augmented_training: true
-
+  # Shared ACT DIS processor. none = two RGB; dis = two RGB plus two flow RGB.
+  # ACT uses a shared visual backbone, not four independently trained CNNs.
+  image_processing:
+    enabled: true
+    method: dis
+    dis:
+      enabled: true
+      baseline_frames: 3  # 50 ms at 60 Hz
+      preset: ULTRAFAST
+      max_visual_motion_px: 20.0
   splits:
     train:
       repo_id: local/ur5e_batting_force_train
       output_root: /workspace/datasets/lerobot/ur5e_batting_force_train
-      ranges: [[2, 8]]
+      ranges: [[1, 100]]
     validation:
       repo_id: local/ur5e_batting_force_validation
       output_root: /workspace/datasets/lerobot/ur5e_batting_force_validation
-      ranges: [[9, 9]]
+      ranges: [[101, 124]]

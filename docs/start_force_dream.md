@@ -430,8 +430,7 @@ python3 scripts/launch.py training -- \
 To open an interactive training shell:
 
 ```bash
-cd ~/imitation_ws
-python3 scripts/launch.py training \
+cd ~/imitation_ws && python3 scripts/launch.py training \
   --name imitation_training_touch \
   --keep
 ```

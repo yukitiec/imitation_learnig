@@ -50,7 +50,7 @@ CUDA 11.8 wheels
 
 
 # Workspace Architecture
-```
+```text
 ~/imitation_ws/
 ├── src/
 │   ├── ur_pkg/

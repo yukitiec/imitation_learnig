@@ -1,10 +1,10 @@
 ## Start ACT training
 - **convet**
 ```bash
-python3 scripts/launch.py training -- \
-  act_runner convert \
-  --config \
-  /workspace/src/act_pkg/config/dataset.yaml
+python3 scripts/launch.py training --keep
+act_runner convert \
+  --config /workspace/src/act_pkg/config/dataset.yaml \
+  --split all
 ```
 - **training**
 ```bash

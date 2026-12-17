@@ -5,6 +5,7 @@ import csv
 import hashlib
 import inspect
 import shutil
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -19,8 +20,13 @@ from .common import (
     lowpass_zero_phase,
     write_json,
 )
+from .optflow import (
+    DISConfig,
+    DISProcessor,
+    resolve_image_processing,
+    flow_feature_names,
+)
 from .splits import select_episode_directories, validate_disjoint_splits
-from .augmentation import materialize_training_augmentations
 
 DOF = 6
 DEFAULT_IMAGE_SIZE = (512, 512)
@@ -63,6 +69,11 @@ def file_sha256(path: Path) -> str:
 
 def required_columns(dataset_config: dict[str, Any]) -> set[str]:
     columns = set(BASE_REQUIRED_COLUMNS)
+    source = dataset_config.get("action_source", "q_gello_velocity")
+    if source not in ("q_gello_velocity", "q_robot_velocity"):
+        raise ValueError("dataset.action_source must be q_gello_velocity or q_robot_velocity")
+    if source == "q_gello_velocity":
+        columns.update(f"q_gello_{joint}" for joint in range(DOF))
     for flag, group in OPTIONAL_COLUMN_GROUPS.items():
         if bool(dataset_config.get(flag, False)):
             columns.update(group)
@@ -160,6 +171,7 @@ def build_features(
     use_pose: bool,
     use_twist: bool,
     use_ft: bool,
+    use_dis: bool = False,
 ) -> dict[str, Any]:
     features: dict[str, Any] = {
         "observation.state": {
@@ -203,6 +215,10 @@ def build_features(
             "names": {"axes": ["fx", "fy", "fz", "tx", "ty", "tz"]},
         }
 
+    if use_dis:
+        for name in flow_feature_names():
+            features[name] = {"dtype": "image", "shape": (height, width, 3),
+                              "names": ["height", "width", "channels"]}
     return features
 
 
@@ -267,7 +283,22 @@ def prepare_episode(
     rows, times, states = read_episode(episode, dataset_config)
     intervals = np.diff(times)
     measured_fps = float(1.0 / np.median(intervals))
-    raw_actions = finite_difference(states, times)
+    action_source = dataset_config.get("action_source", "q_gello_velocity")
+    if action_source == "q_gello_velocity":
+        # The state remains measured q_robot. Only the supervision trajectory
+        # changes to the synchronized leader joint-position derivatives.
+        leader = np.asarray([
+            [finite_float(row, f"q_gello_{j}", episode, i) for j in range(DOF)]
+            for i, row in enumerate(rows)
+        ], dtype=np.float64)
+        action_positions = leader
+    elif action_source == "q_robot_velocity":
+        action_positions = states
+    else:
+        raise ValueError(f"Unsupported action_source: {action_source}")
+    # Existing common.finite_difference may handle wrapping. Preserve its
+    # semantics and the same filtering for either label source.
+    raw_actions = finite_difference(action_positions, times)
     filtered_actions = lowpass_zero_phase(
         raw_actions,
         float(dataset_config["action_lowpass_hz"]),
@@ -277,6 +308,10 @@ def prepare_episode(
 
     report = {
         "name": episode.name,
+        "observation_source": "q_robot",
+        "action_source": action_source,
+        "action_units": "rad/s",
+        "action_label_semantics": "derivative of synchronized leader/robot positions, not a position target",
         "frames": len(rows),
         "measured_fps": measured_fps,
         "maximum_gap_sec": float(np.max(intervals)),
@@ -324,6 +359,10 @@ def add_episode(
 ) -> None:
     task = str(dataset_config.get("task", DEFAULT_TASK))
 
+    method, dis_config = resolve_image_processing(dataset_config)
+    processors = [DISProcessor(dis_config), DISProcessor(dis_config)] if method == 'dis' else []
+    # Load the actual frame at t-3, not the last inference event. Never cross episodes.
+    history = [deque(maxlen=dis_config.baseline_frames + 1) for _ in range(2)]
     try:
         for row, state, action in zip(
             prepared.rows,
@@ -343,6 +382,14 @@ def add_episode(
                 "task": task,
             }
 
+            if method == "dis":
+                for camera, (key, flow_key) in enumerate(zip(
+                    ("observation.images.left", "observation.images.right"),
+                    flow_feature_names(), strict=True)):
+                    rgb = frame[key]
+                    history[camera].append(rgb)
+                    baseline_index = max(0, len(history[camera]) - 1 - dis_config.baseline_frames)
+                    frame[flow_key] = processors[camera].process(history[camera][baseline_index], rgb)
             if dataset_config.get("use_ee_pose", False):
                 frame["observation.ee_pose"] = vector(
                     row, OPTIONAL_COLUMN_GROUPS["use_ee_pose"]
@@ -406,6 +453,7 @@ def convert_split(
             "dataset.action_abs_limits must contain six finite positive values"
         )
 
+    method, _ = resolve_image_processing(dataset_config)
     prepared = [
         prepare_episode(episode, dataset_config, limits) for episode in episodes
     ]
@@ -419,6 +467,7 @@ def convert_split(
             bool(dataset_config.get("use_ee_pose", False)),
             bool(dataset_config.get("use_ee_twist", False)),
             bool(dataset_config.get("use_ft", False)),
+            use_dis=(method == "dis"),
         ),
         bool(dataset_config.get("use_videos", True)),
     )
@@ -439,13 +488,14 @@ def convert_split(
         "repo_id": split_config["repo_id"],
         "output_root": str(output_root),
         "episode_ranges": split_config["ranges"],
-        "source_action": (
-            "wrapped finite difference of q_robot using actual elapsed times"
-        ),
+        "source_action": dataset_config.get("action_source", "q_gello_velocity"),
+        "observation_source": "q_robot",
+        "action_units": "rad/s",
         "action_lowpass_hz": float(dataset_config["action_lowpass_hz"]),
         "action_abs_limits": limits.tolist(),
         "image_size": [height, width],
         "use_videos": bool(dataset_config.get("use_videos", True)),
+        "image_processing": dataset_config.get("image_processing", {"method": "none"}),
         "episodes": [episode.report for episode in prepared],
     }
     write_json(output_root / "conversion_report.json", report)
@@ -462,15 +512,6 @@ def convert(config_path: str, requested_split: str = "all") -> None:
     if not isinstance(splits, dict) or not splits:
         raise ValueError("dataset.splits must define train and validation splits")
     validate_disjoint_splits(splits)
-
-    # Generate training-only raw copies before LeRobot conversion. The YAML's
-    # original ranges remain unchanged; derived ranges are appended in memory.
-    if requested_split in ("all", "train"):
-        new_indices = materialize_training_augmentations(dataset_config)
-        if new_indices:
-            # Augmented indices are contiguous and reserved by augmentation.py.
-            splits["train"]["ranges"].append([new_indices[0], new_indices[-1]])
-            validate_disjoint_splits(splits)
 
     selected_names = list(splits) if requested_split == "all" else [requested_split]
     unknown = [name for name in selected_names if name not in splits]
