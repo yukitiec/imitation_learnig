@@ -64,6 +64,7 @@ training:
   # because primary objective is reproducing the demonstrated robot trajectory. 
   # The auxiliary force loss should not determine which action policy is selected.
   best_metric: flow_loss
+  best_window_steps: 100
 
   # W&B configuration
   wandb: true

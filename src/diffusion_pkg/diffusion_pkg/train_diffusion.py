@@ -177,21 +177,65 @@ def prepare_output(path: Path, *, overwrite: bool, dry_run: bool) -> None:
     shutil.rmtree(path)
 
 
-def run_and_capture_training(command: list[str], output_dir: Path) -> Path:
-    """Stream the child process to the terminal and a UTF-8 text log."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    log_path = output_dir / "lerobot_training.log"
-    with log_path.open("w", encoding="utf-8") as logfile:
-        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, encoding="utf-8", errors="replace", bufsize=1) as process:
+def run_and_capture_training(
+    command: list[str],
+    output_dir: Path,
+) -> Path:
+    """
+    Stream LeRobot training output to the terminal and a UTF-8 log.
+
+    LeRobot must create its own output directory when resume=False.
+    Therefore, store the temporary log in the parent directory.
+    """
+
+    output_dir.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    temporary_log = output_dir.parent / (
+        f"{output_dir.name}_lerobot_training.log"
+    )
+
+    with temporary_log.open("w", encoding="utf-8") as logfile:
+        with subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        ) as process:
+
             assert process.stdout is not None
+
             for line in process.stdout:
                 print(line, end="", flush=True)
                 logfile.write(line)
+
             code = process.wait()
+
     if code != 0:
-        raise RuntimeError(f"lerobot-train failed with exit code {code}; see {log_path}")
-    return log_path
+        raise RuntimeError(
+            f"lerobot-train failed with exit code {code}; "
+            f"see {temporary_log}"
+        )
+
+    if not output_dir.is_dir():
+        raise RuntimeError(
+            "LeRobot training completed without creating "
+            f"the output directory: {output_dir}"
+        )
+
+    final_log = output_dir / "lerobot_training.log"
+
+    shutil.move(
+        str(temporary_log),
+        str(final_log),
+    )
+
+    return final_log
 
 
 def parse_training_losses(log_path: Path) -> dict[int, float]:

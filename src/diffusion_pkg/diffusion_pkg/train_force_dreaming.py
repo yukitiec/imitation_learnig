@@ -116,21 +116,42 @@ def resolve_output(output_root: Any, lambda_force: float, seed: int) -> Path:
     return output
 
 
-def prepare_output(output: Path, overwrite: bool, dry_run: bool) -> None:
+def prepare_output(
+    output: Path,
+    overwrite: bool,
+    dry_run: bool,
+) -> None:
+
+    if output.is_symlink():
+        raise ValueError(
+            f"Refusing symlinked output: {output}"
+        )
+
     if not output.exists():
         if not dry_run:
-            output.mkdir(parents=True, exist_ok=False)
+            output.mkdir(
+                parents=True,
+                exist_ok=False,
+            )
         return
-    if dry_run:
-        print(f"Dry run: preserving existing output {output}")
-        return
-    if not overwrite:
-        raise FileExistsError(f"Output exists: {output}; pass --overwrite")
-    if output.is_symlink():
-        raise ValueError(f"Refusing to remove symlinked output: {output}")
-    shutil.rmtree(output)
-    output.mkdir(parents=True, exist_ok=False)
 
+    if dry_run:
+        print(
+            f"Dry run: preserving existing output {output}"
+        )
+        return
+
+    if not overwrite:
+        raise FileExistsError(
+            f"Output exists: {output}; pass --overwrite"
+        )
+
+    shutil.rmtree(output)
+
+    output.mkdir(
+        parents=True,
+        exist_ok=False,
+    )
 
 def move_batch(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
     return {

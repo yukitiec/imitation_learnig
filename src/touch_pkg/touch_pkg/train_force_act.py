@@ -45,7 +45,10 @@ def materialize_act_config(force_config: dict[str, Any], seed: int,
         policy['execution_horizon'] = policy.pop('n_action_steps')
     training = document.setdefault('training', {})
     training['seed'] = seed
-    training.setdefault('precision', 'fp16' if training.pop('use_amp', True) else 'fp32')
+    if 'precision' not in training:
+        use_amp = bool(training.get('use_amp', True))
+        training['precision'] = 'fp16' if use_amp else 'fp32'
+    training.pop('use_amp', None)
     training.setdefault('wandb', False)
     # Force ACT is an ACT baseline, so the same training-loss selector applies.
     training.setdefault('best_checkpoint', {'enabled': True, 'metric': 'train_loss',

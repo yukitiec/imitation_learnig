@@ -1,6 +1,7 @@
 """Flow training with optional DIS inputs and force-loss ratio diagnostics."""
 from __future__ import annotations
 import argparse
+from collections import deque
 import json
 import math
 import os
@@ -94,32 +95,44 @@ def save_checkpoint(model, root, step):
     print(f'[Checkpoint] {destination}', flush=True)
 
 
-def save_best_checkpoint(model, root: Path, step: int, score: float, metric: str) -> None:
-    """Save the lowest observed training metric as best (not validation-best).
+def save_best_checkpoint(model, root: Path, step: int, score: float, metric: str,
+                         window_steps: int = 100) -> None:
+    """Point best to a complete numbered checkpoint, without duplicating weights.
 
-    Write to a temporary sibling, then replace the prior best checkpoint.
-    This avoids treating a partially written checkpoint as complete.
+    The score is a rolling training loss, not a validation loss. The model
+    argument remains for compatibility with existing callers.
     """
-    if not math.isfinite(score):
-        raise ValueError('Best checkpoint score must be finite')
-    best_root = root / 'checkpoints' / 'best'
-    temporary = root / 'checkpoints' / 'best_pending'
-    if temporary.exists():
-        shutil.rmtree(temporary)
-    temporary.mkdir(parents=True)
-    model.save(temporary / 'pretrained_model')
-    (temporary / 'best_metric.json').write_text(json.dumps({
-        'step': step, 'metric': metric, 'score': score,
-        'selection_source': 'training_minibatch',
-        'warning': 'Not a validation-selected checkpoint',
-    }, indent=2) + '\n', encoding='utf-8')
-    if best_root.exists():
-        shutil.rmtree(best_root)
-    os.replace(temporary, best_root)
+    if not math.isfinite(score) or window_steps < 1:
+        raise ValueError('Invalid best checkpoint score/window')
+    checkpoints = root / 'checkpoints'
+    numbered = checkpoints / f'{step:06d}'
+    if not (numbered / 'pretrained_model').is_dir():
+        raise FileNotFoundError(f'Numbered checkpoint missing: {numbered}')
+    best = checkpoints / 'best'
+    pending = checkpoints / 'best_pending'
+    if pending.is_symlink() or pending.is_file():
+        pending.unlink()
+    elif pending.exists():
+        raise FileExistsError(f'Unexpected pending checkpoint directory: {pending}')
+    pending.symlink_to(numbered.name, target_is_directory=True)
+    # Atomic symlink replacement, including replacement of an existing symlink.
+    if best.exists() and not best.is_symlink():
+        raise FileExistsError(f'Refusing to replace non-symlink best: {best}')
+    os.replace(pending, best)
+    report = {'step': step, 'metric': metric, 'score': score,
+              'window_steps': window_steps,
+              'selection_source': 'rolling_training_loss',
+              'warning': 'Not a validation-selected checkpoint'}
+    metadata = checkpoints / 'best_metric.json'
+    pending_metadata = checkpoints / 'best_metric.pending.json'
+    pending_metadata.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    os.replace(pending_metadata, metadata)
     print(f'[Best] step={step} {metric}={score:.6f}', flush=True)
 
 
 def train(args):
+    if args.seed < 0:
+        raise ValueError('Seed must be nonnegative')
     cfg = read_config(args.config)
     policy_config = policy_from_config(cfg)
     training = cfg['training']
@@ -141,6 +154,10 @@ def train(args):
     best_metric = str(training.get('best_metric', 'flow_loss'))
     if best_metric not in ('flow_loss', 'total_loss'):
         raise ValueError('training.best_metric must be flow_loss or total_loss')
+    selection_window = int(training.get('best_window_steps', 100))
+    if selection_window < 1:
+        raise ValueError('training.best_window_steps must be positive')
+    loss_window = deque(maxlen=selection_window)
     best_score = float('inf')
     best_step = None
     log_every = int(training.get('log_every_steps', 100))
@@ -165,13 +182,15 @@ def train(args):
     if policy_config.force_dreaming:
         output_base = output_base / f'lambda_{weight:g}'
     root = output_base / f'seed_{args.seed}'
+    if root.is_symlink():
+        raise ValueError(f'Refusing symlinked output: {root}')
     if root.exists():
         if not args.overwrite:
             raise FileExistsError(f'{root} exists; use --overwrite')
-        if root.is_symlink() or root.name != f'seed_{args.seed}':
+        if root.name != f'seed_{args.seed}':
             raise ValueError('Unsafe output directory')
         shutil.rmtree(root)
-    root.mkdir(parents=True)
+    root.mkdir(parents=True, exist_ok=False)
     # Save the effective configuration, including the CLI lambda override.
     with (root / 'training_config.yaml').open('w', encoding='utf-8') as stream:
         yaml.safe_dump(cfg, stream, sort_keys=False)
@@ -226,20 +245,31 @@ def train(args):
                 if run is not None:
                     run.log(metrics, step=step)
                 interval = time.perf_counter(); seen = 0
-            # Compare every step, not only periodic checkpoint steps.
-            score = float(flow.item()) if best_metric == 'flow_loss' else float(total.detach().item())
-            if math.isfinite(score) and score < best_score:
-                best_score, best_step = score, step
-                save_best_checkpoint(model, root, step, score, best_metric)
-                if run is not None:
-                    run.summary['best_step'] = best_step
-                    run.summary['best_score'] = best_score
-                    run.summary['best_metric'] = best_metric
+            # Score each step, but select only complete scheduled checkpoints.
+            score = (float(flow.detach().item()) if best_metric == 'flow_loss'
+                     else float(total.detach().item()))
+            if not math.isfinite(score):
+                raise FloatingPointError(f'Nonfinite checkpoint selection loss at step {step}')
+            loss_window.append(score)
             if step % checkpoint_every == 0 or step == steps:
                 save_checkpoint(model, root, step)
-        last = root / 'checkpoints' / 'last' / 'pretrained_model'
-        last.mkdir(parents=True, exist_ok=True)
-        model.save(last)
+                rolling_score = float(np.mean(loss_window))
+                if rolling_score < best_score:
+                    save_best_checkpoint(model, root, step, rolling_score,
+                                         best_metric, selection_window)
+                    best_score, best_step = rolling_score, step
+                    if run is not None:
+                        run.summary['best_step'] = best_step
+                        run.summary['best_score'] = best_score
+                        run.summary['best_metric'] = best_metric
+        last = root / 'checkpoints' / 'last'
+        last_pending = root / 'checkpoints' / 'last_pending'
+        if last_pending.is_symlink():
+            last_pending.unlink()
+        last_pending.symlink_to(f'{steps:06d}', target_is_directory=True)
+        if last.exists() and not last.is_symlink():
+            raise FileExistsError(f'Refusing to replace non-symlink last: {last}')
+        os.replace(last_pending, last)
         if run is not None:
             run.summary['completed_steps'] = steps
     finally:

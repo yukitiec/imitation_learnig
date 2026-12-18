@@ -33,7 +33,8 @@ training:
   checkpoint_every_steps: 10000
 
   # how to determine the best model.
-  best_metric: total_loss
+  best_metric: flow_loss
+  best_window_steps: 100
   
   # W&B configuration
   wandb: true

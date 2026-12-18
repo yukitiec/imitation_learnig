@@ -1,0 +1,16 @@
+dataset:
+  repo_id: local/ur5e_batting_ximea_validation
+  root: /workspace/datasets/lerobot/ur5e_batting_ximea_validation
+  raw_root: /workspace/datasets/raw
+
+evaluation:
+  checkpoints:
+    - /workspace/outputs/act/batting_v1/seed_0/checkpoints/last/pretrained_model
+  device: cuda
+  execution_steps: 8
+  hit_csv: /workspace/datasets/raw/image_frame_index.csv
+  positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
+  action_abs_limits: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
+  target_velocity_lowpass_hz: 5.0
+  output_directory: /workspace/outputs/act/batting_v1/evaluation_two_protocols
+  overwrite: false

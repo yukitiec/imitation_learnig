@@ -50,7 +50,7 @@ evaluation:
     - 0.05
 
   reconstruction:
-    lowpass_hz: 20.0
+    lowpass_hz: 10.0 # target action lowpass_hz = 5.0 Hz.
 
     action_abs_limits:
       - 3.14

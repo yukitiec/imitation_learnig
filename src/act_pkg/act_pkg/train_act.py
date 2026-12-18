@@ -158,19 +158,60 @@ def build_manifest(resolved: dict[str, Any], output_dir: Path, command: list[str
 
 
 def run_and_capture(command: list[str], output_dir: Path) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    log_path = output_dir / 'lerobot_training.log'
-    with log_path.open('w', encoding='utf-8') as logfile:
-        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, encoding='utf-8', errors='replace', bufsize=1) as process:
-            assert process.stdout is not None
-            for line in process.stdout:
-                print(line, end='', flush=True)
-                logfile.write(line)
-            code = process.wait()
-    if code:
-        raise RuntimeError(f'LeRobot training failed with exit code {code}; see {log_path}')
+    """
+    Execute LeRobot training and capture its output.
 
+    The output directory must not exist before lerobot-train starts,
+    because LeRobot creates it internally when resume=False.
+    """
+
+    # Create only the parent directory.
+    output_dir.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    # Store the temporary log outside the LeRobot output directory.
+    log_path = output_dir.parent / (
+        f"{output_dir.name}_lerobot_training.log"
+    )
+
+    with log_path.open("w", encoding="utf-8") as logfile:
+        with subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        ) as process:
+
+            assert process.stdout is not None
+
+            for line in process.stdout:
+                print(line, end="", flush=True)
+                logfile.write(line)
+
+            code = process.wait()
+
+    if code:
+        raise RuntimeError(
+            f"LeRobot training failed with exit code {code}; "
+            f"see {log_path}"
+        )
+
+    # LeRobot should have created the output directory.
+    if not output_dir.is_dir():
+        raise RuntimeError(
+            f"LeRobot training completed without creating {output_dir}"
+        )
+
+    # Move the completed training log into the output directory.
+    shutil.move(
+        str(log_path),
+        str(output_dir / "lerobot_training.log"),
+    )
 
 def train(config_path: str, seed_override: int | None = None,
           dry_run: bool = False, overwrite: bool = False) -> None:
