@@ -224,11 +224,12 @@ def convert_split(config: dict[str, Any], split_name: str, overwrite: bool) -> d
                     "observation.q_robot": prepared["observation_q_robot"][prepared_index].astype(np.float32),
                     "observation.ft": prepared["observation_ft"][prepared_index].astype(np.float32),
                     "action": prepared["action"][prepared_index].astype(np.float32),
+					"task" : "ur5e batting with force conditioning",
                 }
             if mode == 'dis':
                 frame['observation.images.left_flow'] = Image.fromarray(flow_left[int(csv_index)])
                 frame['observation.images.right_flow'] = Image.fromarray(flow_right[int(csv_index)])
-            dataset.add_frame(frame, task="ur5e batting with force conditioning")
+            dataset.add_frame(frame)
         dataset.save_episode()
         converted.append({"episode": episode_dir.name, "frames": len(row_indices)})
         print(f"[{split_name}] adding {episode_dir.name} ({len(row_indices)} frames)", flush=True)
