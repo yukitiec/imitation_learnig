@@ -3,52 +3,25 @@ dataset:
   root: /workspace/datasets/lerobot/ur5e_batting_force_validation
   raw_root: /workspace/datasets/raw
   fps: 60
-
 evaluation:
   checkpoints:
-    - /workspace/outputs/touch/step8_force_dreaming/lambda_0.1/seed_0/checkpoints/last/pretrained_model
-    #- /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/seed_1/checkpoints/050000/pretrained_model
-    #- /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/seed_2/checkpoints/050000/pretrained_model
-
+    - /workspace/outputs/touch/step8_force_dreaming/lambda_0.001/seed_0/checkpoints/best/pretrained_model
   device: cuda
-  batch_size: 1
-  num_workers: 4
+  execution_steps: 8
 
-  maximum_joint_velocity:
-    - 3.14
-    - 3.14
-    - 3.14
-    - 3.14
-    - 3.14
-    - 3.14
-
-  maximum_joint_acceleration:
-    - 4.71
-    - 4.71
-    - 4.71
-    - 4.71
-    - 4.71
-    - 4.71
-
-  uncertainty_stop_threshold:
-    - 0.03
-    - 0.03
-    - 0.03
-    - 0.05
-    - 0.05
-    - 0.05
-
-  reconstruction:
-    lowpass_hz: 20.0
-
-    action_abs_limits:
-      - 3.14
-      - 3.14
-      - 3.14
-      - 3.14
-      - 3.14
-      - 3.14
-
-    plot_directory: /workspace/outputs/touch/step8_force_dreaming/lambda_0.1/evaluation/reconstruction_plots
-
-  output: /workspace/outputs/touch/step8_force_dreaming/lambda_0.1/evaluation/evaluation.json
+  # Evaluation	Default reference	Alternative
+  # Action velocity prediction	q_gello	q_robot
+  # Joint-angle reconstruction	q_robot	q_gello
+  # EE position and orientation	FK of q_robot	FK of q_gello
+  # Joint acceleration	q_gello	q_robot
+  references:
+    action_prediction: q_gello
+    joint_angle_reconstruction: q_robot
+    acceleration: q_gello
+  target_velocity_lowpass_hz: 5.0
+  action_abs_limits: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
+  hit_csv: /workspace/datasets/raw/image_frame_index.csv
+  positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
+  output_directory: /workspace/outputs/touch/step8_force_dreaming/lambda_0.001/evaluation_two_protocols
+  overwrite: false
+  # Wrench diagnostic uses recorded future actions in ACT VAE, not deployment inference.

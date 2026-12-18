@@ -50,15 +50,15 @@ model:
 training:
   output_root: /workspace/outputs/touch/step8_force_dreaming
   device: cuda
-  batch_size: 16
+  batch_size: 8
   num_workers: 4
-  steps: 20000
+  steps: 100000
   learning_rate: 0.00001 # if grad norm is over 10-> 0.00001 to 0.000005
   weight_decay: 0.0001
   max_grad_norm: 15.0
   precision: bf16 # BF16 avoids the narrow FP16 exponent range.
   log_every_steps: 1000
-  checkpoint_every_steps: 10000
+  checkpoint_every_steps: 25000
 
   wandb: true # register log to wandb
   wandb_project: ur5e-force-dreaming-act

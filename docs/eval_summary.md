@@ -32,21 +32,18 @@ python3 scripts/launch.py \
 ```bash
 # inside docker image
 # all the model is seed = 0
-act_runner evaluate \
-  --config \
-  /workspace/src/act_pkg/config/evaluate_act.yaml
+act_runner evaluate --config /workspace/src/act_pkg/config/evaluate_act_two_protocols.yaml
 ```
 - Force-conditioned ACT
 ```bash
 touch_runner evaluate \
   --config /workspace/src/touch_pkg/config/evaluate_force_act.yaml \
-  --dataset-config /workspace/src/touch_pkg/config/dataset_force_act.yaml \
   --step7-config /workspace/src/touch_pkg/config/step7_force_act.yaml
 ```
 - Force-dreaming ACT
 ```bash
-touch_runner evaluate \
-  --config /workspace/src/touch_pkg/config/evaluate_force_dreaming.yaml \
+touch_runner dream-evaluate \
+  --config /workspace/src/touch_pkg/config/evaluate_force_dreaming.yaml\
   --dataset-config /workspace/src/touch_pkg/config/dataset_force_act.yaml \
   --step7-config /workspace/src/touch_pkg/config/step7_force_act.yaml
 ```

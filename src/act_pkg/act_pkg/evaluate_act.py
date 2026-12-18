@@ -17,6 +17,7 @@ from .common import load_yaml, finite_difference, lowpass_zero_phase
 from .evaluation_metrics import (condition, hit_events, read_raw, quantiles,
                                  compute_episode_metrics)
 from .evaluation_conditions import load_positions
+from .evaluation_references import ReferenceSettings, read_joint_sources, reference_kinematics
 from .evaluation_plots import boxplot
 
 
@@ -48,6 +49,7 @@ def evaluate(config_path: str) -> None:
     hit_file = Path(evaluation.get('hit_csv', str(raw_root/'image_frame_index.csv')))
     positions_file = Path(evaluation['positions_csv'])
     positions = load_positions(positions_file)
+    references = ReferenceSettings.from_mapping(evaluation.get('references'))
     hits = hit_events(hit_file)
     execution_steps = int(evaluation.get('execution_steps', 8))
     if execution_steps < 1:
@@ -89,7 +91,10 @@ def evaluate(config_path: str) -> None:
     episode_groups = defaultdict(list)
     for raw_id, internal_id in episode_pairs:
         raw_path = raw_root/f'episode_{raw_id:06d}'
-        times, frames, joints = read_raw(raw_path)
+        times, frames, joint_sources = read_joint_sources(raw_path)
+        joints = joint_sources[references.joint_angle_reconstruction]
+        reference_data = reference_kinematics(joint_sources, times, references,
+            finite_difference, lowpass_zero_phase, evaluation.get('target_velocity_lowpass_hz'))
         hit_time, hit_frame = hits[raw_id]
         if hit_frame not in frames:
             raise ValueError(f'Episode {raw_id}: hit_frame_index {hit_frame} missing')
@@ -130,11 +135,18 @@ def evaluate(config_path: str) -> None:
             velocities = np.asarray(velocities)
             limits = np.asarray(evaluation.get('action_abs_limits', [3.14]*6), dtype=float)
             velocities = np.clip(velocities, -limits, limits)
-            target = finite_difference(joints, times)
-            lowpass = evaluation.get('target_velocity_lowpass_hz')
-            if lowpass is not None:
-                target = lowpass_zero_phase(target, float(lowpass), 1/np.median(np.diff(times)))
+            target = reference_data['action_velocity']
             summaries, series = compute_episode_metrics(times, joints, velocities, hit_time, target)
+            # Acceleration reference is independently configurable.
+            predicted_acceleration = finite_difference(velocities, times)
+            series['joint_acceleration_mae_rad_s2'] = np.mean(
+                np.abs(predicted_acceleration-reference_data['acceleration']), axis=1)
+            series['gello_robot_tracking_mae_rad'] = np.mean(
+                np.abs(joint_sources['q_gello']-joint_sources['q_robot']), axis=1)
+            for window, mask in (('overall', np.ones(len(times), dtype=bool)),
+                                 ('hitting_pm2s', np.abs(times-hit_time) <= 2)):
+                for metric in ('joint_acceleration_mae_rad_s2', 'gello_robot_tracking_mae_rad'):
+                    summaries[window][metric] = quantiles(series[metric][mask])
             c = condition(raw_id)
             sub = f'{c}_{positions[raw_id]}'
             for window, metrics in summaries.items():
@@ -185,7 +197,7 @@ def evaluate(config_path: str) -> None:
                         output/'figures'/f'{protocol}_{window}_{metric}_12_subsettings.png')
     (output/'manifest.json').write_text(json.dumps({'checkpoint': checkpoints[0],
         'protocols': ['teacher_forced', 'chunked_replay'], 'execution_steps': execution_steps,
-        'episodes': raw_ids, 'position_map': str(positions_file), 'hit_csv': str(hit_file),
+        'episodes': raw_ids, 'references': references.__dict__, 'position_map': str(positions_file), 'hit_csv': str(hit_file),
         'note': 'Recorded-observation replay; no closed-loop feedback or inference scheduling.'}, indent=2)+'\n')
     print(f'Evaluation complete: {output}', flush=True)
 

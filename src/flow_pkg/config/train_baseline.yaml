@@ -26,11 +26,11 @@ policy:
 
 training:
   device: cuda
-  batch_size: 16
+  batch_size: 8
   num_workers: 2 
-  steps: 20000 # training steps
+  steps: 100000 # training steps
   lr: 0.0001
-  checkpoint_every_steps: 10000 # periodicity for the trained model to save.
+  checkpoint_every_steps: 25000 # periodicity for the trained model to save.
 
   # how to determine the best model.
   best_metric: flow_loss

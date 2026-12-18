@@ -57,9 +57,9 @@ model:
 training:
   output_root: /workspace/outputs/diffusion/force_dreaming
   device: cuda
-  batch_size: 16
+  batch_size: 8
   num_workers: 4
-  steps: 20000
+  steps: 100000
   learning_rate: 0.00001
   weight_decay: 0.0001
   max_grad_norm: 15.0
@@ -68,7 +68,7 @@ training:
   # Average the diffusion loss over the latest 100 steps.
   best_window_steps: 100
 
-  checkpoint_every_steps: 10000
+  checkpoint_every_steps: 25000
 
   wandb: true
   wandb_project: ur5e-force-dreaming-diffusion

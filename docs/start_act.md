@@ -56,9 +56,8 @@ done
 - **Offline evaluation**
 ```bash
 python3 scripts/launch.py training -- \
-  act_runner evaluate \
-  --config \
-  /workspace/src/act_pkg/config/evaluate_act.yaml
+	act_runner evaluate \
+	--config /workspace/src/act_pkg/config/evaluate_act_two_protocols.yaml
 ```
 - **Training stats by Wandb**
 ```bash

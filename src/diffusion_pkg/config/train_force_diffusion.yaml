@@ -21,13 +21,13 @@ policy:
 
 training:
   device: cuda
-  batch_size: 16
+  batch_size: 8
   #learning_rate: 0.00001
   #weight_decay: 0.0001
   #max_grad_norm: 15.0
-  steps: 20000
+  steps: 100000
   log_every_steps: 1000
-  checkpoint_every_steps: 10000
+  checkpoint_every_steps: 25000
 
   wandb: true
   #wandb_project: ur5e-force-diffusion
