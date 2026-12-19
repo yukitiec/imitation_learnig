@@ -1,17 +1,37 @@
+# Evaluation uses held-out episodes 101-124, never the training split.
 dataset:
-  repo_id: local/ur5e_batting_ximea_train
-  root: /workspace/datasets/lerobot/ur5e_batting_ximea_train
+  repo_id: local/ur5e_batting_ximea_validation
+  root: /workspace/datasets/lerobot/ur5e_batting_ximea_validation
+  raw_root: /workspace/datasets/raw
   fps: 60
+  episode_ranges: [[101, 124]]
+  # Match converted image features and the saved FlowPolicy config.
+  # 2 raw imgs.
+  #image_processing: {enabled: false, method: none}
+  # 2 raw imgs + 2 optflow imgs
+  image_processing: {enabled: true, method: dis}
+
 evaluation:
   checkpoints:
-  - /workspace/outputs/flow/baseline/seed_0/checkpoints/last/pretrained_model
+    - /workspace/outputs/flow/baseline/seed_0/checkpoints/best/pretrained_model
   device: cuda
   batch_size: 1
-  noise_seeds:
-  - 0
-  - 1
-  - 2
-  - 3
-  - 4
-  max_batches: 100
-  output: /workspace/outputs/flow/baseline/evaluation.json
+  # Same GELLO supervision and robot reconstruction conventions as ACT/DP.
+  execution_steps: 8
+
+  # Evaluation	Default reference	Alternative
+  # Action velocity prediction	q_gello	q_robot
+  # Joint-angle reconstruction	q_robot	q_gello
+  # EE position and orientation	FK of q_robot	FK of q_gello
+  # Joint acceleration	q_gello	q_robot
+  references:
+    action_prediction: q_gello
+    joint_angle_reconstruction: q_robot
+    acceleration: q_gello
+  target_velocity_lowpass_hz: 5.0
+  noise_seeds: [0, 1, 2, 3, 4]
+  # Provide actual episode-to-position assignments, two per position.
+  positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
+  hit_csv: /workspace/datasets/lerobots/image_frame_index.csv
+  output: /workspace/outputs/flow/baseline/evaluation/evaluation.json
+  overwrite: false
