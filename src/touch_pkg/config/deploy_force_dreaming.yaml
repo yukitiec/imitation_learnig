@@ -1,20 +1,26 @@
 force_act_inference_node:
   ros__parameters:
     policy_mode: force_dreaming
-    checkpoints: # for ensemble action output : designate multiple pretrained models.
-      - /workspace/outputs/touch/step8_force_dreaming/lambda_0.01/seed_0/checkpoints/last/pretrained_model
+    checkpoints:
+      - /workspace/outputs/touch/step8_force_dreaming/lambda_0.1/seed_0/checkpoints/best/pretrained_model
       #- /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/seed_1/checkpoints/last/pretrained_model
       #- /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/seed_2/checkpoints/last/pretrained_model
+    executor_threads: 4
+    prefetch_remaining: 1 # 0 = no overlapping inference; 3 = prefetch with three actions left.
     device: cuda
-    inference_rate_hz: 60.0 # executed number of steps is same as `execution_horizon` in train_act.yaml. Now 6 step / 60 Hz = 0.1 sec.
+    inference_rate_hz: 60.0 # should match the frequency of training data
+    # Must match the dataset conversion and checkpoint feature keys.
+    image_processing_method: dis # none: two RGB; dis: RGB + two DIS images.
+    dis_baseline_frames: 3
+    dis_preset: ULTRAFAST
+    dis_max_visual_motion_px: 40.0 # Check actual force conversion configuration.
     image_size: [512, 512]
-    maximum_inference_age_sec: 0.1 # admissible gap between each act infenrece. 4 Hz
+    maximum_sampling_latency_sec: 0.10
     maximum_image_age_sec: 0.10
     maximum_state_age_sec: 0.05
     physically_disabled: true
-
     wrench_topic: /ur_ft
-    ft_calibration_samples: 60 # 15 frames for stationary wrench calibration.
+    ft_calibration_samples: 60 # number of wrench samples for statinary wrench calibration.
     calibration_max_force_std: 0.5
     calibration_max_torque_std: 0.05
     clip_force_newton: 200.0

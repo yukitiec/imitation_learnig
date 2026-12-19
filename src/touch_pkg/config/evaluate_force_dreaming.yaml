@@ -6,9 +6,9 @@ dataset:
 evaluation:
   checkpoints:
     - /workspace/outputs/touch/step8_force_dreaming/lambda_0.001/seed_0/checkpoints/best/pretrained_model
+  training_stats_root: /workspace/datasets/lerobot/ur5e_batting_force_train
   device: cuda
   execution_steps: 8
-
   # Evaluation	Default reference	Alternative
   # Action velocity prediction	q_gello	q_robot
   # Joint-angle reconstruction	q_robot	q_gello

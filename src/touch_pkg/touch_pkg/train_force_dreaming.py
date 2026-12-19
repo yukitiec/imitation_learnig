@@ -1,8 +1,8 @@
 """Force-dreaming ACT trainer with complete, training-best checkpoints.
 
-Unlike Force ACT, this is a custom PyTorch loop: 
-it does not invoke LeRobot's trainer and must create its own output directory. 
-Best selection uses rolling ACT loss at saved checkpoints.
+Unlike Force ACT, this is a custom PyTorch loop: it does not invoke LeRobot's
+trainer and must create its own output directory. Best selection uses rolling
+ACT loss at saved checkpoints, not LeRobot console log parsing.
 """
 from __future__ import annotations
 import argparse
@@ -23,7 +23,7 @@ from .force_dreaming_model import ForceDreamingACT
 from .split_resolver import resolve, verify_lerobot_order
 
 _ALLOWED_LAMBDAS = (0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007,
-                    0.008, 0.009, 0.01, 0.05, 0.1)
+                    0.008, 0.009, 0.01, 0.05, 0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0)
 Precision = Literal['fp32', 'bf16', 'fp16']
 
 
@@ -121,6 +121,7 @@ def move_and_normalize_batch(batch: dict[str, Any], stats: dict[str, Any],
     ast = stats_vector(stats, 'action', 'std').clamp_min(1e-6).to(device)
     result['observation.state'] = (result['observation.state'].float()-sm)/ss
     result['action'] = (result['action'].float()-am)/ast
+    #normzale future F/T
     future_ft = (result.pop('future_ft').float()-sm[-6:])/ss[-6:]
     future_pad = result.pop('future_ft_is_pad').bool()
     for name, tensor in (('state', result['observation.state']),
@@ -128,6 +129,48 @@ def move_and_normalize_batch(batch: dict[str, Any], stats: dict[str, Any],
         if not torch.isfinite(tensor).all():
             raise FloatingPointError(f'Nonfinite normalized {name}')
     return result, future_ft, future_pad
+
+
+def verify_processor_statistics(preprocessor, raw_batch, processed_batch, stats, device):
+    """Fail before optimization if checkpoint normalization differs from training.
+
+    Compare actual preprocessor outputs with dataset MEAN_STD on real batch
+    values, avoiding assumptions about private safetensors key naming.
+    """
+    for feature, size in (("observation.state", 12), ("action", 6)):
+        if feature not in raw_batch or feature not in processed_batch:
+            raise KeyError(f"Processor omitted {feature}")
+        mean = stats_vector(stats, feature, "mean").to(device)
+        std = stats_vector(stats, feature, "std").clamp_min(1e-6).to(device)
+        if mean.numel() != size or std.numel() != size:
+            raise ValueError(f"Invalid {feature} statistics dimensions")
+        expected = (raw_batch[feature].to(device).float() - mean) / std
+        actual = processed_batch[feature].to(device).float()
+        if expected.shape != actual.shape or not torch.allclose(
+            expected, actual, atol=2e-4, rtol=2e-4
+        ):
+            maximum = float((expected - actual).abs().max()) if expected.shape == actual.shape else float("inf")
+            raise ValueError(
+                f"Initial ACT checkpoint processor disagrees with training "
+                f"meta/stats.json for {feature}; maximum difference={maximum:.6g}. "
+                "Do not mix normalization sources or overwrite existing checkpoints."
+            )
+
+
+def force_normalization_record(stats, root):
+    """Persist the exact training-set wrench normalization with each checkpoint."""
+    import hashlib
+    source = Path(root) / "meta" / "stats.json"
+    mean = stats_vector(stats, "observation.state", "mean")[-6:]
+    std = stats_vector(stats, "observation.state", "std")[-6:].clamp_min(1e-6)
+    return {
+        "source": str(source),
+        "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "feature": "observation.state[-6:]",
+        "mean": mean.tolist(),
+        "std": std.tolist(),
+        "units": ["N", "N", "N", "Nm", "Nm", "Nm"],
+    }
 
 
 def seed_everything(seed: int) -> None:
@@ -197,11 +240,21 @@ def prepare_output(output: Path, overwrite: bool, dry_run: bool) -> None:
 
 def save_checkpoint(output: Path, model: ForceDreamingACT,
                     optimizer: torch.optim.Optimizer, scaler: torch.amp.GradScaler,
-                    step: int, metadata: dict[str, Any]) -> None:
+                    step: int, metadata: dict[str, Any],
+                    preprocessor=None, postprocessor=None,
+                    force_normalization=None) -> None:
     """Persist complete ACT + auxiliary force head before updating last."""
     checkpoint = output/'checkpoints'/f'{step:06d}'
     checkpoint.mkdir(parents=True, exist_ok=False)
     model.act_policy.save_pretrained(checkpoint/'pretrained_model')
+    if preprocessor is None or postprocessor is None:
+        raise ValueError('Cannot save deployable checkpoint without processors')
+    preprocessor.save_pretrained(checkpoint/'pretrained_model')
+    postprocessor.save_pretrained(checkpoint/'pretrained_model')
+    if force_normalization is None:
+        raise ValueError('Training force normalization must be saved')
+    (checkpoint/'force_normalization.json').write_text(
+        json.dumps(force_normalization, indent=2) + '\n', encoding='utf-8')
     torch.save(model.force_head.state_dict(), checkpoint/'force_dream_head.pt')
     torch.save(optimizer.state_dict(), checkpoint/'optimizer.pt')
     torch.save(scaler.state_dict(), checkpoint/'grad_scaler.pt')
@@ -285,8 +338,12 @@ def train(config_path: str, seed: int, max_steps: int | None,
                         pin_memory=device.type == 'cuda', drop_last=True,
                         persistent_workers=workers > 0)
     stats = load_stats(root)
+    force_normalization = force_normalization_record(stats, root)
     from lerobot.policies.act.modeling_act import ACTPolicy
+    from lerobot.policies.factory import make_pre_post_processors
     policy = ACTPolicy.from_pretrained(initial_policy)
+    # normalizer.denormalizer
+    preprocessor, postprocessor = make_pre_post_processors(policy.config, initial_policy)
     model = ForceDreamingACT(policy, force_dim=6).to(device)
     model.train()
     if not model.act_policy.training or not model.act_policy.model.training:
@@ -309,6 +366,7 @@ def train(config_path: str, seed: int, max_steps: int | None,
             name=f'lambda_{lambda_force:g}_seed_{seed}', dir=str(output),
             config={**resolved, 'wandb': True})
     iterator = iter(loader)
+    processor_checked = False
     try:
         for step in range(1, steps+1):
             try:
@@ -316,7 +374,23 @@ def train(config_path: str, seed: int, max_steps: int | None,
             except StopIteration:
                 iterator = iter(loader)
                 raw_batch = next(iterator)
-            batch, future_ft, future_pad = move_and_normalize_batch(raw_batch, stats, device)
+            # LeRobot preprocessor owns ACT state/action normalization and image
+            # preprocessing. The auxiliary future wrench uses training-set stats.
+            raw = dict(raw_batch)
+            future_ft = raw.pop('future_ft').to(device).float()
+            future_pad = raw.pop('future_ft_is_pad').to(device).bool()
+            sm = stats_vector(stats, 'observation.state', 'mean').to(device)
+            ss = stats_vector(stats, 'observation.state', 'std').clamp_min(1e-6).to(device)
+            # normalize target future F/T
+            future_ft = (future_ft - sm[-6:]) / ss[-6:]
+            #normalize input states
+            batch = preprocessor(raw)
+            batch = {key: value.to(device) if torch.is_tensor(value) else value
+                     for key, value in batch.items()}
+            if not processor_checked:
+                verify_processor_statistics(preprocessor, raw, batch, stats, device)
+                processor_checked = True
+                print('[touch_pkg] ACT processor matches training dataset statistics', flush=True)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
                 losses, _ = model(batch, future_ft, future_pad, lambda_force)
@@ -354,7 +428,8 @@ def train(config_path: str, seed: int, max_steps: int | None,
                     'train/lambda_force': lambda_force,
                     'train/valid_force_elements': losses.valid_force_elements}, step=step)
             if step % checkpoint_every == 0 or step == steps:
-                save_checkpoint(output, model, optimizer, scaler, step, resolved)
+                save_checkpoint(output, model, optimizer, scaler, step, resolved,
+                                preprocessor, postprocessor, force_normalization)
                 if best_tracker is not None and best_tracker.consider(step):
                     if wandb_run is not None:
                         wandb_run.summary['best_step'] = best_tracker.step

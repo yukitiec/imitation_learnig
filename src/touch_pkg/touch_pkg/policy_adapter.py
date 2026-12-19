@@ -1,68 +1,27 @@
-from __future__ import annotations
+"""Force-conditioned ACT uses the same asynchronous, postprocessed ACT path.
 
-import json
+The auxiliary dreaming head is training-only; deploy the saved ACT policy.
+"""
 from pathlib import Path
-from typing import Iterable
+from act_pkg.policy_adapter import AsyncACTPolicyAdapter, resolve_checkpoint
 
-import numpy as np
+class ForceACTPolicyAdapter(AsyncACTPolicyAdapter):
+    SUPPORTED_MODES = ('force_conditioned', 'force_dreaming')
 
-from act_pkg.policy_adapter import ACTPolicyAdapter
-from act_pkg.observation_buffer import ObservationSnapshot
-
-
-class ForceACTPolicyAdapter(ACTPolicyAdapter):
-    """Deploys Step 7 or Step 8 checkpoints through the same ACT action path.
-
-    Force-dreaming's auxiliary head is training-only. Deployment intentionally
-    loads only `pretrained_model`, exactly like force-conditioned ACT.
-    """
-
-    SUPPORTED_MODES = {"force_conditioned", "force_dreaming"}
-
-    def __init__(
-        self,
-        checkpoints: Iterable[str | Path],
-        *,
-        policy_mode: str,
-        device: str = "cuda",
-    ) -> None:
+    def __init__(self, checkpoints, *, policy_mode, device='cuda',
+                 prefetch_remaining=0, image_processing_method='none',
+                 action_rate_hz=60.0):
         if policy_mode not in self.SUPPORTED_MODES:
-            raise ValueError(
-                f"policy_mode must be one of {sorted(self.SUPPORTED_MODES)}"
-            )
+            raise ValueError(f'Invalid policy_mode: {policy_mode}')
+        paths = [resolve_checkpoint(path) for path in checkpoints]
+        if policy_mode == 'force_dreaming':
+            for path in paths:
+                if not (path.parent / 'force_dream_head.pt').is_file():
+                    raise FileNotFoundError(f'Missing force head beside {path}')
+        super().__init__(paths, device=device,
+                         prefetch_remaining=prefetch_remaining,
+                         image_processing_method=image_processing_method,
+                         action_rate_hz=action_rate_hz)
+        if self.expected_state_dim != 12:
+            raise ValueError('Force ACT requires [q_robot, Fx, Fy, Fz, Tx, Ty, Tz] (12D)')
         self.policy_mode = policy_mode
-        resolved = [self._deployment_checkpoint(Path(value), policy_mode) for value in checkpoints]
-        super().__init__(resolved, device)
-        for checkpoint, policy in zip(resolved, self.policies, strict=True):
-            shapes = getattr(policy.config, "input_features", None)
-            if shapes is not None:
-                feature = shapes.get("observation.state")
-                shape = getattr(feature, "shape", None)
-                if shape is not None and tuple(shape) != (12,):
-                    raise ValueError(
-                        f"Checkpoint {checkpoint} expects state {shape}, not [12]"
-                    )
-
-    @staticmethod
-    def _deployment_checkpoint(path: Path, mode: str) -> Path:
-        path = path.expanduser().resolve()
-        candidates = [path, path / "pretrained_model"]
-        for candidate in candidates:
-            if candidate.is_dir() and any(
-                (candidate / name).is_file()
-                for name in ("model.safetensors", "pytorch_model.bin", "model.pt", "model.pth")
-            ):
-                if mode == "force_dreaming" and candidate.name != "pretrained_model":
-                    nested = candidate / "pretrained_model"
-                    if nested.is_dir():
-                        return nested
-                return candidate
-        raise FileNotFoundError(f"No deployable ACT pretrained_model under {path}")
-
-    def predict(self, observation: ObservationSnapshot) -> tuple[np.ndarray, np.ndarray]:
-        if observation.state.shape != (12,):
-            raise RuntimeError(
-                f"Force ACT requires 12D [q_robot, ft] state; got {observation.state.shape}"
-            )
-
-        return super().predict(observation)

@@ -2,24 +2,28 @@ force_act_inference_node:
   ros__parameters:
     # Select exactly one mode. Both deploy ordinary ACT pretrained_model folders.
     policy_mode: force_conditioned  # force_conditioned | force_dreaming
-    checkpoints: # for ensemble action output : designate multiple pretrained models.
-      - /workspace/outputs/touch/step7_force_act/seed_0/checkpoints/last/pretrained_model
+    checkpoints:
+      - /workspace/outputs/touch/step7_force_act/seed_0/checkpoints/best/pretrained_model
       #- /workspace/outputs/touch/step7_force_act/seed_1/checkpoints/last/pretrained_model
       #- /workspace/outputs/touch/step7_force_act/seed_2/checkpoints/last/pretrained_model
 
+    executor_threads: 4
+    prefetch_remaining: 1 # 0 = no overlapping inference; 3 = prefetch with three actions left.
     device: cuda
-    inference_rate_hz: 60.0 
-    # executed number of steps is same as `execution_horizon` in train_act.yaml. 
-    # Now 6 step / 60 Hz = 0.1 sec.
-    # if ACT inference time is large, i.e. over 16.7 ms, increasing execution_horizon would be good.
+    inference_rate_hz: 60.0 # should match the training image frequency
+    # Must match the dataset conversion and checkpoint feature keys.
+    image_processing_method: dis # none: two RGB; dis: RGB + two DIS images.
+    dis_baseline_frames: 3
+    dis_preset: ULTRAFAST
+    dis_max_visual_motion_px: 40.0 # Check actual force conversion configuration.
     image_size: [512, 512]
-    maximum_inference_age_sec: 0.15
+    maximum_sampling_latency_sec: 0.10
     maximum_image_age_sec: 0.10
     maximum_state_age_sec: 0.05
-    physically_disabled: true # true : disable the output.
+    physically_disabled: true
 
     wrench_topic: /ur_ft
-    ft_calibration_samples: 60 # 15 frames for stationay wrench calibration. 
+    ft_calibration_samples: 60 # wrench sampling for stationary force/torque calibration.
     calibration_max_force_std: 0.5
     calibration_max_torque_std: 0.05
     clip_force_newton: 200.0

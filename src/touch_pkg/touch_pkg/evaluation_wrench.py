@@ -25,6 +25,34 @@ def _stats(root):
     return out
 
 
+def _training_force_stats(checkpoint, evaluation_config):
+    """Never use validation-set statistics to denormalize the trained head.
+
+    New checkpoints carry their exact training statistics. Older checkpoints
+    require an explicitly configured training_stats_root, not a guessed path.
+    """
+    record = checkpoint / 'force_normalization.json'
+    if record.is_file():
+        data = json.loads(record.read_text(encoding='utf-8'))
+        mean = np.asarray(data['mean'], dtype=np.float32).reshape(-1)
+        std = np.asarray(data['std'], dtype=np.float32).reshape(-1)
+        source = data.get('source', str(record))
+    else:
+        source_root = evaluation_config.get('training_stats_root')
+        if not source_root:
+            raise FileNotFoundError(
+                f'{record} missing. For legacy checkpoints explicitly set '
+                'evaluation.training_stats_root to the ORIGINAL training LeRobot dataset.'
+            )
+        source = str(Path(source_root).expanduser().resolve() / 'meta' / 'stats.json')
+        training = _stats(Path(source_root).expanduser().resolve())
+        mean, std = (v[-6:] for v in training['observation.state'])
+    if mean.shape != (6,) or std.shape != (6,) or not np.isfinite(mean).all() \
+            or not np.isfinite(std).all() or np.any(std <= 0):
+        raise ValueError('Invalid training wrench normalization')
+    return mean, std, source
+
+
 def _checkpoint(path):
     p = Path(path).expanduser().resolve()
     if p.name == 'pretrained_model':
@@ -64,11 +92,13 @@ def run_wrench_diagnostic(evaluation: dict, dataset: dict) -> Path:
     device = torch.device(cfg.get('device','cuda'))
     if device.type=='cuda' and not torch.cuda.is_available():
         raise RuntimeError('CUDA unavailable')
+    from lerobot.policies.factory import make_pre_post_processors
     policy = ACTPolicy.from_pretrained(ckpt/'pretrained_model').to(device).eval()
+    preprocessor, _ = make_pre_post_processors(policy.config, ckpt/'pretrained_model')
     model = ForceDreamingACT(policy).to(device).eval()
     state_dict = torch.load(ckpt/'force_dream_head.pt',map_location='cpu',weights_only=True)
     model.force_head.load_state_dict(state_dict,strict=True)
-    stats = _stats(root)
+    ft_mean, ft_std, stats_source = _training_force_stats(ckpt, cfg)
     fps = float(ds.get('fps',60))
     horizon = int(policy.config.chunk_size)
     if horizon<1: raise ValueError('Invalid ACT chunk_size')
@@ -106,12 +136,15 @@ def run_wrench_diagnostic(evaluation: dict, dataset: dict) -> Path:
                 state=sample['observation.state'].to(device).float()
                 if state.shape != (12,):
                     raise ValueError(f'Expected 12D state, got {tuple(state.shape)}')
-                data={key:value.unsqueeze(0).to(device) for key,value in sample.items()
-                      if key.startswith('observation.') and torch.is_tensor(value)}
-                mean,std=stats['observation.state']; am,astd=stats['action']
-                data['observation.state']=(state-torch.as_tensor(mean,device=device))/torch.as_tensor(std,device=device)
-                data['observation.state']=data['observation.state'].unsqueeze(0)
-                data['action']=((action-torch.as_tensor(am,device=device))/torch.as_tensor(astd,device=device)).unsqueeze(0)
+                # Use the saved Step8 preprocessor, not a second hand-written
+                # normalization. This is a teacher-conditioned diagnostic.
+                data = {key: value.unsqueeze(0) for key, value in sample.items()
+                        if key.startswith('observation.') and torch.is_tensor(value)}
+                data['action'] = action.unsqueeze(0)
+				#normzalize input data.
+                data = preprocessor(data)
+                data = {key: value.to(device) if torch.is_tensor(value) else value
+                        for key, value in data.items()}
                 pad=sample.get('action_is_pad',torch.zeros(horizon,dtype=torch.bool))
                 data['action_is_pad']=torch.as_tensor(pad,device=device).bool().reshape(1,horizon)
                 if bool(data['action_is_pad'][0,0]):
@@ -125,7 +158,6 @@ def run_wrench_diagnostic(evaluation: dict, dataset: dict) -> Path:
                     predicted=model.force_head(tokens[:,0,:]).squeeze(0)
                 if predicted.shape!=(6,): raise ValueError('Unexpected force-head output')
                 # Normalized target is observation.state[-6:], matching training.
-                ft_mean,ft_std=mean[-6:],std[-6:]
                 physical=predicted.cpu().numpy()*ft_std+ft_mean
                 measured=state[-6:].cpu().numpy()
                 predictions.append(physical);targets.append(measured)
@@ -153,7 +185,9 @@ def run_wrench_diagnostic(evaluation: dict, dataset: dict) -> Path:
     (out/'manifest.json').write_text(json.dumps({
         'protocol':'teacher_conditioned_act_training_forward',
         'warning':'Ground-truth future action chunks are provided to ACT VAE; NOT an inference-time wrench forecast.',
-        'head':'force_dream_head.pt','force_normalization':'observation.state[-6:] mean/std',
+        'head':'force_dream_head.pt',
+        'force_normalization':'training observation.state[-6:] mean/std',
+        'force_normalization_source':stats_source,
         'temporal_alignment':'decoder token 0 compared with converted state wrench at same frame',
         'checkpoint':str(ckpt),'episodes':24,'impact_window_s':0.5},indent=2)+'\n')
     return out
