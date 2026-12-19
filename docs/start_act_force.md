@@ -253,6 +253,14 @@ touch_runner train \
     --act-config /workspace/src/touch_pkg/config/train_force_act.yaml \
     --seed 0 \
     --overwrite
+
+# Select the best model
+touch_runner train \
+  --config /workspace/src/touch_pkg/config/step7_force_act.yaml \
+  --act-config /workspace/src/touch_pkg/config/train_force_act.yaml \
+  --seed 0 \
+  --select-best-only
+  
 # for seed in 0 1 2; do
 for seed in 0 1 2; do
     touch_runner train \

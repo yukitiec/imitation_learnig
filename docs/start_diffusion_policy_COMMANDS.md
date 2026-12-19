@@ -146,6 +146,9 @@ diffusion_runner evaluate --config /workspace/src/diffusion_pkg/config/evaluate_
 
 # force-dreaming Diffusion policy
 diffusion_runner evaluate --config /workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml
+# wrench evaluation for force-dreaming.
+diffusion_runner wrench-evaluate \
+  --config /workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml
 ```
 
 ## Deployment

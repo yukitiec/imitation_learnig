@@ -3,16 +3,25 @@ dataset:
   root: /workspace/datasets/lerobot/ur5e_batting_force_validation
   raw_root: /workspace/datasets/raw
   fps: 60
-  episode_ranges:
-    - [9, 9]
-
+  episode_ranges: [[101, 124]]
 evaluation:
   checkpoints:
-    - /workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/last/pretrained_model
-
+    - /workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/best/pretrained_model
   device: cuda
-  batch_size: 1
-  num_workers: 4
+  execution_steps: 8 # match the train settings.
 
-  plot_directory: /workspace/outputs/diffusion/force_conditioned/evaluation_plots
-  output: /workspace/outputs/diffusion/force_conditioned/evaluation.json
+  # Evaluation	Default reference	Alternative
+  # Action velocity prediction	q_gello	q_robot
+  # Joint-angle reconstruction	q_robot	q_gello
+  # EE position and orientation	FK of q_robot	FK of q_gello
+  # Joint acceleration	q_gello	q_robot
+  references:
+    action_prediction: q_gello
+    joint_angle_reconstruction: q_robot
+    acceleration: q_gello
+  target_velocity_lowpass_hz: 5.0
+  action_abs_limits: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
+  hit_csv: /workspace/datasets/raw/image_frame_index.csv
+  positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
+  output_directory: /workspace/outputs/diffusion/force_conditioned/evaluation_two_protocols
+  overwrite: false

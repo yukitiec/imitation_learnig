@@ -1,31 +1,36 @@
 dataset:
   repo_id: local/ur5e_batting_force_validation
-
   root: /workspace/datasets/lerobot/ur5e_batting_force_validation
-
-  # Used for joint-angle reconstruction.
   raw_root: /workspace/datasets/raw
-
-  # Used to build true future-F/T targets.
+  # Requires prepared validation episode_000101.npz ... episode_000124.npz
   prepared_root: /workspace/datasets/touch_step7
-
-  # Training statistics must be reused for future-F/T normalization.
   training_stats_root: /workspace/datasets/lerobot/ur5e_batting_force_train
-
   fps: 60
-
-  # Must match the validation conversion.
-  episode_ranges:
-    - [9, 9]
+  episode_ranges: [[101, 124]]
 
 evaluation:
   checkpoints:
-    - /workspace/outputs/diffusion/force_dreaming/lambda_0.1/seed_0/checkpoints/last/pretrained_model
-
+    - /workspace/outputs/diffusion/force_dreaming/lambda_0.001/seed_0/checkpoints/best/pretrained_model
   device: cuda
   batch_size: 1
   num_workers: 4
+  horizon: 32
+  execution_steps: 8
 
-  plot_directory: /workspace/outputs/diffusion/force_dreaming/lambda_0.1/evaluation_plots
+  # Evaluation	Default reference	Alternative
+  # Action velocity prediction	q_gello	q_robot
+  # Joint-angle reconstruction	q_robot	q_gello
+  # EE position and orientation	FK of q_robot	FK of q_gello
+  # Joint acceleration	q_gello	q_robot
+  references:
+    action_prediction: q_gello
+    joint_angle_reconstruction: q_robot
+    acceleration: q_gello
 
-  output: /workspace/outputs/diffusion/force_dreaming/lambda_0.1/evaluation.json
+  target_velocity_lowpass_hz: 5.0
+  action_abs_limits: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
+  # hitting timing.
+  hit_csv: /workspace/datasets/lerobots/image_frame_index.csv
+  positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
+  output_directory: /workspace/outputs/diffusion/force_dreaming/lambda_0.001/evaluation_two_protocols
+  overwrite: false
