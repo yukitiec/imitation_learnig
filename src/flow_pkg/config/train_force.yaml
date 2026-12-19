@@ -30,7 +30,7 @@ training:
   num_workers: 2
   steps: 100000
   lr: 0.0001
-  grad_clip_norm: 1.0
+  grad_clip_norm: 1.0 # 1-5
   checkpoint_every_steps: 25000
 
   # how to determine the best model.

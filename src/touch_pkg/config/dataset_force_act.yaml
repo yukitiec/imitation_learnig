@@ -14,7 +14,8 @@ dataset:
       enabled: true
       baseline_frames: 3  # 50 ms at 60 Hz
       preset: ULTRAFAST
-      max_visual_motion_px: 20.0
+      max_visual_motion_px: 40.0
+      
   splits:
     train:
       repo_id: local/ur5e_batting_force_train

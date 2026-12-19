@@ -23,6 +23,10 @@ policy:
   shared_image_encoder: true 
 
   normalization_mode: MIN_MAX # How to normalize action: MIN_MAX (recommended) or MEAN_STD
+
+model:
+  # Start from the successfully trained model
+  initial_policy: /workspace/outputs/flow/force_conditioned/seed_0/checkpoints/best
   
 
 training:
@@ -31,7 +35,7 @@ training:
   num_workers: 2
   steps: 100000
   lr: 0.0001
-  grad_clip_norm: 1.0
+  grad_clip_norm: 1.0 # 1–5
   checkpoint_every_steps: 25000
   lambda_force: 0.002
   # select from (0.0005,0.001,0.002,0.003,0.004,0.005,0.006,0.007,0.008,0.009,0.01, 0.05, 0.1)
@@ -48,17 +52,20 @@ training:
   # Force targets are standardized using training-set F/T statistics.
   # Smaller values prioritize action imitation.
   # Compare 0.0005, 0.001, 0.002 and 0.005.
-  # Then calculate:
-  # $R_F=\frac{\lambda_F\mathcal L_{\mathrm{force}}}{\mathcal L_{\mathrm{diffusion}}+\epsilon}$
-  # This gives a useful initial diagnostic.
-  # Initially aim for:
-  # \boxed{R_F \lesssim 0.1}
-  # In other words, the weighted auxiliary loss should initially be no more than approximately 10% of the diffusion loss.
-  # R_F< 0.01	Very small auxiliary loss contribution
-  # R_F 0.01–0.05	Conservative contribution
-  # R_F 0.05–0.10	Moderate contribution
-  # R_F 0.10–0.30	Increasing influence worth monitoring
-  # R_F > 0.30	Investigate possible interference with action learning
+
+  # Force-loss contribution ratio:
+  #
+  # R_F = lambda_force * L_force / (abs(L_ACT) + epsilon)
+  #
+  # This measures relative scalar loss contributions,
+  # not the ratio of gradient magnitudes.
+  #
+  # Suggested initial diagnostic:
+  # R_F < 0.01       Very small auxiliary contribution
+  # R_F = 0.01-0.05  Conservative contribution
+  # R_F = 0.05-0.10  Moderate contribution
+  # R_F = 0.10-0.30  Increasing influence; monitor ACT loss
+  # R_F > 0.30       Investigate possible interference
 
   # Recommended for force dreaming.
   # flow_loss 

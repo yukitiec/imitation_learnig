@@ -13,7 +13,7 @@ dataset:
   image_processing: {enabled: true, method: dis}
 
 model:
-  initial_policy: /workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/last/pretrained_model
+  initial_policy: /workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/best
   horizon: 32 # effective horizon to predict.
   n_obs_steps: 2
   n_action_steps: 8 # 0.133 seconds. actually executed number of action sequence
@@ -34,17 +34,19 @@ model:
   # Force targets are standardized using training-set F/T statistics.
   # Smaller values prioritize action imitation.
   # Compare 0.0005, 0.001, 0.002 and 0.005.
-  # Then calculate:
-  # $R_F=\frac{\lambda_F\mathcal L_{\mathrm{force}}}{\mathcal L_{\mathrm{diffusion}}+\epsilon}$
-  # This gives a useful initial diagnostic.
-  # Initially aim for:
-  # \boxed{R_F \lesssim 0.1}
-  # In other words, the weighted auxiliary loss should initially be no more than approximately 10% of the diffusion loss.
-  # R_F< 0.01	Very small auxiliary loss contribution
-  # R_F 0.01–0.05	Conservative contribution
-  # R_F 0.05–0.10	Moderate contribution
-  # R_F 0.10–0.30	Increasing influence worth monitoring
-  # R_F > 0.30	Investigate possible interference with action learning
+  # Force-loss contribution ratio:
+  #
+  # R_F = lambda_force * L_force / (abs(L_ACT) + epsilon)
+  #
+  # This measures relative scalar loss contributions,
+  # not the ratio of gradient magnitudes.
+  #
+  # Suggested initial diagnostic:
+  # R_F < 0.01       Very small auxiliary contribution
+  # R_F = 0.01-0.05  Conservative contribution
+  # R_F = 0.05-0.10  Moderate contribution
+  # R_F = 0.10-0.30  Increasing influence; monitor ACT loss
+  # R_F > 0.30       Investigate possible interference
 
   num_inference_steps: 8 # number of inference steps for sampling
   noise_scheduler_type: DDIM
@@ -62,7 +64,7 @@ training:
   steps: 100000
   learning_rate: 0.00001
   weight_decay: 0.0001
-  max_grad_norm: 15.0
+  max_grad_norm: 1.0 # 1–5
   log_every_steps: 1000
 
   # Average the diffusion loss over the latest 100 steps.

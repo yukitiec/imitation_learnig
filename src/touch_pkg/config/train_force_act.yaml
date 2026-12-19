@@ -2,16 +2,30 @@ dataset:
   repo_id: local/ur5e_batting_force_train
   root: /workspace/datasets/lerobot/ur5e_batting_force_train
 
+  # Must match dataset_force_act.yaml and the converted LeRobot features.
+  # ACT uses a shared visual backbone for RGB and DIS optical flow.
+  image_processing:
+    enabled: true # if not use optical flow : false, and otherwise true
+    method: dis   # if not use optical flow : none, and otherwise dis
+    dis:
+      enabled: true
+      baseline_frames: 3 # 50 ms at 60 Hz
+      preset: ULTRAFAST
+      max_visual_motion_px: 40.0
+
+
 policy:
   type: act
   chunk_size: 32 # effective horizon in CVAE training
-  execution_horizon: 8 # actually executed horizon : 0.1 seconds
+  execution_horizon: 8 # actually executed horizon : 0.133 seconds at 60 Hz
+
 
 training:
   batch_size: 8
   steps: 100000
   log_every_steps: 1000
   checkpoint_every_steps: 25000
+  max_grad_norm: 1.0 # range : 1–5
   device: cuda
   precision: fp16
   wandb: true # register log to wandb
@@ -21,6 +35,7 @@ training:
     enabled: true
     metric: train_loss
     selection_mode: min
+
 
 output:
   directory: /workspace/outputs/touch/step7_force_act
