@@ -62,12 +62,19 @@ def evaluate(config_path: str) -> None:
         raise FileExistsError(f'{output} exists; set evaluation.overwrite=true')
     output.mkdir(parents=True, exist_ok=True)
     checkpoints = evaluation['checkpoints']
+	
     if len(checkpoints) != 1:
         raise ValueError('Evaluate one checkpoint at a time; do not average unrelated policies')
+
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     from lerobot.policies.act.modeling_act import ACTPolicy
+    from lerobot.policies.factory import make_pre_post_processors
     dataset = LeRobotDataset(data['repo_id'], root=root)
-    policy = ACTPolicy.from_pretrained(checkpoint_path(checkpoints[0])).to(device).eval()
+    checkpoint = checkpoint_path(checkpoints[0])
+    policy = ACTPolicy.from_pretrained(checkpoint).to(device).eval()
+    preprocessor, postprocessor = make_pre_post_processors(policy.config, checkpoint)
+    if getattr(policy.config, 'temporal_ensemble_coeff', None) is not None:
+        raise ValueError('This two-protocol evaluator requires temporal_ensemble_coeff=None')
     if not hasattr(policy, 'reset') or not hasattr(policy, 'select_action'):
         raise RuntimeError('Installed ACTPolicy lacks reset/select_action queue API')
     # Converted validation episodes must be in the same order as raw episodes.
@@ -122,14 +129,20 @@ def evaluate(config_path: str) -> None:
                     torch.cuda.synchronize(device)
                 started = time.perf_counter()
                 with torch.inference_mode():
-                    action = policy.select_action(observation)
+                    # Match the official LeRobot inference pipeline. The policy
+                    # predicts normalized actions; the postprocessor restores
+                    # physical joint-velocity units before computing metrics.
+                    processed = preprocessor(observation)
+                    processed = {key: value.to(device) if torch.is_tensor(value) else value
+                                 for key, value in processed.items()}
+                    action = postprocessor(policy.select_action(processed))
                 if device.type == 'cuda':
                     torch.cuda.synchronize(device)
                 latency_rows.append({'protocol': protocol, 'episode': raw_id, 'frame': index,
                                      'inference_or_queue_ms': (time.perf_counter()-started)*1000,
                                      'replan': int(protocol == 'teacher_forced' or index % execution_steps == 0)})
                 vector = action.detach().cpu().numpy().reshape(-1)
-                if vector.shape != (6,):
+                if vector.shape != (6,) or not np.isfinite(vector).all():
                     raise ValueError(f'ACT returned {vector.shape}; expected six joint velocities')
                 velocities.append(vector)
             velocities = np.asarray(velocities)

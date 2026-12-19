@@ -80,6 +80,19 @@ grep -R -E \
 ```
 
 ## Start ACT deployment
+### AsyncACT implementations
+The adapter now:
+- Uses one GPU worker.
+- Separates inference from action publication.
+- Supports prefetch_remaining=0.
+- Supports positive prefetch thresholds.
+- Rejects temporal-ensembling checkpoints.
+- Discards stale action prefixes at chunk handoff.
+- Reports the number of discarded actions.
+- Important limitation: 
+```text
+The current handoff implementation uses processed-observation tick indices rather than a fully validated wall-clock scheduler. It is suitable for software testing, but its timing behavior must be validated before physical deployment.
+```
 
 ```bash
 cd ~/imitation_ws && ./start_imitation_tmux.sh

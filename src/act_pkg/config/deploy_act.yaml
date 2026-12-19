@@ -1,42 +1,29 @@
 act_inference_node:
   ros__parameters:
+    # ACT best links directly to pretrained_model; last links to numbered directory.
     checkpoints:
-      - "/workspace/outputs/act/batting_v1/seed_0/checkpoints/last/pretrained_model"
-
-    device: "cuda"
-    inference_rate_hz: 60.0 # executed number of steps is same as `execution_horizon` in train_act.yaml. Now 6 step / 60 Hz = 0.1 sec.
-    image_size: [512, 512]
-    maximum_inference_age_sec: 0.05
+      - /workspace/outputs/act/batting_v1/seed_0/checkpoints/best
+    device: cuda
+    executor_threads: 4
+    inference_rate_hz: 60.0 # Timer rate, not guaranteed achieved control frequency.
+    prefetch_remaining: 1 # 0 = no overlap; 3 = start next chunk with 3 actions remaining.
+    maximum_sampling_latency_sec: 0.15
+    image_size: [512, 512] # [width, height]
     maximum_image_age_sec: 0.10
     maximum_state_age_sec: 0.05
-
+    # Match the actual dataset conversion and checkpoint image features.
+    image_processing_method: dis # none = two RGB; dis = two RGB + two DIS RGB.
+    dis_baseline_frames: 3 # 50 ms at 60 Hz
+    dis_preset: ULTRAFAST
+    dis_max_visual_motion_px: 40.0
     physically_disabled: true
-
-    use_ee_pose: false
-    use_ee_twist: false
-    use_ft: false
 
 act_command_filter_node:
   ros__parameters:
     control_rate_hz: 100.0
-    command_timeout_sec: 0.30 # tolearant watchdog for maximum discrepancy for each action.
+    command_timeout_sec: 0.30 # Watchdog for command publication gaps.
     action_lowpass_hz: 15.0
-
-    maximum_joint_velocity:
-      - 3.14
-      - 3.14
-      - 3.14
-      - 3.14
-      - 3.14
-      - 3.14
-
-    maximum_joint_acceleration:
-      - 4.71
-      - 4.71
-      - 4.71
-      - 4.71
-      - 4.71
-      - 4.71
-
+    maximum_joint_velocity: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
+    maximum_joint_acceleration: [4.71, 4.71, 4.71, 4.71, 4.71, 4.71]
     # Keep false until the complete command path has been verified.
     start_armed: false

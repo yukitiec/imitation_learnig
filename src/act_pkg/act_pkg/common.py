@@ -17,7 +17,6 @@ JOINT_NAMES = [
     "wrist_3",
 ]
 
-
 def load_yaml(path: str | Path) -> dict[str, Any]:
     with Path(path).open("r", encoding="utf-8") as f:
         data = yaml.safe_load(f)
