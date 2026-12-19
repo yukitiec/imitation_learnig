@@ -52,6 +52,12 @@ do
     --seed "${seed}" \
 	--overwrite
 done
+
+## Select the best model based on the training loss
+act_runner train \
+  --config /workspace/src/act_pkg/config/train_act.yaml \
+  --seed 0 \
+  --select-best-only
 ```
 - **Offline evaluation**
 ```bash

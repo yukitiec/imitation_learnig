@@ -158,69 +158,46 @@ def build_manifest(resolved: dict[str, Any], output_dir: Path, command: list[str
 
 
 def run_and_capture(command: list[str], output_dir: Path) -> None:
+    """Stream LeRobot output without creating its output directory prematurely.
+
+    LeRobot requires output_dir not to exist when resume=False. A sibling log
+    survives failed training and is moved inside output_dir after success.
     """
-    Execute LeRobot training and capture its output.
-
-    The output directory must not exist before lerobot-train starts,
-    because LeRobot creates it internally when resume=False.
-    """
-
-    # Create only the parent directory.
-    output_dir.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    # Store the temporary log outside the LeRobot output directory.
-    log_path = output_dir.parent / (
-        f"{output_dir.name}_lerobot_training.log"
-    )
-
-    with log_path.open("w", encoding="utf-8") as logfile:
-        with subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        ) as process:
-
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    log_path = output_dir.parent / f'{output_dir.name}_lerobot_training.log'
+    with log_path.open('w', encoding='utf-8') as logfile:
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, encoding='utf-8', errors='replace', bufsize=1) as process:
             assert process.stdout is not None
-
             for line in process.stdout:
-                print(line, end="", flush=True)
+                print(line, end='', flush=True)
                 logfile.write(line)
-
             code = process.wait()
-
     if code:
-        raise RuntimeError(
-            f"LeRobot training failed with exit code {code}; "
-            f"see {log_path}"
-        )
-
-    # LeRobot should have created the output directory.
+        raise RuntimeError(f'LeRobot training failed with exit code {code}; see {log_path}')
     if not output_dir.is_dir():
-        raise RuntimeError(
-            f"LeRobot training completed without creating {output_dir}"
-        )
+        raise RuntimeError(f'LeRobot did not create output directory: {output_dir}')
+    shutil.move(str(log_path), str(output_dir / 'lerobot_training.log'))
 
-    # Move the completed training log into the output directory.
-    shutil.move(
-        str(log_path),
-        str(output_dir / "lerobot_training.log"),
-    )
 
 def train(config_path: str, seed_override: int | None = None,
-          dry_run: bool = False, overwrite: bool = False) -> None:
+          dry_run: bool = False, overwrite: bool = False,
+          select_best_only: bool = False) -> None:
     resolved = load_resolved_configuration(config_path, seed_override)
     root = resolved['output_root']
     output = root / f"seed_{resolved['seed']}"
     manifest_path = root / f"seed_{resolved['seed']}_training_manifest.json"
     ensure_safe_seed_path(output, root)
     command = build_command(resolved, output)
+    if select_best_only:
+        # Post-process an already completed run without invoking training,
+        # deleting checkpoints, or touching the training log.
+        if not output.is_dir():
+            raise FileNotFoundError(output)
+        report = select_best(output, int(resolved['training']['log_every_steps']),
+                             bool(resolved['best'].get('enabled', False)))
+        print('[Best ACT]', report.get('status') if report else 'disabled')
+        return
     print('Executing:', shlex.join(command), flush=True)
     if dry_run:
         return  # Do not mutate disk in dry run.
@@ -235,10 +212,12 @@ def train(config_path: str, seed_override: int | None = None,
     remove_pending_manifest(manifest_path, root)
     write_json(manifest_path, build_manifest(resolved, output, command))
     run_and_capture(command, output)
+    # Training succeeded. Finalize the manifest even if best selection is
+    # unavailable due to differences in LeRobot log/checkpoint formats.
+    shutil.move(str(manifest_path), str(output / 'training_manifest.json'))
     report = select_best(output, int(resolved['training']['log_every_steps']),
                          bool(resolved['best'].get('enabled', False)))
-    shutil.move(str(manifest_path), str(output / 'training_manifest.json'))
-    if report:
+    if report and report.get('status') == 'selected':
         print(f"[Best ACT] step={report['winner']['step']} loss={report['winner']['loss']:.6f}")
 
 
@@ -248,8 +227,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument('--seed', type=int)
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--overwrite', action='store_true')
+    parser.add_argument('--select-best-only', action='store_true',
+                        help='Post-process an existing completed run without retraining')
     args = parser.parse_args(argv)
-    train(args.config, args.seed, args.dry_run, args.overwrite)
+    if args.select_best_only and (args.overwrite or args.dry_run):
+        parser.error("--select-best-only cannot be combined with --overwrite or --dry-run")
+    train(args.config, args.seed, args.dry_run, args.overwrite, args.select_best_only)
 
 
 if __name__ == '__main__':

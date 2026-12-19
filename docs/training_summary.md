@@ -8,6 +8,12 @@ cd ~/imitation_ws && sudo \
   --preserve-env=WANDB_API_KEY,HF_TOKEN \
   ./scripts/train_all_models.sh
 ```
+- **Run training all except act_pkg**
+```bash
+cd ~/imitation_ws && sudo --preserve-env=WANDB_API_KEY,HF_TOKEN \
+  env MODELS=force_act,force_dream_act,diffusion,force_diffusion,force_dream_diffusion,flow,force_flow,force_dream_flow \
+  ./scripts/train_all_models.sh
+```
 - **Run training of designated models**
 ```bash
 cd ~/imitation_ws && sudo --preserve-env=WANDB_API_KEY,HF_TOKEN \

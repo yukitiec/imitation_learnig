@@ -4,6 +4,7 @@ import argparse
 import importlib
 from collections.abc import Sequence
 
+# Lazy imports prevent ROS dependencies from loading during training.
 COMMANDS = {
     'validate': 'touch_pkg.dataset_validator',
     'prepare': 'touch_pkg.prepare_force',

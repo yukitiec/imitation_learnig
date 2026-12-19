@@ -60,6 +60,12 @@ do
     --seed "${seed}" \
     --overwrite
 done
+
+## select best model
+diffusion_runner train \
+  --config /workspace/src/diffusion_pkg/config/train_diffusion.yaml \
+  --seed 0 \
+  --select-best-only
 ```
 
 - **Force-conditioned DP**:
@@ -77,6 +83,12 @@ do
     --seed "${seed}" \
     --overwrite
 done
+
+## select best model
+diffusion_runner train \
+  --config /workspace/src/diffusion_pkg/config/train_force_diffusion.yaml \
+  --seed 0 \
+  --select-best-only
 ```
 - **Force-dreaming DP**:
 - Force is predicted based on MLP(512,512) force head on top of action (U-Net).

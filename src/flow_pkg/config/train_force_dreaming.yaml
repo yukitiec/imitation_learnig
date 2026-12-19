@@ -31,6 +31,7 @@ training:
   num_workers: 2
   steps: 100000
   lr: 0.0001
+  grad_clip_norm: 1.0
   checkpoint_every_steps: 25000
   lambda_force: 0.002
   # select from (0.0005,0.001,0.002,0.003,0.004,0.005,0.006,0.007,0.008,0.009,0.01, 0.05, 0.1)
