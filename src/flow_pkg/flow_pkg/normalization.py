@@ -25,6 +25,8 @@ class MeanStdNormalizer(nn.Module):
                   'state_min': state_min, 'state_max': state_max,
                   'action_min': action_min, 'action_max': action_max,
                   'force_min': force_min, 'force_max': force_max}
+		
+		# STATE & ACTION => MIN_MAX normalizeation in the same way as DP.
         if self.mode == 'MIN_MAX':
             for key in ('state_min', 'state_max', 'action_min', 'action_max'):
                 if values[key] is None:

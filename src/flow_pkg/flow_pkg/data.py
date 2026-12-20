@@ -41,6 +41,7 @@ class FlowDataset(Dataset):
         return len(self.base)
 
     def __getitem__(self, index):
+		# nromalize image 
         row = self.base[index]
         state = torch.as_tensor(row['observation.state']).float()
         action = torch.as_tensor(row['action']).float()

@@ -2,15 +2,30 @@ flow_inference_node:
   ros__parameters:
     policy_mode: force_dreaming
     checkpoints:
-    - /workspace/outputs/flow/force_dreaming/seed_0/checkpoints/last/pretrained_model
+      - /workspace/outputs/flow/force_dreaming/lambda_0.1/seed_0/checkpoints/best/pretrained_model
     device: cuda
     executor_threads: 4
-    inference_rate_hz: 60.0
-    prefetch_remaining: 4 # how many action is enough to compensate for sampling time. 110 ms -> 8 for action_steps _ 12
+    inference_rate_hz: 60.0 # Nominal action-publication rate, not a guarantee.
+    prefetch_remaining: 4 # Fixed minimum; measured P95 latency may trigger earlier.
+    expected_sampling_latency_sec: 0.08 # Initial estimate until measured samples exist.
+    prefetch_margin_sec: 0.02
+    blend_steps: 3 # Smoothstep transition, nominally 50 ms at 60 Hz.
+    max_transition_jump: 0.5 # 6D joint-velocity L2 difference [rad/s].
     maximum_sampling_latency_sec: 0.15
-    image_size:
-    - 512
-    - 512
-    maximum_image_age_sec: 0.1
+    maximum_plan_age_sec: 0.25
+    # Match checkpoint and converted dataset: none = two RGB, dis = RGB + flow.
+    image_processing_method: dis
+    dis_baseline_frames: 3
+    dis_preset: ULTRAFAST
+    dis_max_visual_motion_px: 40.0 # Replace with actual conversion setting.
+    image_size: [512, 512] # [width, height]
+    maximum_image_age_sec: 0.10
     maximum_state_age_sec: 0.05
     physically_disabled: true
+    # Force modes use the calibrated Touch 12D observation buffer.
+    wrench_topic: /ur_ft
+    ft_calibration_samples: 60
+    calibration_max_force_std: 0.5
+    calibration_max_torque_std: 0.05
+    clip_force_newton: 200.0
+    clip_torque_newton_meter: 20.0

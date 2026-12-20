@@ -79,10 +79,11 @@ class FlowPolicy(nn.Module):
         self.last_weighted_force = torch.tensor(0.0)
         self.normalizer = MeanStdNormalizer(config.state_dim, config.action_dim,
                                             mode=config.normalization_mode)
-        vision_kwargs = dict(image_size=tuple(config.image_size), backbone=config.vision_backbone,
-                             pretrained_backbone_weights=config.pretrained_backbone_weights,
-                             use_group_norm=config.use_group_norm,
-                             spatial_softmax_num_keypoints=config.spatial_softmax_num_keypoints)
+        vision_kwargs = dict(
+			image_size=tuple(config.image_size), backbone=config.vision_backbone,
+			pretrained_backbone_weights=config.pretrained_backbone_weights,
+			use_group_norm=config.use_group_norm,
+			spatial_softmax_num_keypoints=config.spatial_softmax_num_keypoints)
         self.left_image_encoder = LeRobotVisionEncoder(**vision_kwargs)
         self.right_image_encoder = (self.left_image_encoder if config.shared_image_encoder
                                     else LeRobotVisionEncoder(**vision_kwargs))

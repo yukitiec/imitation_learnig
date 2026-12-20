@@ -1,713 +1,568 @@
 # Update for Runtime (Deployment) Files
 - I need to update runtime files to accomodate optical flow-image including or not according to yaml file settings.
 - Additionally, as revealed in `act_pkg` implementations, preprocessing and postprocessing should be separately performed.
-- I will update runtime and evaluation files for `touch_pkg`, `diffusion_pkg` and `flow_pkg`.
+- I will update runtime and evaluation files for `flow_pkg`.
 	- I also check training pipeline to check whehter training properly handles data.
-- Second, I will update `touch_pkg`.
-- Regarding `touch_pkg`, not only optical flow computation but also AsyncACT modules do I need in the same way as `act_pkg`.
-- What I need to revise would be `touch_pkg/touch_pkg/{observation_buffer.py, policy_adapter.py, inference_node.py, runner.py (optional)}` for deployment, `touch_pkg/touch_pkg/{evaluate_force_dreaming.py, evaluate_force_act.py, evaluation_wrench.py}` and `touch_pkg/config/{deploy_force_act.yaml, deploy_force_dreaming.yaml}`. For training, I need to check `touch_pkg/touch_pkg/{train_force_act.py, train_force_dreaming.py}`
-- Please refer to  `act_pkg/act_pkg/ {observation_buffer.py, policy_adapter.py, inference_node.py}`, `act_pkg/config/deploy_async_baseline.yaml` for AsyncACT.
+	- I guess `flow_pkg` already handles normalizeation and denormalization is properly handled, but just for censorships.
+- Fourth, I will update `flow_pkg`.
+- Regarding `flow_pkg`, not only optical flow computation but also refactoring of AsyncDP modules do I need in the same way as `diffusion_pkg`.
+
+- Please refer to referential implementations and diffusion pkg.
 - Please leave original and meaningful comments.
 - Please maintain the human-readable format.
 
+## Normalization tips
+- ACT 	: MEAN_STD for every information.
+- DP 	: MIN_MAX for state/action, and MEAN_STD for vision.
+	- Force also should be MEAN_STD ?
+
+### LeRobot
+- in dataset creation, stats are saved in meta data.
+- ACT adopts MEAN_STD for action normalization following the original paper.
+- in runtime, preprocessing and post processing should be applied after select_actions.
+- → State, vision, action → MEAN_STD
+```text
+Why MEAN_STD Works Best for ACT
+
+Equal gradient weighting. ACT minimizes L1 reconstruction loss across all action joints simultaneously. Scaling every joint to zero mean and unit variance (σ = 1) prevents large-range joints (like shoulder rotation) from dominating the loss over small-range joints (like fine gripper fingers).
+Outlier resilience. Unlike MIN_MAX, a single noisy spike or extreme joint limit in your teleoperation dataset won't squish the rest of your normal motion data into a tiny numerical band.
+Architectural alignment. The CVAE encoder and Transformer layers in ACT expect inputs and targets centered around 0 with standard normal variance, making weight initialization and KL-divergence regularization behave predictably.
+```
+
+- **Diffusion Policy**
+- Unlike ACT, Diffusion Policy in LeRobot uses MIN_MAX normalization by default for both actions and states, while keeping MEAN_STD for visual inputs.
+- check compatibility with flow matching implementations.
+- STATE, action → MIN_MAX
+- vision → MEAN_STD
+- force will be → MEAN_STD because it may be noisier than proprioception? (check in DP.) this would be bettes considering denoising sampling steps.
+```text
+Why MIN_MAX Is Used for Diffusion Policy
+
+Bounded denoising range. Diffusion models iteratively add and remove Gaussian noise (typically \(\mathcal{N}(0, 1)\)) over a fixed number of steps. Scaling actions and states strictly to \([-1, 1]\) via MIN_MAX matches the expected signal-to-noise ratio of the DDPM/DDIM noise schedulers.
+Sample clipping. By default, DiffusionConfig sets clip_sample: true and clip_sample_range: 1.0. During inference, the denoiser clips predicted action values to \([-1, 1]\) at each reverse step to prevent divergence—which only works cleanly when ground-truth actions live in \([-1, 1]\). [1, 2]
+```
+
 ## Files
+### `/flow_pkg/config/deploy_baseline.yaml`
+```yaml
+flow_inference_node:
+  ros__parameters:
+    policy_mode: baseline
+    checkpoints:
+    - /workspace/outputs/flow/baseline/seed_0/checkpoints/last/pretrained_model
+    device: cuda
+    executor_threads: 4
+    inference_rate_hz: 60.0 # 60 Hz
+    prefetch_remaining: 4 # how many action is enough to compensate for sampling time. 110 ms -> 8 for action_steps _ 12
+    maximum_sampling_latency_sec: 0.15
+    image_size:
+    - 512
+    - 512
+    maximum_image_age_sec: 0.1
+    maximum_state_age_sec: 0.05
+    physically_disabled: true
 
-### `touch_pkg/touch_pkg/observation_buffer.py`
-```python
-from __future__ import annotations
-
-from collections import deque
-from dataclasses import dataclass
-from threading import RLock
-from typing import Any
-
-import cv2
-import numpy as np
-import rclpy
-from cv_bridge import CvBridge
-from sensor_msgs.msg import JointState
-from std_msgs.msg import Float64MultiArray
-
-from act_pkg.observation_buffer import ObservationSnapshot
-from cam_pkg.msg import SynchronizedImages
-
-DOF = 6
-STATE_DIM = 12
-
-
-@dataclass(frozen=True)
-class ForceCalibrationConfig:
-    samples: int = 60
-    clip_force_newton: float = 200.0
-    clip_torque_newton_meter: float = 20.0
-    maximum_std_force_newton: float = 0.5
-    maximum_std_torque_newton_meter: float = 0.05
-
-    def validate(self) -> None:
-        if self.samples < 10:
-            raise ValueError("force calibration requires at least 10 samples")
-        for name, value in {
-            "clip_force_newton": self.clip_force_newton,
-            "clip_torque_newton_meter": self.clip_torque_newton_meter,
-            "maximum_std_force_newton": self.maximum_std_force_newton,
-            "maximum_std_torque_newton_meter": self.maximum_std_torque_newton_meter,
-        }.items():
-            if not np.isfinite(value) or value <= 0.0:
-                raise ValueError(f"{name} must be finite and positive")
-
-
-@dataclass(frozen=True)
-class _TimedArray:
-    stamp_ns: int
-    value: np.ndarray
-
-
-@dataclass(frozen=True)
-class _TimedImages:
-    stamp_ns: int
-    left_rgb: np.ndarray
-    right_rgb: np.ndarray
-
-
-class ForceObservationBuffer:
-    """Thread-safe 12D force observation buffer with stationary bias calibration."""
-
-    def __init__(
-        self,
-        node: rclpy.node.Node,
-        *,
-        image_size: tuple[int, int],
-        maximum_image_age_sec: float,
-        maximum_state_age_sec: float,
-        calibration: ForceCalibrationConfig,
-        wrench_topic: str = "/ur_ft",
-        callback_group=None,
-    ) -> None:
-        calibration.validate()
-        width, height = map(int, image_size)
-        if width <= 0 or height <= 0:
-            raise ValueError("image_size must be positive (width, height)")
-        for name, value in {
-            "maximum_image_age_sec": maximum_image_age_sec,
-            "maximum_state_age_sec": maximum_state_age_sec,
-        }.items():
-            if not np.isfinite(value) or value <= 0.0:
-                raise ValueError(f"{name} must be finite and positive")
-        if not wrench_topic.startswith("/"):
-            raise ValueError("wrench_topic must be absolute")
-
-        self._node = node
-        self._bridge = CvBridge()
-        self._width = width
-        self._height = height
-        self._maximum_image_age_sec = float(maximum_image_age_sec)
-        self._maximum_state_age_sec = float(maximum_state_age_sec)
-        self._calibration = calibration
-        self._lock = RLock()
-        self._images: _TimedImages | None = None
-        self._q_robot: _TimedArray | None = None
-        self._raw_wrench: _TimedArray | None = None
-        self._calibration_samples: deque[np.ndarray] = deque(maxlen=calibration.samples)
-        self._bias: np.ndarray | None = None
-        self._last_unstable_warning_ns = 0
-        self._last_image_error_ns = 0
-
-        sensor_qos = rclpy.qos.qos_profile_sensor_data
-        self._subscriptions = (
-            node.create_subscription(
-                SynchronizedImages,
-                "/camera/synchronized_images",
-                self._image_callback,
-                sensor_qos,
-                callback_group=callback_group,
-            ),
-            node.create_subscription(
-                JointState,
-                "/q_robot",
-                self._state_callback,
-                sensor_qos,
-                callback_group=callback_group,
-            ),
-            node.create_subscription(
-                Float64MultiArray,
-                wrench_topic,
-                self._wrench_callback,
-                sensor_qos,
-                callback_group=callback_group,
-            ),
-        )
-
-    @staticmethod
-    def _stamp_ns(stamp: Any) -> int:
-        return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
-
-    @staticmethod
-    def _age_sec(now_ns: int, stamp_ns: int, name: str) -> float:
-        age = (now_ns - stamp_ns) * 1.0e-9
-        if not np.isfinite(age) or age < 0.0:
-            raise RuntimeError(f"{name} has invalid age: {age:.6f} s")
-        return age
-
-    @property
-    def calibrated(self) -> bool:
-        with self._lock:
-            return self._bias is not None
-
-    @property
-    def calibration_progress(self) -> tuple[int, int]:
-        with self._lock:
-            return len(self._calibration_samples), self._calibration.samples
-
-    @property
-    def calibration_bias(self) -> np.ndarray | None:
-        with self._lock:
-            return None if self._bias is None else self._bias.copy()
-
-    def reset_calibration(self) -> None:
-        with self._lock:
-            self._calibration_samples.clear()
-            self._bias = None
-            self._raw_wrench = None
-            self._last_unstable_warning_ns = 0
-        self._node.get_logger().warning(
-            "F/T calibration reset; inference is blocked until recalibration."
-        )
-
-    def _image_callback(self, message: SynchronizedImages) -> None:
-        try:
-            stamp_ns = self._stamp_ns(message.header.stamp)
-            if stamp_ns <= 0:
-                raise ValueError("synchronized image stamp is not positive")
-            left = self._bridge.imgmsg_to_cv2(message.image1, desired_encoding="rgb8")
-            right = self._bridge.imgmsg_to_cv2(message.image2, desired_encoding="rgb8")
-            if left.size == 0 or right.size == 0:
-                raise ValueError("empty synchronized image")
-            if left.shape[:2] != (self._height, self._width):
-                left = cv2.resize(left, (self._width, self._height), interpolation=cv2.INTER_AREA)
-            if right.shape[:2] != (self._height, self._width):
-                right = cv2.resize(right, (self._width, self._height), interpolation=cv2.INTER_AREA)
-            expected = (self._height, self._width, 3)
-            if left.shape != expected or right.shape != expected:
-                raise ValueError(f"invalid RGB image shapes: {left.shape}, {right.shape}")
-            with self._lock:
-                self._images = _TimedImages(
-                    stamp_ns,
-                    np.ascontiguousarray(left).copy(),
-                    np.ascontiguousarray(right).copy(),
-                )
-        except Exception as error:
-            now_ns = self._node.get_clock().now().nanoseconds
-            if now_ns - self._last_image_error_ns >= 1_000_000_000:
-                self._last_image_error_ns = now_ns
-                self._node.get_logger().error(f"Image conversion failed: {error}")
-
-    def _state_callback(self, message: JointState) -> None:
-        if len(message.position) < DOF:
-            return
-        value = np.asarray(message.position[:DOF], dtype=np.float32)
-        if value.shape != (DOF,) or not np.isfinite(value).all():
-            return
-        stamp_ns = self._stamp_ns(message.header.stamp)
-        if stamp_ns <= 0:
-            stamp_ns = self._node.get_clock().now().nanoseconds
-        with self._lock:
-            self._q_robot = _TimedArray(stamp_ns, value.copy())
-
-    def _wrench_callback(self, message: Float64MultiArray) -> None:
-        if len(message.data) != DOF:
-            return
-        value = np.asarray(message.data, dtype=np.float32)
-        if value.shape != (DOF,) or not np.isfinite(value).all():
-            return
-        stamp_ns = self._node.get_clock().now().nanoseconds
-        with self._lock:
-            self._raw_wrench = _TimedArray(stamp_ns, value.copy())
-            if self._bias is not None:
-                return
-            self._calibration_samples.append(value.copy())
-            if len(self._calibration_samples) < self._calibration.samples:
-                return
-            window = np.stack(tuple(self._calibration_samples), axis=0)
-            std = window.std(axis=0, dtype=np.float64)
-            stationary = bool(
-                np.all(std[:3] <= self._calibration.maximum_std_force_newton)
-                and np.all(std[3:] <= self._calibration.maximum_std_torque_newton_meter)
-            )
-            if stationary:
-                self._bias = window.mean(axis=0, dtype=np.float64).astype(np.float32)
-                self._node.get_logger().info(
-                    f"F/T calibration complete: bias={self._bias.tolist()}, std={std.tolist()}"
-                )
-            elif stamp_ns - self._last_unstable_warning_ns >= 1_000_000_000:
-                self._last_unstable_warning_ns = stamp_ns
-                self._node.get_logger().warning(
-                    f"F/T calibration window is not stationary: std={std.tolist()}"
-                )
-
-    def snapshot(self) -> ObservationSnapshot:
-        now_ns = self._node.get_clock().now().nanoseconds
-        with self._lock:
-            images = self._images
-            q_robot = self._q_robot
-            raw_wrench = self._raw_wrench
-            bias = None if self._bias is None else self._bias.copy()
-            calibration_count = len(self._calibration_samples)
-            if images is None:
-                image_stamp_ns = 0
-                left = right = None
-            else:
-                image_stamp_ns = images.stamp_ns
-                left = images.left_rgb.copy()
-                right = images.right_rgb.copy()
-            q_value = None if q_robot is None else q_robot.value.copy()
-            q_stamp_ns = 0 if q_robot is None else q_robot.stamp_ns
-            wrench_value = None if raw_wrench is None else raw_wrench.value.copy()
-            wrench_stamp_ns = 0 if raw_wrench is None else raw_wrench.stamp_ns
-
-        if left is None or right is None:
-            raise RuntimeError("camera pair unavailable")
-        if q_value is None:
-            raise RuntimeError("robot state unavailable")
-        if wrench_value is None:
-            raise RuntimeError("F/T sample unavailable")
-        if bias is None:
-            raise RuntimeError(
-                f"F/T calibration incomplete: {calibration_count}/{self._calibration.samples}"
-            )
-        image_age = self._age_sec(now_ns, image_stamp_ns, "camera pair")
-        state_age = self._age_sec(now_ns, q_stamp_ns, "robot state")
-        wrench_age = self._age_sec(now_ns, wrench_stamp_ns, "F/T sample")
-        if image_age > self._maximum_image_age_sec:
-            raise RuntimeError(f"camera pair stale: {image_age:.4f} s")
-        if state_age > self._maximum_state_age_sec:
-            raise RuntimeError(f"robot state stale: {state_age:.4f} s")
-        if wrench_age > self._maximum_state_age_sec:
-            raise RuntimeError(f"F/T sample stale: {wrench_age:.4f} s")
-
-        calibrated_ft = wrench_value - bias
-        calibrated_ft[:3] = np.clip(
-            calibrated_ft[:3],
-            -self._calibration.clip_force_newton,
-            self._calibration.clip_force_newton,
-        )
-        calibrated_ft[3:] = np.clip(
-            calibrated_ft[3:],
-            -self._calibration.clip_torque_newton_meter,
-            self._calibration.clip_torque_newton_meter,
-        )
-        state = np.concatenate((q_value, calibrated_ft), axis=0).astype(np.float32, copy=False)
-        if state.shape != (STATE_DIM,) or not np.isfinite(state).all():
-            raise RuntimeError(f"Invalid force-conditioned state: {state.shape}")
-        return ObservationSnapshot(
-            stamp_ns=max(image_stamp_ns, q_stamp_ns, wrench_stamp_ns),
-            state=state,
-            left_rgb=left,
-            right_rgb=right,
-            ee_pose=None,
-            ee_twist=None,
-            force_torque=calibrated_ft.astype(np.float32, copy=False),
-            image_age_sec=image_age,
-            state_age_sec=max(state_age, wrench_age),
-        )
+```
+### `/flow_pkg/config/deploy_force_dreaming.yaml`
+```yaml
+flow_inference_node:
+  ros__parameters:
+    policy_mode: force_dreaming
+    checkpoints:
+    - /workspace/outputs/flow/force_dreaming/seed_0/checkpoints/last/pretrained_model
+    device: cuda
+    executor_threads: 4
+    inference_rate_hz: 60.0
+    prefetch_remaining: 4 # how many action is enough to compensate for sampling time. 110 ms -> 8 for action_steps _ 12
+    maximum_sampling_latency_sec: 0.15
+    image_size:
+    - 512
+    - 512
+    maximum_image_age_sec: 0.1
+    maximum_state_age_sec: 0.05
+    physically_disabled: true
 
 ```
 
-## `touch_pkg/touch_pkg/policy_adapter.py`
-```python
-from __future__ import annotations
-
-import json
-from pathlib import Path
-from typing import Iterable
-
-import numpy as np
-
-from act_pkg.policy_adapter import ACTPolicyAdapter
-from act_pkg.observation_buffer import ObservationSnapshot
-
-
-class ForceACTPolicyAdapter(ACTPolicyAdapter):
-    """Deploys Step 7 or Step 8 checkpoints through the same ACT action path.
-
-    Force-dreaming's auxiliary head is training-only. Deployment intentionally
-    loads only `pretrained_model`, exactly like force-conditioned ACT.
-    """
-
-    SUPPORTED_MODES = {"force_conditioned", "force_dreaming"}
-
-    def __init__(
-        self,
-        checkpoints: Iterable[str | Path],
-        *,
-        policy_mode: str,
-        device: str = "cuda",
-    ) -> None:
-        if policy_mode not in self.SUPPORTED_MODES:
-            raise ValueError(
-                f"policy_mode must be one of {sorted(self.SUPPORTED_MODES)}"
-            )
-        self.policy_mode = policy_mode
-        resolved = [self._deployment_checkpoint(Path(value), policy_mode) for value in checkpoints]
-        super().__init__(resolved, device)
-        for checkpoint, policy in zip(resolved, self.policies, strict=True):
-            shapes = getattr(policy.config, "input_features", None)
-            if shapes is not None:
-                feature = shapes.get("observation.state")
-                shape = getattr(feature, "shape", None)
-                if shape is not None and tuple(shape) != (12,):
-                    raise ValueError(
-                        f"Checkpoint {checkpoint} expects state {shape}, not [12]"
-                    )
-
-    @staticmethod
-    def _deployment_checkpoint(path: Path, mode: str) -> Path:
-        path = path.expanduser().resolve()
-        candidates = [path, path / "pretrained_model"]
-        for candidate in candidates:
-            if candidate.is_dir() and any(
-                (candidate / name).is_file()
-                for name in ("model.safetensors", "pytorch_model.bin", "model.pt", "model.pth")
-            ):
-                if mode == "force_dreaming" and candidate.name != "pretrained_model":
-                    nested = candidate / "pretrained_model"
-                    if nested.is_dir():
-                        return nested
-                return candidate
-        raise FileNotFoundError(f"No deployable ACT pretrained_model under {path}")
-
-    def predict(self, observation: ObservationSnapshot) -> tuple[np.ndarray, np.ndarray]:
-        if observation.state.shape != (12,):
-            raise RuntimeError(
-                f"Force ACT requires 12D [q_robot, ft] state; got {observation.state.shape}"
-            )
-
-        return super().predict(observation)
+### `/flow_pkg/config/deploy_force.yaml`
+```yaml
+flow_inference_node:
+  ros__parameters:
+    policy_mode: force_conditioned
+    checkpoints:
+    - /workspace/outputs/flow/force/seed_0/checkpoints/last/pretrained_model
+    device: cuda
+    executor_threads: 4
+    inference_rate_hz: 60.0 # how many action is enough to compensate for sampling time. 110 ms -> 8 for action_steps _ 12
+    prefetch_remaining: 4 # p99 latency = 62 ms for ODE steps = 8. 
+    # n_action_steps = 8 and prefetch_remainng=4. how many action is enough to compensate for sampling time. 110 ms -> 8 for action_steps _ 12
+    maximum_sampling_latency_sec: 0.15
+    image_size:
+    - 512
+    - 512
+    maximum_image_age_sec: 0.1
+    maximum_state_age_sec: 0.05
+    physically_disabled: true
 
 ```
 
-## `touch_pkg/touch_pkg/inference_node.py`
+### `/flow_pkg/flow_pkg/evaluate_figures.py`
 ```python
-from __future__ import annotations
+"""Two-protocol Flow Matching evaluation with optional force-dreaming diagnostics.
 
+Teacher-forced: independently resample each frame. Chunked replay: sample
+once per execution block and consume the same chunk. Both use recorded
+observations, so neither constitutes closed-loop robot evaluation.
+"""
+from __future__ import annotations
+import csv
 import json
 import time
+from collections import defaultdict
+from pathlib import Path
+import numpy as np
+import torch
+from .evaluation_references import References,raw_trajectories,derivative,filtered_velocity,integrate
+from .evaluation_conditions import read_mapping,condition,hit_frames
+from .evaluation_metrics import stats,fk_errors
+from .evaluation_plots import boxplot, wrench_series_plot, wrench_error_boxplots
+from .evaluation_wrench import evaluate_wrench
+
+
+def write_csv(path,rows):
+    if not rows:raise ValueError(f'No results: {path}')
+    path.parent.mkdir(parents=True,exist_ok=True)
+    with path.open('w',newline='',encoding='utf-8') as f:
+        writer=csv.DictWriter(f,fieldnames=list(rows[0]));writer.writeheader();writer.writerows(rows)
+
+def model_path(path):
+    p=Path(path).expanduser().resolve()
+    for candidate in (p,p/'pretrained_model'):
+        if (candidate/'model.pt').is_file() and (candidate/'config.json').is_file():return candidate
+    raise FileNotFoundError(f'Flow checkpoint not found: {p}')
+
+def as_observation(sample,device,mode):
+    keys=['state','left','right']+(['left_flow','right_flow'] if mode=='dis' else [])
+    missing=[k for k in keys if k not in sample]
+    if missing:raise KeyError(f'Missing observations: {missing}')
+    return {k:sample[k].unsqueeze(0).to(device) for k in keys}
+
+def sample_plan(model,obs,seed):
+    generator=torch.Generator(device=obs['state'].device).manual_seed(seed)
+    noise=torch.randn((1,model.config.horizon,6),device=obs['state'].device,generator=generator)
+    return model.sample(obs['state'],obs['left'],obs['right'],noise=noise,
+        left_flow=obs.get('left_flow'),right_flow=obs.get('right_flow'),
+        return_force=model.config.force_dreaming)
+
+def evaluate_with_figures(args):
+    from .runner import read_config,dataset_from_config
+    from .model import FlowPolicy
+    cfg=read_config(args.config);ev=cfg['evaluation'];ds=cfg['dataset']
+    references=References.from_dict(ev.get('references'))
+    paths=ev['checkpoints']
+    if len(paths)!=1:raise ValueError('Use one checkpoint per evaluation to avoid mixing policy trajectories')
+    device=torch.device(ev.get('device','cuda'))
+    if device.type=='cuda' and not torch.cuda.is_available():raise RuntimeError('CUDA unavailable')
+    model=FlowPolicy.load(model_path(paths[0]),device).eval()
+    if int(model.config.n_action_steps)<int(ev.get('execution_steps',8)):
+        raise ValueError('execution_steps exceeds checkpoint n_action_steps')
+    execution=int(ev.get('execution_steps',8));fps=float(ds.get('fps',60))
+    seeds=[int(s) for s in ev.get('noise_seeds',[0,1,2,3,4])]
+    if not seeds:raise ValueError('At least one noise seed required')
+    dataset=dataset_from_config(cfg,model.config)
+    grouped=defaultdict(list)
+    for i in range(len(dataset)):
+        item=dataset[i]
+        if 'episode_index' not in item or 'frame_index' not in item:
+            raise ValueError('FlowDataset must provide episode_index and frame_index')
+        grouped[int(torch.as_tensor(item['episode_index']).item())].append(item)
+    if len(grouped)!=24:raise ValueError(f'Expected 24 validation episodes, got {len(grouped)}')
+    mapping=read_mapping(ev['positions_csv']);hits=hit_frames(ev['hit_csv'])
+    output=Path(ev['output']).expanduser().resolve();root=output.parent
+    if output.exists() and not ev.get('overwrite',False):raise FileExistsError(output)
+    rows=[];episodes=[];distributions=defaultdict(list);episode_means=defaultdict(list)
+    force_rows=[];latencies=[];impact_times={};wrench_reports=[]
+    with torch.inference_mode():
+      for raw_episode,internal in zip(range(101,125),sorted(grouped),strict=True):
+        samples=sorted(grouped[internal],key=lambda s:int(torch.as_tensor(s['frame_index']).item()))
+        frame_ids=[int(torch.as_tensor(s['frame_index']).item()) for s in samples]
+        if frame_ids!=list(range(len(samples))):raise ValueError(f'Nonconsecutive frame indices: {raw_episode}')
+        times,sources=raw_trajectories(Path(ds['raw_root']),raw_episode)
+        if len(times)!=len(samples):raise ValueError(f'Raw/converted frame count mismatch: {raw_episode}')
+        hit=hits[raw_episode]
+        if hit not in frame_ids:raise ValueError(f'Impact frame absent: {raw_episode}')
+        t_hit=times[hit];impact_times[raw_episode]=float(t_hit);group=condition(raw_episode);sub=f'{group}_{mapping[raw_episode]}'
+        target_v=derivative(sources[references.action_prediction],times)
+        accel_v=filtered_velocity(sources[references.acceleration],times,
+                                  ev.get('target_velocity_lowpass_hz',5.0))
+        target_acc=derivative(accel_v,times)
+        for protocol in ('teacher_forced','chunked_replay'):
+          predictions=[];wrench=[];wrench_predictions=[];wrench_targets=[];wrench_times=[]
+          for i,sample in enumerate(samples):
+            obs=as_observation(sample,device,model.config.image_processing_method)
+            if protocol=='teacher_forced' or i%execution==0:
+              plans=[];force_plans=[]
+              for seed in seeds:
+                if device.type=='cuda':torch.cuda.synchronize(device)
+                start=time.perf_counter()
+                output_plan=sample_plan(model,obs,seed+raw_episode*100003+i)
+                if device.type=='cuda':torch.cuda.synchronize(device)
+                latencies.append({'episode':raw_episode,'protocol':protocol,'frame':i,'seed':seed,
+                                  'latency_ms':(time.perf_counter()-start)*1000})
+                action,ft=output_plan if isinstance(output_plan,tuple) else (output_plan,None)
+                plans.append(action[0].detach().cpu().numpy())
+                if ft is not None:force_plans.append(ft[0].detach().cpu().numpy())
+              action_plan=np.mean(plans,axis=0)
+              ft_plan=np.mean(force_plans,axis=0) if force_plans else None
+            # LeRobot-style action chunk extraction begins after observation history.
+            offset=int(model.config.n_obs_steps)-1
+            j=offset if protocol=='teacher_forced' else offset+i%execution
+            if j>=len(action_plan):raise ValueError('Action chunk index exceeds horizon')
+            predictions.append(action_plan[j])
+            if ft_plan is not None:
+              # A queued force forecast belongs to its original plan time.
+              # Only score forecasts made at the current observation.
+              wrench.append(ft_plan[0] if protocol=='teacher_forced' or i%execution==0 else None)
+          velocity=np.asarray(predictions)
+          if velocity.shape!=(len(times),6):raise ValueError('Invalid predicted velocities')
+          reconstructed=integrate(sources[references.joint_angle_reconstruction][0],velocity,times)
+          ee_pos,ee_ori=fk_errors(reconstructed,sources[references.joint_angle_reconstruction])
+          measures={
+            'action_velocity_mae_rad_s':np.mean(np.abs(velocity-target_v),axis=1),
+            'joint_angle_mae_rad':np.mean(np.abs(reconstructed-sources[references.joint_angle_reconstruction]),axis=1),
+            'ee_position_mm':ee_pos,'ee_orientation_deg':ee_ori,
+            'acceleration_mae_rad_s2':np.mean(np.abs(derivative(velocity,times)-target_acc),axis=1),
+            'gello_robot_tracking_mae_rad':np.mean(np.abs(sources['q_gello']-sources['q_robot']),axis=1)}
+          if model.config.force_dreaming:
+            if len(wrench)!=len(times):raise ValueError('Missing force forecasts')
+            # Future wrench must be aligned at t+1, never compared with current t.
+            for i in range(len(times)-1):
+              if 'future_ft' not in samples[i]:raise ValueError('Missing force-dreaming future_ft')
+              actual=torch.as_tensor(samples[i]['future_ft']).numpy()[0]
+              if wrench[i] is None:continue
+              predicted=np.asarray(wrench[i])
+              if not np.isfinite(predicted).all():raise ValueError('Nonfinite wrench forecast')
+              wrench_predictions.append(predicted)
+              wrench_targets.append(actual)
+              wrench_times.append(float(times[i+1]))
+              force_rows.append({'episode':raw_episode,'protocol':protocol,'condition':group,
+                'subsetting':sub,'target_frame':i+1,'time_s':float(times[i+1]),'hit_time_s':float(t_hit),
+                **{f'{name}_error':float(predicted[k]-actual[k]) for k,name in enumerate(('fx','fy','fz','tx','ty','tz'))},
+                'force_error_N':float(np.linalg.norm(predicted[:3]-actual[:3])),
+                'torque_error_Nm':float(np.linalg.norm(predicted[3:]-actual[3:]))})
+          if model.config.force_dreaming:
+            if not wrench_times:
+                raise ValueError(f'No valid force forecasts for {raw_episode} {protocol}')
+            wt=np.asarray(wrench_times);wp=np.asarray(wrench_predictions);wy=np.asarray(wrench_targets)
+            # Peak timing is only meaningful when the impact window is sampled.
+            # Chunked replay produces sparse fresh forecasts (every 8 frames).
+            wrench_reports.append({'episode':raw_episode,'protocol':protocol,
+                'condition':group,'subsetting':sub,
+                'metrics':evaluate_wrench(wt,wp,wy,float(t_hit))})
+            wrench_series_plot(wt,wp,wy,float(t_hit),
+                root/'figures'/'wrench'/f'episode_{raw_episode:06d}_{protocol}.png',
+                f'Episode {raw_episode}: {protocol} future wrench at t+1')
+          for window,mask in (('overall',np.ones(len(times),bool)),
+                              ('impact_pm2s',np.abs(times-t_hit)<=2)):
+            for metric,values in measures.items():
+              selected=values[mask];s=stats(selected)
+              episodes.append({'episode':raw_episode,'protocol':protocol,'condition':group,
+                  'subsetting':sub,'window':window,'metric':metric,**s})
+              for index in np.where(mask)[0]:
+                rows.append({'episode':raw_episode,'protocol':protocol,'condition':group,
+                    'subsetting':sub,'window':window,'metric':metric,'frame':int(index),
+                    'time_s':float(times[index]),'value':float(values[index])})
+              for key in ('holistic',group,sub):
+                distributions[(protocol,window,metric,key)].extend(selected.tolist())
+                episode_means[(protocol,window,metric,key)].append(float(selected.mean()))
+          print(f'[Flow evaluation] {protocol} episode={raw_episode}',flush=True)
+    write_csv(root/'frame_metrics.csv',rows);write_csv(root/'episode_metrics.csv',episodes)
+    write_csv(root/'latency.csv',latencies)
+    write_csv(root/'frame_distribution_summary.csv',[
+        {'protocol':p,'window':w,'metric':m,'group':g,**stats(v)}
+        for (p,w,m,g),v in sorted(distributions.items())])
+    write_csv(root/'episode_balanced_summary.csv',[
+        {'protocol':p,'window':w,'metric':m,'group':g,**stats(v)}
+        for (p,w,m,g),v in sorted(episode_means.items())])
+    if force_rows:
+      write_csv(root/'wrench_frame_metrics.csv',force_rows)
+      (root/'wrench_episode_metrics.json').write_text(
+          json.dumps(wrench_reports,indent=2)+'\n',encoding='utf-8')
+      wrench_error_boxplots(force_rows,root/'figures'/'wrench')
+      fgroups=defaultdict(list)
+      for r in force_rows:
+        for window,inside in [('overall',True),('impact_pm0p5s',abs(r['time_s']-impact_times[r['episode']])<=.5)]:
+          if inside:
+            for metric in ('force_error_N','torque_error_Nm'):
+              for group in ('holistic',r['condition'],r['subsetting']):fgroups[(r['protocol'],window,metric,group)].append(r[metric])
+      write_csv(root/'wrench_group_summary.csv',[{'protocol':p,'window':w,'metric':m,'group':g,**stats(v)}
+          for (p,w,m,g),v in sorted(fgroups.items())])
+    for protocol in ('teacher_forced','chunked_replay'):
+      for window in ('overall','impact_pm2s'):
+        for metric,unit in [('joint_angle_mae_rad','rad'),('ee_position_mm','mm'),('ee_orientation_deg','deg')]:
+          names=('seen_dark','unseen_normal','unseen_dark')
+          boxplot({n:distributions[(protocol,window,metric,n)] for n in names},
+                  f'{protocol} {window} {metric}',unit,root/'figures'/f'{protocol}_{window}_{metric}.png')
+          subs=[f'{c}_{p}' for c,letters in zip(names,('abcd','efgh','efgh')) for p in letters]
+          boxplot({n:distributions[(protocol,window,metric,n)] for n in subs},
+                  f'{protocol} {window} 12 subsettings',unit,
+                  root/'figures'/f'{protocol}_{window}_{metric}_12_subsettings.png')
+    report={'episodes':24,'protocols':['teacher_forced','chunked_replay'],
+       'references':vars(references),'execution_steps':execution,'noise_seeds':seeds,
+       'checkpoint':str(model_path(paths[0])),'force_dreaming':bool(model.config.force_dreaming),
+       'warning':'Offline recorded-observation evaluation, not closed-loop dynamics'}
+    output.parent.mkdir(parents=True,exist_ok=True)
+    output.write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
+    return report
+
+```
+
+### `/flow_pkg/flow_pkg/inference_node.py`
+```python
+from __future__ import annotations
+
+import json
 from collections.abc import Sequence
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import numpy as np
 import rclpy
 from rcl_interfaces.msg import ParameterDescriptor, ParameterType
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from std_msgs.msg import Float64MultiArray, String
 from std_srvs.srv import Trigger
 
-from .observation_buffer import ForceCalibrationConfig, ForceObservationBuffer
-from .policy_adapter import ForceACTPolicyAdapter
+from touch_pkg.observation_buffer import ForceCalibrationConfig
+from .observation_buffer import make_observation_buffer
+from .policy_adapter import AsyncFlowPolicyAdapter, POLICY_MODES
 
 DOF = 6
-DEFAULT_IMAGE_SIZE = (512, 512)
-SUPPORTED_POLICY_MODES = ("force_conditioned", "force_dreaming")
 
 
-class ForceACTInferenceNode(Node):
-    """Publish validated raw predictions from Step 7 or Step 8 ACT policies.
-
-    This node publishes only ``/learned_qdot_raw`` and ensemble uncertainty.
-    The model-independent ``act_pkg`` filter remains responsible for arming,
-    watchdogs, filtering, acceleration limiting, and ``/robot_qdot_cmd``.
-    """
+class FlowInferenceNode(Node):
+    """Asynchronous flow inference with independent sensor/timer/service groups."""
 
     def __init__(self) -> None:
-        super().__init__("force_act_inference_node")
+        super().__init__("flow_inference_node")
+        self._sensor_group = ReentrantCallbackGroup()
+        self._timer_group = MutuallyExclusiveCallbackGroup()
+        self._service_group = MutuallyExclusiveCallbackGroup()
+        self._policy_lock = Lock()
 
         self.checkpoint_paths = self._declare_checkpoint_paths()
-        self.policy_mode = str(
-            self.declare_parameter("policy_mode", "force_conditioned").value
-        )
+        self.policy_mode = str(self.declare_parameter("policy_mode", "baseline").value)
         self.device = str(self.declare_parameter("device", "cuda").value)
-        self.inference_rate_hz = float(
-            self.declare_parameter("inference_rate_hz", 20.0).value
+        self.executor_threads = int(self.declare_parameter("executor_threads", 4).value)
+        self.inference_rate_hz = float(self.declare_parameter("inference_rate_hz", 20.0).value)
+        self.prefetch_remaining = int(self.declare_parameter("prefetch_remaining", 3).value)
+        self.maximum_sampling_latency_sec = float(
+            self.declare_parameter("maximum_sampling_latency_sec", 0.15).value
         )
-        self.image_size = self._declare_image_size()
-        self.maximum_inference_age_sec = float(
-            self.declare_parameter("maximum_inference_age_sec", 0.10).value
-        )
-        maximum_image_age_sec = float(
-            self.declare_parameter("maximum_image_age_sec", 0.10).value
-        )
-        maximum_state_age_sec = float(
-            self.declare_parameter("maximum_state_age_sec", 0.05).value
-        )
-        self.physically_disabled = bool(
-            self.declare_parameter("physically_disabled", True).value
-        )
-        wrench_topic = str(
-            self.declare_parameter("wrench_topic", "/ur_ft").value
-        )
-        calibration = self._declare_force_calibration()
+        maximum_image_age = float(self.declare_parameter("maximum_image_age_sec", 0.10).value)
+        maximum_state_age = float(self.declare_parameter("maximum_state_age_sec", 0.05).value)
+        self.physically_disabled = bool(self.declare_parameter("physically_disabled", True).value)
+        image_size = self._declare_image_size()
+        wrench_topic = str(self.declare_parameter("wrench_topic", "/ur_ft").value)
+        calibration = self._declare_calibration()
+        self._validate(maximum_image_age, maximum_state_age, wrench_topic)
 
-        self._validate_configuration(
-            maximum_image_age_sec=maximum_image_age_sec,
-            maximum_state_age_sec=maximum_state_age_sec,
-            wrench_topic=wrench_topic,
-            calibration=calibration,
-        )
-
-        self.adapter = ForceACTPolicyAdapter(
-            [str(path) for path in self.checkpoint_paths],
+        self.adapter = AsyncFlowPolicyAdapter(
+            self.checkpoint_paths,
             policy_mode=self.policy_mode,
             device=self.device,
+            prefetch_remaining=self.prefetch_remaining,
         )
-        self.buffer = ForceObservationBuffer(
+        self.buffer = make_observation_buffer(
             self,
-            image_size=self.image_size,
-            maximum_image_age_sec=maximum_image_age_sec,
-            maximum_state_age_sec=maximum_state_age_sec,
-            calibration=calibration,
+            state_mode=self.policy_mode,
+            image_size=image_size,
+            maximum_image_age_sec=maximum_image_age,
+            maximum_state_age_sec=maximum_state_age,
             wrench_topic=wrench_topic,
+            calibration=calibration,
+            callback_group=self._sensor_group,
         )
-
-        self.raw_publisher = self.create_publisher(
-            Float64MultiArray, "/learned_qdot_raw", 10
-        )
-        self.uncertainty_publisher = self.create_publisher(
-            Float64MultiArray, "/learning_uncertainty", 10
-        )
-        self.status_publisher = self.create_publisher(
-            String, "/learning_controller/status", 10
-        )
-        self.reset_calibration_service = self.create_service(
+        self.raw_publisher = self.create_publisher(Float64MultiArray, "/learned_qdot_raw", 10)
+        self.uncertainty_publisher = self.create_publisher(Float64MultiArray, "/learning_uncertainty", 10)
+        self.status_publisher = self.create_publisher(String, "/learning_controller/status", 10)
+        self.reset_service = self.create_service(
             Trigger,
-            "/force_policy/reset_calibration",
-            self._reset_calibration,
+            "/flow_policy/reset",
+            self._reset,
+            callback_group=self._service_group,
         )
-
         self.last_snapshot_stamp_ns: int | None = None
-        self.timer = self.create_timer(1.0 / self.inference_rate_hz, self._infer)
+        self.timer = self.create_timer(
+            1.0 / self.inference_rate_hz,
+            self._infer,
+            callback_group=self._timer_group,
+        )
 
-        initial_state = (
-            "CALIBRATING_PHYSICALLY_DISABLED"
-            if self.physically_disabled
-            else "CALIBRATING_RAW_OUTPUT_ONLY"
-        )
-        calibration_count, calibration_required = self.buffer.calibration_progress
-        self._publish_status(
-            initial_state,
-            policy_mode=self.policy_mode,
-            calibration=f"{calibration_count}/{calibration_required}",
-        )
+        margin_ms = self.prefetch_remaining / self.inference_rate_hz * 1000.0
+        self._publish_status("PREFILLING")
         self.get_logger().warning(
-            "Force ACT inference publishes /learned_qdot_raw only. "
-            "It never publishes /robot_qdot_cmd."
+            "Flow publishes /learned_qdot_raw only; keep the command filter disarmed during profiling."
         )
         self.get_logger().info(
-            f"Loaded {len(self.checkpoint_paths)} checkpoint(s), "
-            f"mode='{self.policy_mode}', device='{self.device}', "
-            f"rate={self.inference_rate_hz:.2f} Hz."
+            f"mode={self.policy_mode}, executor_threads={self.executor_threads}, "
+            f"prefetch_remaining={self.prefetch_remaining}, "
+            f"handoff_margin_ms={margin_ms:.1f}, ODE_steps={self.adapter.num_inference_steps}"
         )
 
-    def _declare_checkpoint_paths(self) -> tuple[Path, ...]:
-        descriptor = ParameterDescriptor(
-            type=ParameterType.PARAMETER_STRING_ARRAY,
-            description=(
-                "Ordered list of Step 7 or Step 8 ACT checkpoint directories. "
-                "Step 8 entries may be checkpoint directories or pretrained_model."
-            ),
-        )
+    def _declare_checkpoint_paths(self) -> tuple[str, ...]:
         parameter = self.declare_parameter(
             "checkpoints",
             Parameter.Type.STRING_ARRAY,
-            descriptor=descriptor,
+            descriptor=ParameterDescriptor(type=ParameterType.PARAMETER_STRING_ARRAY),
         )
-        raw_checkpoints = list(parameter.value)
-        if not raw_checkpoints:
-            raise ValueError(
-                "Parameter 'checkpoints' must contain at least one checkpoint directory."
-            )
-
-        paths: list[Path] = []
-        missing: list[str] = []
-        for raw_path in raw_checkpoints:
-            if not isinstance(raw_path, str) or not raw_path.strip():
-                raise ValueError(
-                    "Every entry in parameter 'checkpoints' must be a non-empty string."
-                )
-            path = Path(raw_path).expanduser().resolve()
-            paths.append(path)
-            if not path.is_dir():
-                missing.append(str(path))
+        values = tuple(str(value).strip() for value in parameter.value)
+        if not values or any(not value for value in values):
+            raise ValueError("checkpoints must contain non-empty paths")
+        missing = [value for value in values if not Path(value).expanduser().resolve().is_dir()]
         if missing:
-            raise FileNotFoundError(
-                "The following checkpoint directories do not exist: "
-                + ", ".join(missing)
-            )
-        return tuple(paths)
+            raise FileNotFoundError("Missing checkpoints: " + ", ".join(missing))
+        return values
 
     def _declare_image_size(self) -> tuple[int, int]:
-        parameter = self.declare_parameter(
-            "image_size",
-            list(DEFAULT_IMAGE_SIZE),
-            descriptor=ParameterDescriptor(
-                description="Inference image size as [width, height]."
-            ),
-        )
-        values = list(parameter.value)
-        if len(values) != 2:
-            raise ValueError(
-                "Parameter 'image_size' must have exactly two values: [width, height]."
-            )
-        width, height = int(values[0]), int(values[1])
-        if width <= 0 or height <= 0:
-            raise ValueError("Both image_size values must be positive.")
-        return width, height
+        values = list(self.declare_parameter("image_size", [512, 512]).value)
+        if len(values) != 2 or any(int(value) <= 0 for value in values):
+            raise ValueError("image_size must be [width, height]")
+        return int(values[0]), int(values[1])
 
-    def _declare_force_calibration(self) -> ForceCalibrationConfig:
+    def _declare_calibration(self) -> ForceCalibrationConfig:
         return ForceCalibrationConfig(
             samples=int(self.declare_parameter("ft_calibration_samples", 60).value),
-            clip_force_newton=float(
-                self.declare_parameter("clip_force_newton", 200.0).value
-            ),
-            clip_torque_newton_meter=float(
-                self.declare_parameter("clip_torque_newton_meter", 20.0).value
-            ),
-            maximum_std_force_newton=float(
-                self.declare_parameter("calibration_max_force_std", 0.5).value
-            ),
-            maximum_std_torque_newton_meter=float(
-                self.declare_parameter("calibration_max_torque_std", 0.05).value
-            ),
+            clip_force_newton=float(self.declare_parameter("clip_force_newton", 200.0).value),
+            clip_torque_newton_meter=float(self.declare_parameter("clip_torque_newton_meter", 20.0).value),
+            maximum_std_force_newton=float(self.declare_parameter("calibration_max_force_std", 0.5).value),
+            maximum_std_torque_newton_meter=float(self.declare_parameter("calibration_max_torque_std", 0.05).value),
         )
 
-    def _validate_configuration(
-        self,
-        *,
-        maximum_image_age_sec: float,
-        maximum_state_age_sec: float,
-        wrench_topic: str,
-        calibration: ForceCalibrationConfig,
-    ) -> None:
-        finite_positive = {
+    def _validate(self, image_age: float, state_age: float, wrench_topic: str) -> None:
+        if self.policy_mode not in POLICY_MODES:
+            raise ValueError(f"Invalid policy_mode: {self.policy_mode}")
+        if self.executor_threads < 2:
+            raise ValueError("executor_threads must be at least 2")
+        for name, value in {
             "inference_rate_hz": self.inference_rate_hz,
-            "maximum_inference_age_sec": self.maximum_inference_age_sec,
-            "maximum_image_age_sec": maximum_image_age_sec,
-            "maximum_state_age_sec": maximum_state_age_sec,
-            "clip_force_newton": calibration.clip_force_newton,
-            "clip_torque_newton_meter": calibration.clip_torque_newton_meter,
-            "calibration_max_force_std": calibration.maximum_std_force_newton,
-            "calibration_max_torque_std": calibration.maximum_std_torque_newton_meter,
-        }
-        for name, value in finite_positive.items():
+            "maximum_sampling_latency_sec": self.maximum_sampling_latency_sec,
+            "maximum_image_age_sec": image_age,
+            "maximum_state_age_sec": state_age,
+        }.items():
             if not np.isfinite(value) or value <= 0.0:
-                raise ValueError(f"Parameter '{name}' must be finite and positive.")
-        if calibration.samples < 10:
-            raise ValueError("Parameter 'ft_calibration_samples' must be at least 10.")
-        if self.policy_mode not in SUPPORTED_POLICY_MODES:
-            raise ValueError(
-                f"Parameter 'policy_mode' must be one of {SUPPORTED_POLICY_MODES}."
+                raise ValueError(f"{name} must be finite and positive")
+        if not wrench_topic.startswith("/"):
+            raise ValueError("wrench_topic must be absolute")
+        margin = self.prefetch_remaining / self.inference_rate_hz
+        if self.maximum_sampling_latency_sec > margin:
+            self.get_logger().warning(
+                f"Sampling limit {self.maximum_sampling_latency_sec:.3f}s exceeds "
+                f"look-ahead margin {margin:.3f}s; handoff gaps are possible."
             )
-        if not self.device.strip():
-            raise ValueError("Parameter 'device' must not be empty.")
-        if not wrench_topic.strip() or not wrench_topic.startswith("/"):
-            raise ValueError("Parameter 'wrench_topic' must be an absolute ROS topic.")
-
-    def _reset_calibration(self, request: Trigger.Request, response: Trigger.Response):
-        del request
-        self.buffer.reset_calibration()
-        self.adapter.reset()
-        self.last_snapshot_stamp_ns = None
-        response.success = True
-        response.message = "F/T calibration and policy action queues were reset."
-        self._publish_status(
-            "CALIBRATION_RESET",
-            policy_mode=self.policy_mode,
-            calibration="0/pending",
-        )
-        return response
 
     def _publish_status(self, state: str, **fields: Any) -> None:
         message = String()
         message.data = json.dumps(
-            {"state": state, **fields}, sort_keys=True, allow_nan=False
+            {"state": state, "policy_mode": self.policy_mode, **fields},
+            sort_keys=True,
+            allow_nan=False,
         )
         self.status_publisher.publish(message)
 
+    def _reset(self, request: Trigger.Request, response: Trigger.Response):
+        del request
+        with self._policy_lock:
+            self.adapter.reset()
+            self.last_snapshot_stamp_ns = None
+            if hasattr(self.buffer, "reset_calibration"):
+                self.buffer.reset_calibration()
+        response.success = True
+        response.message = "Asynchronous flow queues and calibration reset"
+        self._publish_status("RESET")
+        return response
+
     @staticmethod
-    def _validated_vector(value: Any, name: str) -> np.ndarray:
+    def _vector(value: Any, name: str) -> np.ndarray:
         vector = np.asarray(value, dtype=np.float64)
-        if vector.shape != (DOF,):
-            raise RuntimeError(
-                f"{name} must have shape ({DOF},), received {vector.shape}"
-            )
-        if not np.all(np.isfinite(vector)):
-            raise RuntimeError(f"{name} contains non-finite values")
+        if vector.shape != (DOF,) or not np.isfinite(vector).all():
+            raise RuntimeError(f"Invalid {name}: {vector.shape}")
         return vector
 
     def _infer(self) -> None:
         try:
             observation = self.buffer.snapshot()
-            if observation.stamp_ns == self.last_snapshot_stamp_ns:
+            with self._policy_lock:
+                if observation.stamp_ns == self.last_snapshot_stamp_ns:
+                    return
+                result = self.adapter.tick(observation)
+                self.last_snapshot_stamp_ns = observation.stamp_ns
+
+            latency = result.sampling_latency_sec
+            if latency is not None and latency > self.maximum_sampling_latency_sec:
+                self._publish_status(
+                    "SAMPLING_OVERRUN",
+                    sampling_latency_ms=latency * 1000.0,
+                    queue_remaining=result.remaining,
+                    worker_running=result.worker_running,
+                )
+            if result.action is None:
+                self._publish_status(
+                    "HANDOFF_MISSED" if result.handoff_missed else "PREFILLING",
+                    queue_remaining=0,
+                    worker_running=result.worker_running,
+                    sampling_latency_ms=None if latency is None else latency * 1000.0,
+                )
                 return
 
-            started = time.perf_counter()
-            action, uncertainty = self.adapter.predict(observation)
-            latency_sec = time.perf_counter() - started
-            if (
-                not np.isfinite(latency_sec)
-                or latency_sec > self.maximum_inference_age_sec
-            ):
-                raise RuntimeError(
-                    f"inference latency {latency_sec:.4f} s exceeds "
-                    f"limit {self.maximum_inference_age_sec:.4f} s"
-                )
-
-            action_vector = self._validated_vector(action, "action")
-            uncertainty_vector = self._validated_vector(
-                uncertainty, "uncertainty"
-            )
-            raw_message = Float64MultiArray()
-            raw_message.data = action_vector.tolist()
-            uncertainty_message = Float64MultiArray()
-            uncertainty_message.data = uncertainty_vector.tolist()
-            self.raw_publisher.publish(raw_message)
-            self.uncertainty_publisher.publish(uncertainty_message)
-            self.last_snapshot_stamp_ns = observation.stamp_ns
-
-            state = (
-                "INFERENCE_OK_DISABLED"
-                if self.physically_disabled
-                else "INFERENCE_OK_RAW_ONLY"
-            )
+            action = self._vector(result.action, "action")
+            uncertainty = self._vector(result.uncertainty, "uncertainty")
+            raw = Float64MultiArray()
+            sigma = Float64MultiArray()
+            raw.data = action.tolist()
+            sigma.data = uncertainty.tolist()
+            self.raw_publisher.publish(raw)
+            self.uncertainty_publisher.publish(sigma)
             self._publish_status(
-                state,
-                policy_mode=self.policy_mode,
-                calibrated=True,
-                latency_ms=latency_sec * 1000.0,
+                "INFERENCE_OK_DISABLED" if self.physically_disabled else "INFERENCE_OK_RAW_ONLY",
+                queue_remaining=result.remaining,
+                worker_running=result.worker_running,
+                sampling_latency_ms=None if latency is None else latency * 1000.0,
                 image_age_ms=float(observation.image_age_sec) * 1000.0,
                 state_age_ms=float(observation.state_age_sec) * 1000.0,
             )
-        except Exception as error:  # Keep the timer alive after transient failures.
-            count, required = self.buffer.calibration_progress
-            reason = str(error)
-            self._publish_status(
-                "INFERENCE_BLOCKED",
-                policy_mode=self.policy_mode,
-                reason=reason,
-                calibration=f"{count}/{required}",
-            )
-            self.get_logger().warning(f"Inference blocked: {reason}")
+        except Exception as error:
+            fields: dict[str, Any] = {"reason": str(error)}
+            if hasattr(self.buffer, "calibration_progress"):
+                count, required = self.buffer.calibration_progress
+                fields["calibration"] = f"{count}/{required}"
+            self._publish_status("INFERENCE_BLOCKED", **fields)
+            self.get_logger().warning(f"Inference blocked: {error}")
+
+    def destroy_node(self):
+        with self._policy_lock:
+            self.adapter.close()
+        return super().destroy_node()
 
 
 def main(args: Sequence[str] | None = None) -> None:
     rclpy.init(args=args)
-    node: ForceACTInferenceNode | None = None
+    node: FlowInferenceNode | None = None
+    executor: MultiThreadedExecutor | None = None
     try:
-        node = ForceACTInferenceNode()
-        rclpy.spin(node)
+        node = FlowInferenceNode()
+        executor = MultiThreadedExecutor(num_threads=node.executor_threads)
+        executor.add_node(node)
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:
+        if executor is not None:
+            executor.shutdown(timeout_sec=5.0)
         if node is not None:
             node.destroy_node()
         if rclpy.ok():
@@ -719,866 +574,809 @@ if __name__ == "__main__":
 
 ```
 
-## `touch_pkg/touch_pkg/runner.py` 
+### `/flow_pkg/flow_pkg/model.py`
 ```python
-"""Touch CLI with lazy imports for ROS-independent training and evaluation."""
+"""Conditional flow matching with separate LeRobot RGB encoders and temporal U-Net."""
 from __future__ import annotations
-import argparse
-import importlib
-from collections.abc import Sequence
-
-# Lazy imports prevent ROS dependencies from loading during training.
-COMMANDS = {
-    'validate': 'touch_pkg.dataset_validator',
-    'prepare': 'touch_pkg.prepare_force',
-    'convert': 'touch_pkg.dataset_converter',
-    'train': 'touch_pkg.train_force_act',
-    'evaluate': 'touch_pkg.evaluate_force_act',
-    'dream-train': 'touch_pkg.train_force_dreaming',
-    'dream-evaluate': 'touch_pkg.evaluate_force_dreaming',
-    'infer': 'touch_pkg.inference_node',
-}
-
-
-def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(prog='touch_runner')
-    parser.add_argument('command', choices=tuple(COMMANDS))
-    args, remainder = parser.parse_known_args(argv)
-    if remainder[:1] == ['--']:
-        remainder = remainder[1:]
-    module = importlib.import_module(COMMANDS[args.command])
-    entrypoint = getattr(module, 'main', None)
-    if not callable(entrypoint):
-        raise RuntimeError(f'{COMMANDS[args.command]} has no callable main')
-    entrypoint(list(remainder))
-
-
-if __name__ == '__main__':
-    main()
-
-```
-
-## `touch_pkg/touch_pkg/evaluate_force_dreaming.py`
-```python
-"""Action-only offline replay for force-dreaming ACT checkpoints.
-
-This evaluates the saved ACT policy, NOT the auxiliary force prediction head.
-"""
-from __future__ import annotations
-import argparse
-import tempfile
+from dataclasses import asdict, dataclass
 from pathlib import Path
-import yaml
-from .step7_config import load_yaml
-from .evaluation_config import configure_act_evaluation
-
-
-def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(prog='touch_runner dream-evaluate')
-    parser.add_argument('--config', required=True)
-    parser.add_argument('--wrench-only', action='store_true', help='Only run teacher-conditioned wrench diagnostics')
-    parser.add_argument('--skip-wrench', action='store_true', help='Only run action evaluation')
-    parser.add_argument('--dataset-config', default='/workspace/src/touch_pkg/config/dataset_force_act.yaml')
-    args = parser.parse_args(argv)
-    evaluation = load_yaml(args.config)
-    dataset = load_yaml(args.dataset_config)
-    resolved = configure_act_evaluation(evaluation, dataset, force_dreaming=True)
-    checkpoint = Path(resolved['evaluation']['checkpoints'][0]).expanduser().resolve()
-    numbered = checkpoint.parent if checkpoint.name == 'pretrained_model' else checkpoint
-    # Ensure auxiliary head exists for this checkpoint, even though it is not evaluated.
-    if not (numbered/'force_dream_head.pt').is_file():
-        raise FileNotFoundError(f'Force-dreaming checkpoint lacks force head: {numbered}')
-    if args.wrench_only and args.skip_wrench:
-        parser.error('--wrench-only and --skip-wrench are mutually exclusive')
-    if not args.skip_wrench:
-        from .evaluation_wrench import run_wrench_diagnostic
-        path = run_wrench_diagnostic(resolved, dataset)
-        print(f'[touch_pkg] Teacher-conditioned wrench diagnostics: {path}')
-    if args.wrench_only:
-        return
-    with tempfile.TemporaryDirectory(prefix='touch_dream_evaluation_') as directory:
-        path = Path(directory)/'evaluate_act.yaml'
-        path.write_text(yaml.safe_dump(resolved, sort_keys=False), encoding='utf-8')
-        from act_pkg.evaluate_act import evaluate
-        evaluate(str(path))
-
-
-if __name__ == '__main__':
-    main()
-
-```
-
-## `touch_pkg/touch_pkg/evaluate_force_act.py`
-```python
-"""Two-protocol force-conditioned ACT evaluation using shared ACT metrics."""
-from __future__ import annotations
-import argparse
-import tempfile
-from pathlib import Path
-from typing import Any
-import yaml
-from .step7_config import load_yaml, validate_step7_config
-from .evaluation_config import (EXPECTED_STATE_DIM, require_mapping,
-    validation_root, validation_ranges, verify_force_dataset,
-    verify_raw_episode_mapping, configure_act_evaluation)
-
-
-def materialize_evaluation_configs(evaluation_path: Path, dataset_path: Path
-                                   ) -> tuple[tempfile.TemporaryDirectory, Path]:
-    """Preserve the original helper API, but produce a validated ACT YAML."""
-    evaluation = load_yaml(evaluation_path)
-    dataset = load_yaml(dataset_path)
-    resolved = configure_act_evaluation(evaluation, dataset)
-    temporary = tempfile.TemporaryDirectory(prefix='touch_force_evaluation_')
-    path = Path(temporary.name)/'evaluate_force_act.yaml'
-    path.write_text(yaml.safe_dump(resolved, sort_keys=False), encoding='utf-8')
-    return temporary, path
-
-
-def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(prog='touch_runner evaluate')
-    parser.add_argument('--config', required=True)
-    parser.add_argument('--dataset-config', default='/workspace/src/touch_pkg/config/dataset_force_act.yaml')
-    parser.add_argument('--step7-config', default='/workspace/src/touch_pkg/config/step7_force_act.yaml')
-    args = parser.parse_args(argv)
-    validate_step7_config(load_yaml(args.step7_config))
-    temporary, path = materialize_evaluation_configs(Path(args.config), Path(args.dataset_config))
-    try:
-        from act_pkg.evaluate_act import evaluate
-        evaluate(str(path))
-    finally:
-        temporary.cleanup()
-
-
-if __name__ == '__main__':
-    main()
-
-```
-
-## `touch_pkg/touch_pkg/evaluation_wrench.py` 
-```python
-"""Teacher-conditioned force-head diagnostic for ForceDreamingACT.
-
-IMPORTANT: ACT's training forward pass conditions its VAE on recorded actions.
-These are NOT deployable forecasts and are not comparable to action-only replay.
-"""
-from __future__ import annotations
-import csv
 import json
+import torch
+from torch import nn
+import torch.nn.functional as F
+from .normalization import MeanStdNormalizer
+from .lerobot_vision import LeRobotVisionEncoder
+from .lerobot_backbone import LeRobotConditionalUNet
+
+@dataclass
+class FlowConfig:
+    state_dim: int = 6
+    action_dim: int = 6
+    horizon: int = 32
+    n_obs_steps: int = 2
+    n_action_steps: int = 6
+    hidden_dim: int = 256
+    image_dim: int = 128  # legacy compatibility
+    layers: int = 4  # legacy compatibility
+    ode_steps: int = 16
+    force_dreaming: bool = False
+    architecture: str = 'lerobot_conditional_unet1d'
+    unet_down_dims: tuple[int, ...] = (128, 256, 512)
+    unet_kernel_size: int = 5
+    unet_groups: int = 8
+    time_embed_dim: int = 128
+    force_hidden_dim: int = 256
+    force_action_detach: bool = False  # legacy compatibility; unused
+    normalization_mode: str = 'MIN_MAX'
+    vision_backbone: str = 'resnet18'
+    image_size: tuple[int, int] = (512, 512)
+    separate_rgb_encoders: bool = False
+    shared_image_encoder: bool = True
+    image_processing_method: str = "none"
+    pretrained_backbone_weights: str | None = 'ResNet18_Weights.IMAGENET1K_V1'
+    use_group_norm: bool = False
+    spatial_softmax_num_keypoints: int = 32
+
+    def validate(self):
+        if self.state_dim not in (6, 12) or self.action_dim != 6:
+            raise ValueError('Expected 6D/12D state and 6D actions')
+        if self.architecture != 'lerobot_conditional_unet1d':
+            raise ValueError('Only LeRobot temporal U-Net is supported')
+        if not (1 <= self.n_action_steps <= self.horizon) or self.n_obs_steps < 1:
+            raise ValueError('Invalid action/observation horizons')
+        if self.ode_steps < 1 or self.hidden_dim < 1 or self.force_hidden_dim < 1:
+            raise ValueError('Invalid model dimensions')
+        if self.normalization_mode.upper() != 'MIN_MAX':
+            raise ValueError('This parity configuration requires MIN_MAX state/action')
+        if self.image_processing_method not in ('none', 'dis'):
+            raise ValueError('image_processing_method must be none or dis')
+        if self.shared_image_encoder == self.separate_rgb_encoders:
+            raise ValueError('Choose shared_image_encoder or separate_rgb_encoders')
+        if len(self.unet_down_dims) < 2 or any(d % self.unet_groups for d in self.unet_down_dims):
+            raise ValueError('Invalid U-Net channels')
+
+class ObservationForceHead(nn.Module):
+    """Future wrench is predicted only from current observation conditioning."""
+    def __init__(self, condition_dim, horizon, hidden):
+        super().__init__()
+        self.horizon = horizon
+        self.net = nn.Sequential(nn.Linear(condition_dim, hidden), nn.SiLU(),
+                                 nn.Linear(hidden, hidden), nn.SiLU(),
+                                 nn.Linear(hidden, horizon*6))
+
+    def forward(self, condition):
+        return self.net(condition).reshape(-1, self.horizon, 6)
+
+class FlowPolicy(nn.Module):
+    def __init__(self, config: FlowConfig):
+        super().__init__()
+        config.validate()
+        self.config = config
+        # Diagnostic values are overwritten on every training forward.
+        self.last_R_F = torch.tensor(0.0)
+        self.last_weighted_force = torch.tensor(0.0)
+        self.normalizer = MeanStdNormalizer(config.state_dim, config.action_dim,
+                                            mode=config.normalization_mode)
+        vision_kwargs = dict(image_size=tuple(config.image_size), backbone=config.vision_backbone,
+                             pretrained_backbone_weights=config.pretrained_backbone_weights,
+                             use_group_norm=config.use_group_norm,
+                             spatial_softmax_num_keypoints=config.spatial_softmax_num_keypoints)
+        self.left_image_encoder = LeRobotVisionEncoder(**vision_kwargs)
+        self.right_image_encoder = (self.left_image_encoder if config.shared_image_encoder
+                                    else LeRobotVisionEncoder(**vision_kwargs))
+        self.left_flow_encoder = (self.left_image_encoder if config.shared_image_encoder
+                                  else LeRobotVisionEncoder(**vision_kwargs)) if config.image_processing_method == 'dis' else None
+        self.right_flow_encoder = (self.left_image_encoder if config.shared_image_encoder
+                                   else LeRobotVisionEncoder(**vision_kwargs)) if config.image_processing_method == 'dis' else None
+        visual_dim = self.left_image_encoder.feature_dim
+        if visual_dim != self.right_image_encoder.feature_dim:
+            raise ValueError('Camera feature dimensions differ')
+        raw_dim = config.n_obs_steps*(config.state_dim + (4 if config.image_processing_method == "dis" else 2)*visual_dim)
+        self.observation_encoder = nn.Sequential(nn.Linear(raw_dim, config.hidden_dim), nn.SiLU())
+        self.unet = LeRobotConditionalUNet(
+            action_dim=config.action_dim, global_cond_dim=config.hidden_dim,
+            horizon=config.horizon, n_obs_steps=config.n_obs_steps,
+            n_action_steps=config.n_action_steps, down_dims=tuple(config.unet_down_dims),
+            kernel_size=config.unet_kernel_size, n_groups=config.unet_groups,
+            time_embed_dim=config.time_embed_dim)
+        self.force_head = (ObservationForceHead(config.hidden_dim, config.horizon,
+                                               config.force_hidden_dim)
+                           if config.force_dreaming else None)
+
+    def encode(self, state, left, right, left_flow=None, right_flow=None):
+        if state.ndim != 3 or state.shape[1:] != (self.config.n_obs_steps, self.config.state_dim):
+            raise ValueError(f'Invalid state history {tuple(state.shape)}')
+        b, s, _ = state.shape
+        features = [state]
+        pairs = [(left, self.left_image_encoder), (right, self.right_image_encoder)]
+        if self.config.image_processing_method == 'dis':
+            if left_flow is None or right_flow is None:
+                raise ValueError('DIS requires both optical flow cameras')
+            pairs.extend(((left_flow, self.left_flow_encoder), (right_flow, self.right_flow_encoder)))
+        for image, encoder in pairs:
+            if image.ndim != 5 or image.shape[:3] != (b, s, 3):
+                raise ValueError(f'Invalid RGB history {tuple(image.shape)}')
+            features.append(encoder(image.reshape(-1, *image.shape[-3:])).reshape(b, s, -1))
+        return self.observation_encoder(torch.cat(features, dim=-1).reshape(b, -1))
+
+    def velocity(self, x, t, condition):
+        return self.unet(x, t, condition)
+
+    def predict_force(self, condition):
+        if self.force_head is None:
+            raise RuntimeError('Force head is disabled')
+        return self.normalizer.denormalize_force(self.force_head(condition))
+
+    def forward(self, state, left, right, action, *, future_ft=None, force_weight=0., left_flow=None, right_flow=None,
+                action_mask=None, force_mask=None):
+        self.normalizer.require_fitted()
+        target = self.normalizer.normalize_action(action)
+        condition = self.encode(self.normalizer.normalize_state(state), left, right, left_flow, right_flow)
+        noise = torch.randn_like(target)
+        t = torch.rand(target.shape[0], device=target.device, dtype=target.dtype)
+        xt = (1-t[:, None, None])*noise+t[:, None, None]*target
+        loss_elements = (self.velocity(xt, t, condition)-(target-noise)).square()
+        if action_mask is None:
+            flow_loss = loss_elements.mean()
+        else:
+            mask = action_mask.to(loss_elements.dtype).unsqueeze(-1)
+            flow_loss = (loss_elements*mask).sum()/(mask.sum()*target.shape[-1]).clamp_min(1)
+        force_loss = flow_loss.new_zeros(())
+        if self.force_head is None and force_weight != 0:
+            raise ValueError('force_weight must be zero when force dreaming is disabled')
+        if self.force_head is not None:
+            if future_ft is None:
+                raise ValueError('future_ft is required for force dreaming')
+            forecast = self.force_head(condition)
+            target_ft = self.normalizer.normalize_force(future_ft)
+            element = F.smooth_l1_loss(forecast, target_ft, reduction='none')
+            if force_mask is None:
+                force_loss = element.mean()
+            else:
+                mask = force_mask.to(element.dtype).unsqueeze(-1)
+                force_loss = (element*mask).sum()/(mask.sum()*6).clamp_min(1)
+        weighted_force = float(force_weight) * force_loss
+        self.last_R_F = (weighted_force.detach() / flow_loss.detach().abs().clamp_min(1e-8))
+        self.last_weighted_force = weighted_force.detach()
+        return flow_loss + weighted_force, flow_loss.detach(), force_loss.detach()
+
+    def loss(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+    @torch.no_grad()
+    def sample(self, state, left, right, *, steps=None, noise=None, return_force=False, left_flow=None, right_flow=None):
+        self.normalizer.require_fitted()
+        condition = self.encode(self.normalizer.normalize_state(state), left, right, left_flow, right_flow)
+        shape = (state.shape[0], self.config.horizon, self.config.action_dim)
+        x = torch.randn(shape, dtype=state.dtype, device=state.device) if noise is None else noise.clone()
+        if x.shape != shape:
+            raise ValueError(f'Invalid noise shape {tuple(x.shape)}')
+        count = self.config.ode_steps if steps is None else int(steps)
+        if count < 1:
+            raise ValueError('ODE steps must be positive')
+        for i in range(count):
+            t = torch.full((shape[0],), i/count, device=x.device, dtype=x.dtype)
+            x = x + self.velocity(x, t, condition)/count
+        actions = self.normalizer.denormalize_action(x)
+        if return_force:
+            return actions, self.predict_force(condition)
+        return actions
+
+    def save(self, directory):
+        self.normalizer.require_fitted()
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        torch.save(self.state_dict(), directory/'model.pt')
+        (directory/'config.json').write_text(json.dumps(asdict(self.config), indent=2))
+
+    @classmethod
+    def load(cls, directory, device='cpu'):
+        directory = Path(directory)
+        config = FlowConfig(**json.loads((directory/'config.json').read_text()))
+        model = cls(config)
+        model.load_state_dict(torch.load(directory/'model.pt', map_location='cpu', weights_only=True), strict=True)
+        model.normalizer.require_fitted()
+        return model.to(device).eval()
+
+```
+
+### `/flow_pkg/flow_pkg/normalization.py`
+```python
+"""Checkpoint-persistent LeRobot-style MIN_MAX state/action scaling."""
+from __future__ import annotations
+import torch
+from torch import nn
+
+class MeanStdNormalizer(nn.Module):
+    def __init__(self, state_dim: int, action_dim: int, mode: str = 'MIN_MAX', epsilon: float = 1e-6):
+        super().__init__()
+        self.mode = mode.upper()
+        self.epsilon = epsilon
+        if self.mode not in ('MIN_MAX', 'MEAN_STD'):
+            raise ValueError(self.mode)
+        for name, size in [('state', state_dim), ('action', action_dim), ('force', 6)]:
+            for field, fill in [('mean', 0.), ('std', 1.), ('min', 0.), ('max', 1.)]:
+                self.register_buffer(f'{name}_{field}', torch.full((size,), fill))
+        self.register_buffer('fitted', torch.tensor(False))
+
+    @torch.no_grad()
+    def fit(self, *, state_mean, state_std, action_mean, action_std, force_mean=None,
+            force_std=None, state_min=None, state_max=None, action_min=None,
+            action_max=None, force_min=None, force_max=None):
+        values = {'state_mean': state_mean, 'state_std': state_std,
+                  'action_mean': action_mean, 'action_std': action_std,
+                  'force_mean': force_mean, 'force_std': force_std,
+                  'state_min': state_min, 'state_max': state_max,
+                  'action_min': action_min, 'action_max': action_max,
+                  'force_min': force_min, 'force_max': force_max}
+        if self.mode == 'MIN_MAX':
+            for key in ('state_min', 'state_max', 'action_min', 'action_max'):
+                if values[key] is None:
+                    raise ValueError(f'Missing required MIN_MAX statistic: {key}')
+        for name, value in values.items():
+            if value is None:
+                continue
+            target = getattr(self, name)
+            tensor = torch.as_tensor(value, dtype=target.dtype, device=target.device)
+            if tensor.shape != target.shape or not torch.isfinite(tensor).all():
+                raise ValueError(f'Invalid {name}: {tuple(tensor.shape)}')
+            if name.endswith('_std'):
+                tensor = tensor.clamp_min(self.epsilon)
+            target.copy_(tensor)
+        for name in ('state', 'action'):
+            if torch.any(getattr(self, name+'_max') < getattr(self, name+'_min')):
+                raise ValueError(f'{name} maximum below minimum')
+        self.fitted.fill_(True)
+
+    def require_fitted(self):
+        if not bool(self.fitted.item()):
+            raise RuntimeError('Normalization statistics not fitted')
+
+    def _transform(self, x, name, inverse=False):
+        self.require_fitted()
+        if name == 'force' or self.mode == 'MEAN_STD':
+            mean, std = getattr(self, name+'_mean'), getattr(self, name+'_std')
+            return x * std + mean if inverse else (x-mean)/std
+        lo, hi = getattr(self, name+'_min'), getattr(self, name+'_max')
+        span = hi-lo
+        if inverse:
+            return (x+1)*span/2+lo
+        return torch.where(span > self.epsilon,
+                           2*(x-lo)/span.clamp_min(self.epsilon)-1,
+                           torch.zeros_like(x))
+
+    def normalize_state(self, x): return self._transform(x, 'state')
+    def normalize_action(self, x): return self._transform(x, 'action')
+    def denormalize_action(self, x): return self._transform(x, 'action', True)
+    def normalize_force(self, x): return self._transform(x, 'force')
+    def denormalize_force(self, x): return self._transform(x, 'force', True)
+
+```
+
+### `/flow_pkg/flow_pkg/observation_buffer.py`
+```python
+from __future__ import annotations
+
+from typing import Protocol, runtime_checkable
+
+from act_pkg.observation_buffer import ObservationBuffer, ObservationSnapshot
+from touch_pkg.observation_buffer import ForceCalibrationConfig, ForceObservationBuffer
+
+POLICY_MODES = ("baseline", "force_conditioned", "force_dreaming")
+
+
+@runtime_checkable
+class DiffusionObservationBuffer(Protocol):
+    def snapshot(self) -> ObservationSnapshot: ...
+
+
+def make_observation_buffer(
+    node,
+    *,
+    state_mode: str,
+    image_size: tuple[int, int],
+    maximum_image_age_sec: float,
+    maximum_state_age_sec: float,
+    wrench_topic: str,
+    calibration: ForceCalibrationConfig,
+    callback_group=None,
+) -> DiffusionObservationBuffer:
+    if state_mode not in POLICY_MODES:
+        raise ValueError(f"state_mode must be one of {POLICY_MODES}")
+    if state_mode == "baseline":
+        return ObservationBuffer(
+            node,
+            image_size=image_size,
+            maximum_image_age_sec=maximum_image_age_sec,
+            maximum_state_age_sec=maximum_state_age_sec,
+            use_ee_pose=False,
+            use_ee_twist=False,
+            use_ft=False,
+            callback_group=callback_group,
+        )
+    return ForceObservationBuffer(
+        node,
+        image_size=image_size,
+        maximum_image_age_sec=maximum_image_age_sec,
+        maximum_state_age_sec=maximum_state_age_sec,
+        calibration=calibration,
+        wrench_topic=wrench_topic,
+        callback_group=callback_group,
+    )
+
+```
+
+### `/flow_pkg/flow_pkg/policy_adapter.py`
+```python
+from __future__ import annotations
+
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
-from collections import defaultdict
+from threading import RLock
+from time import perf_counter
+
 import numpy as np
 import torch
-from .evaluation_wrench_metrics import evaluate_wrench, summarize
+from act_pkg.observation_buffer import ObservationSnapshot
+from .model import FlowPolicy
+
+POLICY_MODES = ('baseline', 'force_conditioned', 'force_dreaming')
 
 
-def _stats(root):
-    data = json.loads((root/'meta'/'stats.json').read_text(encoding='utf-8'))
-    out = {}
-    for feature, size in [('observation.state',12),('action',6)]:
-        mean = np.asarray(data[feature]['mean'], dtype=np.float32).reshape(-1)
-        std = np.asarray(data[feature]['std'], dtype=np.float32).reshape(-1)
-        if len(mean)!=size or len(std)!=size or not np.isfinite(mean).all() or not np.isfinite(std).all():
-            raise ValueError(f'Invalid {feature} statistics')
-        out[feature] = (mean, np.maximum(std,1e-6))
-    return out
+@dataclass(frozen=True)
+class TickResult:
+    action: np.ndarray | None
+    uncertainty: np.ndarray | None
+    remaining: int
+    worker_running: bool
+    sampling_latency_sec: float | None
+    handoff_missed: bool
+    generation: int
 
 
-def _checkpoint(path):
-    p = Path(path).expanduser().resolve()
-    if p.name == 'pretrained_model':
-        p = p.parent
-    if not (p/'force_dream_head.pt').is_file() or not (p/'pretrained_model').is_dir():
-        raise FileNotFoundError(f'Incomplete force-dreaming checkpoint: {p}')
-    return p
+class AsyncFlowPolicyAdapter:
+    def __init__(self, checkpoints, *, policy_mode, device='cuda', prefetch_remaining=3):
+        if policy_mode not in POLICY_MODES:
+            raise ValueError(policy_mode)
+        self.device = torch.device(device)
+        self.items = [FlowPolicy.load(p, self.device) for p in checkpoints]
+        if not self.items:
+            raise ValueError('No flow checkpoints')
+        configs = [m.config for m in self.items]
+        if any(c != configs[0] for c in configs):
+            raise ValueError('Ensemble model configurations differ')
+        self.config = configs[0]
+        if self.config.state_dim != (6 if policy_mode == 'baseline' else 12):
+            raise ValueError('Checkpoint state dimension does not match policy mode')
+        self.n_action_steps = self.config.n_action_steps
+        self.num_inference_steps = self.config.ode_steps
+        if not 1 <= prefetch_remaining < self.n_action_steps:
+            raise ValueError('Invalid prefetch_remaining')
+        self.prefetch_remaining = prefetch_remaining
+        self._history = deque(maxlen=self.config.n_obs_steps)
+        self._actions = deque()
+        self._uncertainties = deque()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='flow-gpu')
+        self._future = None
+        self._pending = None
+        self._generation = 0
+        self._latency = None
+        self._has_executed = False
+        self._lock = RLock()
 
+    def _frame(self, observation):
+        state = np.asarray(observation.state, dtype=np.float32)
+        if state.shape != (self.config.state_dim,):
+            raise ValueError('Invalid state shape')
+        images = []
+        for image in (observation.left_rgb, observation.right_rgb):
+            if image.ndim != 3 or image.shape[-1] != 3:
+                raise ValueError('Invalid RGB image')
+            images.append(torch.from_numpy(np.ascontiguousarray(image).copy()).permute(2, 0, 1).float() / 255)
+        return torch.from_numpy(state.copy()), images[0], images[1]
 
-def _write_csv(path, rows):
-    if not rows:
-        raise ValueError(f'No rows for {path}')
-    with path.open('w',newline='',encoding='utf-8') as f:
-        writer=csv.DictWriter(f,fieldnames=list(rows[0]))
-        writer.writeheader();writer.writerows(rows)
+    def _worker(self, history, stamp, generation):
+        started = perf_counter()
+        state = torch.stack([f[0] for f in history])[None].to(self.device)
+        left = torch.stack([f[1] for f in history])[None].to(self.device)
+        right = torch.stack([f[2] for f in history])[None].to(self.device)
+        with torch.inference_mode():
+            predictions = [model.sample(state, left, right)[:, :self.n_action_steps].cpu().numpy()[0]
+                           for model in self.items]
+        samples = np.stack(predictions)
+        return (samples.mean(axis=0), samples.std(axis=0), perf_counter() - started, generation)
 
+    def _submit(self, stamp):
+        if self._future is not None or self._pending is not None:
+            return
+        history = list(self._history)
+        while len(history) < self.config.n_obs_steps:
+            history.insert(0, history[0])
+        self._future = self._executor.submit(self._worker, history, stamp, self._generation)
 
-def run_wrench_diagnostic(evaluation: dict, dataset: dict) -> Path:
-    """Compute time-aligned one-step force forecasts under teacher conditioning.
+    def tick(self, observation: ObservationSnapshot):
+        with self._lock:
+            self._history.append(self._frame(observation))
+            if self._future is not None and self._future.done():
+                result = self._future.result()
+                self._future = None
+                if result[3] == self._generation:
+                    self._pending = result
+                    self._latency = result[2]
+            if not self._actions and self._pending is not None:
+                actions, uncertainty, _, _ = self._pending
+                self._actions.extend(actions.copy())
+                self._uncertainties.extend(uncertainty.copy())
+                self._pending = None
+            if not self._actions:
+                self._submit(observation.stamp_ns)
+                return TickResult(None, None, 0, self._future is not None,
+                                  self._latency, self._has_executed, self._generation)
+            if len(self._actions) <= self.prefetch_remaining:
+                self._submit(observation.stamp_ns)
+            action = self._actions.popleft()
+            uncertainty = self._uncertainties.popleft()
+            self._has_executed = True
+            return TickResult(action, uncertainty, len(self._actions),
+                              self._future is not None, self._latency, False, self._generation)
 
-    The dataset must expose action windows matching the ACT training horizon.
-    Ground truth wrench is taken from converted observation.state[-6:] at the
-    corresponding frame, which preserves training preprocessing and units.
-    """
-    from lerobot.datasets.lerobot_dataset import LeRobotDataset
-    from lerobot.policies.act.modeling_act import ACTPolicy
-    from .force_dreaming_model import ForceDreamingACT
-    from act_pkg.evaluation_metrics import hit_events, condition
-    from act_pkg.evaluation_conditions import load_positions
+    def reset(self):
+        with self._lock:
+            self._generation += 1
+            self._history.clear()
+            self._actions.clear()
+            self._uncertainties.clear()
+            self._pending = None
+            if self._future is not None:
+                self._future.cancel()
+            self._future = None
+            self._has_executed = False
 
-    cfg = evaluation['evaluation']; ds = evaluation['dataset']
-    root = Path(ds['root']).expanduser().resolve()
-    checkpoint_list = cfg['checkpoints']
-    if len(checkpoint_list)!=1:
-        raise ValueError('One force-dreaming checkpoint per evaluation')
-    ckpt = _checkpoint(checkpoint_list[0])
-    device = torch.device(cfg.get('device','cuda'))
-    if device.type=='cuda' and not torch.cuda.is_available():
-        raise RuntimeError('CUDA unavailable')
-    policy = ACTPolicy.from_pretrained(ckpt/'pretrained_model').to(device).eval()
-    model = ForceDreamingACT(policy).to(device).eval()
-    state_dict = torch.load(ckpt/'force_dream_head.pt',map_location='cpu',weights_only=True)
-    model.force_head.load_state_dict(state_dict,strict=True)
-    stats = _stats(root)
-    fps = float(ds.get('fps',60))
-    horizon = int(policy.config.chunk_size)
-    if horizon<1: raise ValueError('Invalid ACT chunk_size')
-    delta = {'action':[i/fps for i in range(horizon)]}
-    base = LeRobotDataset(ds['repo_id'],root=root,delta_timestamps=delta)
-    by_episode=defaultdict(list)
-    for i in range(len(base)):
-        sample=base[i]
-        by_episode[int(torch.as_tensor(sample['episode_index']).item())].append(sample)
-    if len(by_episode)!=24: raise ValueError('Expected 24 episodes')
-    hits=hit_events(Path(cfg['hit_csv']))
-    positions=load_positions(Path(cfg['positions_csv']))
-    out=Path(cfg['output_directory'])/'wrench_teacher_conditioned'
-    if out.exists() and any(out.iterdir()) and not cfg.get('overwrite',False):
-        raise FileExistsError(f'{out} exists; set evaluation.overwrite=true')
-    out.mkdir(parents=True,exist_ok=True)
-    rows=[]; reports=[]
-    try:
-        for raw_id,internal_id in zip(range(101,125),sorted(by_episode),strict=True):
-            samples=by_episode[internal_id]
-            raw=Path(ds['raw_root'])/f'episode_{raw_id:06d}'/'data.csv'
-            with raw.open(newline='',encoding='utf-8') as f: records=list(csv.DictReader(f))
-            if len(records)!=len(samples):
-                raise ValueError(f'Raw/converted frame mismatch: {raw_id}')
-            times=np.asarray([float(r['time']) for r in records]); hit_time,hit_frame=hits[raw_id]
-            frames=[int(r['frame_index']) for r in records]
-            if hit_frame not in frames or abs(times[frames.index(hit_frame)]-hit_time)>.1:
-                raise ValueError(f'Hit alignment mismatch: {raw_id}')
-            predictions=[]; targets=[]
-            for index,sample in enumerate(samples):
-                # The training VAE uses the recorded future action chunk.
-                action=sample['action'].to(device).float()
-                if action.shape != (horizon,6):
-                    raise ValueError(f'Expected action [{horizon},6], got {tuple(action.shape)}')
-                state=sample['observation.state'].to(device).float()
-                if state.shape != (12,):
-                    raise ValueError(f'Expected 12D state, got {tuple(state.shape)}')
-                data={key:value.unsqueeze(0).to(device) for key,value in sample.items()
-                      if key.startswith('observation.') and torch.is_tensor(value)}
-                mean,std=stats['observation.state']; am,astd=stats['action']
-                data['observation.state']=(state-torch.as_tensor(mean,device=device))/torch.as_tensor(std,device=device)
-                data['observation.state']=data['observation.state'].unsqueeze(0)
-                data['action']=((action-torch.as_tensor(am,device=device))/torch.as_tensor(astd,device=device)).unsqueeze(0)
-                pad=sample.get('action_is_pad',torch.zeros(horizon,dtype=torch.bool))
-                data['action_is_pad']=torch.as_tensor(pad,device=device).bool().reshape(1,horizon)
-                if bool(data['action_is_pad'][0,0]):
-                    raise ValueError(f'Invalid first action at episode {raw_id}, frame {index}')
-                model._decoder_tokens=None
-                with torch.inference_mode():
-                    policy(data)
-                    tokens=model._decoder_tokens
-                    if tokens is None or tokens.ndim!=3 or tokens.shape[1]<1:
-                        raise RuntimeError('ACT decoder token hook did not fire')
-                    predicted=model.force_head(tokens[:,0,:]).squeeze(0)
-                if predicted.shape!=(6,): raise ValueError('Unexpected force-head output')
-                # Normalized target is observation.state[-6:], matching training.
-                ft_mean,ft_std=mean[-6:],std[-6:]
-                physical=predicted.cpu().numpy()*ft_std+ft_mean
-                measured=state[-6:].cpu().numpy()
-                predictions.append(physical);targets.append(measured)
-                rows.append({'episode':raw_id,'condition':condition(raw_id),
-                    'position':positions[raw_id],'frame':index,'time_s':float(times[index]),
-                    **{f'pred_{j}':float(physical[j]) for j in range(6)},
-                    **{f'target_{j}':float(measured[j]) for j in range(6)}})
-            result=evaluate_wrench(times,np.asarray(predictions),np.asarray(targets),hit_time)
-            reports.append({'episode':raw_id,'condition':condition(raw_id),
-                            'position':positions[raw_id],**result})
-            print(f'[wrench teacher-conditioned] episode={raw_id}',flush=True)
-    finally:
-        model.close()
-    _write_csv(out/'frame_predictions.csv',rows)
-    (out/'episode_metrics.json').write_text(json.dumps(reports,indent=2)+'\n',encoding='utf-8')
-    aggregate=[]
-    for group in ['holistic']+sorted({r['condition'] for r in reports})+sorted({r['condition']+'_'+r['position'] for r in reports}):
-        chosen=[r for r in reports if group=='holistic' or r['condition']==group or r['condition']+'_'+r['position']==group]
-        for window in ('overall','impact_pm0p5s'):
-            for metric in ('force_norm_error_N','torque_norm_error_Nm'):
-                # Episode-balanced mean of per-episode MAE/RMSE.
-                values=np.asarray([r[window][metric]['mae'] for r in chosen])
-                aggregate.append({'group':group,'window':window,'metric':metric,**summarize(values)})
-    _write_csv(out/'episode_balanced_summary.csv',aggregate)
-    (out/'manifest.json').write_text(json.dumps({
-        'protocol':'teacher_conditioned_act_training_forward',
-        'warning':'Ground-truth future action chunks are provided to ACT VAE; NOT an inference-time wrench forecast.',
-        'head':'force_dream_head.pt','force_normalization':'observation.state[-6:] mean/std',
-        'temporal_alignment':'decoder token 0 compared with converted state wrench at same frame',
-        'checkpoint':str(ckpt),'episodes':24,'impact_window_s':0.5},indent=2)+'\n')
-    return out
+    def close(self):
+        self._executor.shutdown(wait=True, cancel_futures=True)
 
 ```
 
-## `touch_pkg/config/deploy_force_act.yaml`
-```yaml
-force_act_inference_node:
-  ros__parameters:
-    # Select exactly one mode. Both deploy ordinary ACT pretrained_model folders.
-    policy_mode: force_conditioned  # force_conditioned | force_dreaming
-    checkpoints: # for ensemble action output : designate multiple pretrained models.
-      - /workspace/outputs/touch/step7_force_act/seed_0/checkpoints/last/pretrained_model
-      #- /workspace/outputs/touch/step7_force_act/seed_1/checkpoints/last/pretrained_model
-      #- /workspace/outputs/touch/step7_force_act/seed_2/checkpoints/last/pretrained_model
-
-    device: cuda
-    inference_rate_hz: 60.0 
-    # executed number of steps is same as `execution_horizon` in train_act.yaml. 
-    # Now 6 step / 60 Hz = 0.1 sec.
-    # if ACT inference time is large, i.e. over 16.7 ms, increasing execution_horizon would be good.
-    image_size: [512, 512]
-    maximum_inference_age_sec: 0.15
-    maximum_image_age_sec: 0.10
-    maximum_state_age_sec: 0.05
-    physically_disabled: true # true : disable the output.
-
-    wrench_topic: /ur_ft
-    ft_calibration_samples: 60 # 15 frames for stationay wrench calibration. 
-    calibration_max_force_std: 0.5
-    calibration_max_torque_std: 0.05
-    clip_force_newton: 200.0
-    clip_torque_newton_meter: 20.0
-
-# Reuse act_pkg's existing filter node and its existing deploy_act.yaml limits.
-# The inference node never publishes /robot_qdot_cmd.
-
-```
-
-## `touch_pkg/config/deploy_force_dreaming.yaml`
-```yaml
-force_act_inference_node:
-  ros__parameters:
-    policy_mode: force_dreaming
-    checkpoints: # for ensemble action output : designate multiple pretrained models.
-      - /workspace/outputs/touch/step8_force_dreaming/lambda_0.01/seed_0/checkpoints/last/pretrained_model
-      #- /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/seed_1/checkpoints/last/pretrained_model
-      #- /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/seed_2/checkpoints/last/pretrained_model
-    device: cuda
-    inference_rate_hz: 60.0 # executed number of steps is same as `execution_horizon` in train_act.yaml. Now 6 step / 60 Hz = 0.1 sec.
-    image_size: [512, 512]
-    maximum_inference_age_sec: 0.1 # admissible gap between each act infenrece. 4 Hz
-    maximum_image_age_sec: 0.10
-    maximum_state_age_sec: 0.05
-    physically_disabled: true
-
-    wrench_topic: /ur_ft
-    ft_calibration_samples: 60 # 15 frames for stationary wrench calibration.
-    calibration_max_force_std: 0.5
-    calibration_max_torque_std: 0.05
-    clip_force_newton: 200.0
-    clip_torque_newton_meter: 20.0
-
-```
-
-## `touch_pkg/touch_pkg/train_force_act.py`
+### `/flow_pkg/flow_pkg/runner.py`
 ```python
-"""Force-conditioned ACT launcher delegated to the current act_pkg trainer.
+"""Flow Matching training, checkpoint management, and offline evaluation.
 
-Supports post-training --select-best-only without retraining or deleting weights.
+The custom PyTorch loop owns its output directory. Best checkpoint selection
+uses rolling training loss at saved steps; it is NOT validation selection.
 """
 from __future__ import annotations
 
 import argparse
-import copy
-import json
-import os
-import tempfile
-from pathlib import Path
-from typing import Any
-
-import yaml
-from .step7_config import load_yaml, validate_step7_config
-
-
-def set_steps(document: dict[str, Any], value: int) -> None:
-    training = document.get('training')
-    if not isinstance(training, dict) or 'steps' not in training:
-        raise ValueError('train_force_act.yaml must contain training.steps')
-    if value < 1:
-        raise ValueError('--max-steps must be positive')
-    training['steps'] = value
-
-
-def verify_force_dataset(config: dict[str, Any]) -> None:
-    dataset = config.get('dataset')
-    if not isinstance(dataset, dict):
-        raise ValueError('dataset must be a mapping')
-    info = Path(dataset['root']).expanduser().resolve() / 'meta' / 'info.json'
-    if not info.is_file():
-        raise FileNotFoundError(info)
-    metadata = json.loads(info.read_text(encoding='utf-8'))
-    if metadata.get('features', {}).get('observation.state', {}).get('shape') != [12]:
-        raise ValueError('Force ACT requires 12D observation.state')
-
-
-def materialize_act_config(force_config: dict[str, Any], seed: int,
-                           maximum_steps: int | None) -> tuple[Path, tempfile.TemporaryDirectory]:
-    """Translate force YAML into an ACT YAML without changing the original."""
-    if seed < 0:
-        raise ValueError('seed must be nonnegative')
-    document = copy.deepcopy(force_config)
-    if maximum_steps is not None:
-        set_steps(document, maximum_steps)
-    output = document.setdefault('output', {})
-    policy = document.setdefault('policy', {})
-    training = document.setdefault('training', {})
-    dataset = document.get('dataset')
-    if not all(isinstance(section, dict) for section in (output, policy, training, dataset)):
-        raise ValueError('dataset, policy, training, output must be mappings')
-    output.setdefault('directory', '/workspace/outputs/touch/step7_force_act')
-    output.setdefault('job_name', 'ur5e_batting_force_act')
-    output.setdefault('push_to_hub', False)
-    if 'n_action_steps' in policy:
-        if 'execution_horizon' in policy and policy['execution_horizon'] != policy['n_action_steps']:
-            raise ValueError('Conflicting execution_horizon and n_action_steps')
-        policy['execution_horizon'] = policy.pop('n_action_steps')
-    training['seed'] = seed
-    if 'precision' not in training:
-        use_amp = training.get('use_amp', True)
-        if not isinstance(use_amp, bool):
-            raise ValueError('training.use_amp must be boolean')
-        training['precision'] = 'fp16' if use_amp else 'fp32'
-    training.pop('use_amp', None)
-    training.setdefault('wandb', False)
-    training.setdefault('best_checkpoint', {
-        'enabled': True, 'metric': 'train_loss', 'selection_mode': 'min'})
-    # A temporary YAML must not be replaced by ACT's sibling dataset.yaml.
-    dataset['force_specific'] = True
-    temporary = tempfile.TemporaryDirectory(prefix='touch_force_act_')
-    path = Path(temporary.name) / 'train_act.yaml'
-    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding='utf-8')
-    return path, temporary
-
-
-def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(prog='touch_runner train')
-    parser.add_argument('--config', required=True)
-    parser.add_argument('--act-config', required=True)
-    parser.add_argument('--seed', type=int, default=0)
-    parser.add_argument('--max-steps', type=int)
-    parser.add_argument('--dry-run', action='store_true')
-    parser.add_argument('--overwrite', action='store_true')
-    parser.add_argument('--select-best-only', action='store_true',
-                        help='Recover best checkpoint from a completed run; do not retrain')
-    args = parser.parse_args(argv)
-    if args.select_best_only and (args.overwrite or args.dry_run or args.max_steps is not None):
-        parser.error('--select-best-only cannot be combined with --overwrite, --dry-run or --max-steps')
-    validate_step7_config(load_yaml(args.config))
-    force_config = load_yaml(args.act_config)
-    verify_force_dataset(force_config)
-    path, temporary = materialize_act_config(force_config, args.seed, args.max_steps)
-    os.environ.update(TOUCH_PKG_PHASE='4', TOUCH_PKG_STEP='7',
-                      TOUCH_PKG_STATE_LAYOUT='q_robot,fx,fy,fz,tx,ty,tz',
-                      TOUCH_PKG_NORMALIZATION_OWNER='lerobot_act')
-    from act_pkg.train_act import main as act_main
-    delegated = ['--config', str(path), '--seed', str(args.seed)]
-    if args.dry_run:
-        delegated.append('--dry-run')
-    if args.overwrite:
-        delegated.append('--overwrite')
-    if args.select_best_only:
-        delegated.append('--select-best-only')
-    try:
-        act_main(delegated)
-    finally:
-        temporary.cleanup()
-
-
-if __name__ == '__main__':
-    main()
-
-```
-
-## `touch_pkg/touch_pkg/train_force_dreaming.py`
-```python
-"""Force-dreaming ACT trainer with complete, training-best checkpoints.
-
-Unlike Force ACT, this is a custom PyTorch loop: 
-it does not invoke LeRobot's trainer and must create its own output directory. 
-Best selection uses rolling ACT loss at saved checkpoints.
-"""
-from __future__ import annotations
-import argparse
+from collections import deque
 import json
 import math
+import os
 import random
 import shutil
+import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
+
 import numpy as np
 import torch
 import yaml
-from torch import Tensor, nn
 from torch.utils.data import DataLoader
-from .best_dreaming import BestDreamingCheckpoint
-from .force_dreaming_dataset import ForceDreamingDataset
-from .force_dreaming_model import ForceDreamingACT
-from .split_resolver import resolve, verify_lerobot_order
-
-_ALLOWED_LAMBDAS = (0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007,
-                    0.008, 0.009, 0.01, 0.05, 0.1)
-Precision = Literal['fp32', 'bf16', 'fp16']
+from .data import FlowDataset
+from .model import FlowConfig, FlowPolicy
+from .statistics import fit_training_stats, write_stats
 
 
-def load_yaml(path: str | Path) -> dict[str, Any]:
+def read_config(path: str | Path) -> dict[str, Any]:
     path = Path(path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(path)
     with path.open(encoding='utf-8') as stream:
-        document = yaml.safe_load(stream)
-    if not isinstance(document, dict):
-        raise ValueError('Configuration must be a mapping')
-    return document
-
-
-def require_mapping(document: dict[str, Any], key: str) -> dict[str, Any]:
-    value = document.get(key)
+        value = yaml.safe_load(stream)
     if not isinstance(value, dict):
-        raise ValueError(f'{key} must be a mapping')
+        raise ValueError('YAML root must be a mapping')
     return value
 
 
-def positive_int(mapping: dict[str, Any], key: str, section: str) -> int:
-    value = mapping.get(key)
-    if isinstance(value, bool):
-        raise ValueError(f'{section}.{key} must be positive')
+def policy_from_config(cfg: dict[str, Any]) -> FlowConfig:
+    policy = dict(cfg['policy'])
+    processing = cfg['dataset'].get('image_processing', {})
+    mode = processing.get('method', 'none') if processing.get('enabled', False) else 'none'
+    if mode not in ('none', 'dis'):
+        raise ValueError('Only none and dis are supported')
+    policy['image_processing_method'] = mode
+    shared = bool(policy.get('shared_image_encoder', not policy.get('separate_rgb_encoders', False)))
+    policy['shared_image_encoder'] = shared
+    policy['separate_rgb_encoders'] = not shared
+    config = FlowConfig(**policy)
+    config.validate()
+    return config
+
+
+def dataset_from_config(cfg, model_config):
+    data = cfg['dataset']
+    return FlowDataset(data['repo_id'], data['root'], model_config, fps=int(data.get('fps', 60)))
+
+
+def initialize_wandb(cfg, seed, root):
+    training = cfg['training']
+    enabled = training.get('wandb', False)
+    if not isinstance(enabled, bool):
+        raise ValueError('training.wandb must be boolean')
+    if not enabled:
+        return None
     try:
-        result = int(value)
-    except (ValueError, TypeError) as exc:
-        raise ValueError(f'{section}.{key} must be positive') from exc
-    if result < 1:
-        raise ValueError(f'{section}.{key} must be positive')
-    return result
+        import wandb
+    except ImportError as exc:
+        raise RuntimeError('Install wandb or set training.wandb=false') from exc
+    mode = training.get('wandb_mode', 'online')
+    if mode not in ('online', 'offline', 'disabled'):
+        raise ValueError('wandb_mode must be online/offline/disabled')
+    return wandb.init(project=training.get('wandb_project', 'ur5e_flow'),
+                      entity=training.get('wandb_entity'),
+                      name=training.get('wandb_run_name') or f'{root.parent.name}_seed_{seed}',
+                      mode=mode, dir=str(root), config={**cfg, 'seed': seed})
 
 
-def positive_float(mapping: dict[str, Any], key: str, section: str) -> float:
-    value = float(mapping.get(key, 0.0))
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError(f'{section}.{key} must be finite and positive')
-    return value
-
-
-def parse_episode_names(ranges: Any) -> list[str]:
-    """Retained for backwards compatibility with non-augmented experiments."""
-    if not isinstance(ranges, list) or not ranges:
-        raise ValueError('dataset.episode_ranges must be a nonempty list')
-    names, used = [], set()
-    for value in ranges:
-        if not isinstance(value, list) or len(value) != 2:
-            raise ValueError(f'Invalid episode range: {value}')
-        first, last = map(int, value)
-        if first < 0 or last < first:
-            raise ValueError(f'Invalid episode range: {value}')
-        for index in range(first, last + 1):
-            if index in used:
-                raise ValueError(f'Duplicate episode {index}')
-            used.add(index)
-            names.append(f'episode_{index:06d}')
-    return names
-
-
-def stats_vector(stats: dict[str, Any], feature: str, field: str) -> Tensor:
-    try:
-        value = stats[feature][field]
-    except (KeyError, TypeError) as exc:
-        raise KeyError(f'Missing statistics: {feature}.{field}') from exc
-    tensor = torch.as_tensor(value, dtype=torch.float32).reshape(-1)
-    if not torch.isfinite(tensor).all():
-        raise ValueError(f'Nonfinite statistics: {feature}.{field}')
-    return tensor
-
-
-def load_stats(root: Path) -> dict[str, Any]:
-    path = root/'meta'/'stats.json'
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    stats = json.loads(path.read_text(encoding='utf-8'))
-    if stats_vector(stats, 'observation.state', 'mean').numel() != 12:
-        raise ValueError('Force dreaming requires 12D observation.state')
-    if stats_vector(stats, 'action', 'mean').numel() != 6:
-        raise ValueError('Force dreaming requires 6D action')
-    return stats
-
-
-def move_and_normalize_batch(batch: dict[str, Any], stats: dict[str, Any],
-                             device: torch.device) -> tuple[dict[str, Any], Tensor, Tensor]:
-    result = {key: value.to(device, non_blocking=True) if torch.is_tensor(value) else value
-              for key, value in batch.items()}
-    missing = {'observation.state', 'action', 'action_is_pad', 'future_ft',
-               'future_ft_is_pad'} - result.keys()
+def prepare_training_batch(batch, device, force_dreaming, mode):
+    keys = ('state', 'left', 'right', 'action')
+    missing = [key for key in keys if key not in batch]
     if missing:
-        raise KeyError(f'Missing batch keys: {sorted(missing)}')
-    sm = stats_vector(stats, 'observation.state', 'mean').to(device)
-    ss = stats_vector(stats, 'observation.state', 'std').clamp_min(1e-6).to(device)
-    am = stats_vector(stats, 'action', 'mean').to(device)
-    ast = stats_vector(stats, 'action', 'std').clamp_min(1e-6).to(device)
-    result['observation.state'] = (result['observation.state'].float()-sm)/ss
-    result['action'] = (result['action'].float()-am)/ast
-    future_ft = (result.pop('future_ft').float()-sm[-6:])/ss[-6:]
-    future_pad = result.pop('future_ft_is_pad').bool()
-    for name, tensor in (('state', result['observation.state']),
-                         ('action', result['action']), ('future_ft', future_ft)):
-        if not torch.isfinite(tensor).all():
-            raise FloatingPointError(f'Nonfinite normalized {name}')
-    return result, future_ft, future_pad
+        raise KeyError(f'Missing training keys: {missing}')
+    data = {key: batch[key].to(device, non_blocking=True) for key in keys}
+    if mode == 'dis':
+        for key in ('left_flow', 'right_flow'):
+            if key not in batch:
+                raise KeyError(f'Missing DIS image key: {key}')
+            data[key] = batch[key].to(device, non_blocking=True)
+    if force_dreaming:
+        if 'future_ft' not in batch:
+            raise KeyError('force_dreaming requires future_ft')
+        data['future_ft'] = batch['future_ft'].to(device, non_blocking=True)
+    for key in ('action_valid', 'force_valid'):
+        if key in batch:
+            data[key] = batch[key].to(device, non_blocking=True)
+    return data
 
 
-def seed_everything(seed: int) -> None:
-    if seed < 0:
-        raise ValueError('seed must be nonnegative')
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+def checkpoint_path(root: Path, step: int) -> Path:
+    if step < 1:
+        raise ValueError('Checkpoint step must be positive')
+    return root / 'checkpoints' / f'{step:06d}'
 
 
-def resolve_lambda(config_value: Any, override: float | None) -> float:
-    value = float(config_value if override is None else override)
-    if value not in _ALLOWED_LAMBDAS:
-        raise ValueError(f'lambda_force must be one of {_ALLOWED_LAMBDAS}')
-    return value
+def save_checkpoint(model, root, step):
+    """Save a numbered checkpoint before making it eligible for selection."""
+    destination = checkpoint_path(root, step) / 'pretrained_model'
+    destination.mkdir(parents=True, exist_ok=False)
+    model.save(destination)
+    if not any(destination.iterdir()):
+        raise RuntimeError(f'Model save produced no files: {destination}')
+    print(f'[Checkpoint] {destination}', flush=True)
 
 
-def resolve_precision(training: dict[str, Any], override: str | None,
-                      device: torch.device) -> Precision:
-    requested = str(override or training.get('precision', 'bf16')).lower()
-    if requested not in ('fp32', 'bf16', 'fp16'):
-        raise ValueError('precision must be fp32, bf16 or fp16')
-    if device.type != 'cuda':
-        return 'fp32'
-    if requested == 'bf16' and not torch.cuda.is_bf16_supported():
-        print('[touch_pkg] BF16 unsupported; falling back to FP32', flush=True)
-        return 'fp32'
-    return requested  # type: ignore[return-value]
+def update_checkpoint_link(root: Path, name: str, step: int) -> None:
+    """Atomically repoint a symlink to an existing numbered checkpoint."""
+    if name not in ('best', 'last'):
+        raise ValueError('Only best and last checkpoint links are supported')
+    checkpoints = root / 'checkpoints'
+    numbered = checkpoint_path(root, step)
+    if not (numbered / 'pretrained_model').is_dir():
+        raise FileNotFoundError(f'Incomplete numbered checkpoint: {numbered}')
+    link = checkpoints / name
+    if link.exists() and not link.is_symlink():
+        raise FileExistsError(f'Refusing to replace non-symlink: {link}')
+    pending = checkpoints / f'{name}_pending'
+    if pending.is_symlink():
+        pending.unlink()
+    elif pending.exists():
+        raise FileExistsError(f'Unexpected pending checkpoint path: {pending}')
+    pending.symlink_to(numbered.name, target_is_directory=True)
+    os.replace(pending, link)
 
 
-def autocast_settings(precision: Precision, device: torch.device) -> tuple[bool, torch.dtype]:
-    if device.type != 'cuda' or precision == 'fp32':
-        return False, torch.float32
-    return True, torch.bfloat16 if precision == 'bf16' else torch.float16
+def save_best_checkpoint(model, root: Path, step: int, score: float, metric: str,
+                         window_steps: int = 100) -> None:
+    """Select an existing checkpoint without saving duplicate model weights.
+
+    The model parameter is retained for compatibility with existing callers.
+    Scores are rolling training losses, not held-out validation metrics.
+    """
+    if not math.isfinite(score) or window_steps < 1:
+        raise ValueError('Invalid best checkpoint score/window')
+    update_checkpoint_link(root, 'best', step)
+    report = {'step': step, 'metric': metric, 'score': score,
+              'window_steps': window_steps,
+              'selection_source': 'rolling_training_loss',
+              'warning': 'Not a validation-selected checkpoint'}
+    checkpoints = root / 'checkpoints'
+    pending = checkpoints / 'best_metric.pending.json'
+    pending.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    os.replace(pending, checkpoints / 'best_metric.json')
+    print(f'[Best] step={step} {metric}={score:.6f}', flush=True)
 
 
-def nonfinite_gradient_names(model: nn.Module) -> list[str]:
-    return [name for name, param in model.named_parameters()
-            if param.grad is not None and not torch.isfinite(param.grad).all()]
+def prepare_output(root: Path, seed: int, overwrite: bool, dry_run: bool) -> None:
+    """Reject unsafe output paths and avoid modifying disk on dry runs."""
+    if seed < 0 or root.name != f'seed_{seed}' or root.is_symlink():
+        raise ValueError(f'Unsafe output directory: {root}')
+    if root.exists():
+        if dry_run:
+            print(f'[Dry run] Preserving {root}')
+            return
+        if not overwrite:
+            raise FileExistsError(f'{root} exists; use --overwrite')
+        if not root.is_dir():
+            raise ValueError(f'Output is not a directory: {root}')
+        shutil.rmtree(root)
+    if not dry_run:
+        root.mkdir(parents=True, exist_ok=False)
 
 
-def resolve_output(output_root: Any, lambda_force: float, seed: int) -> Path:
-    root = Path(output_root).expanduser().resolve()
-    output = root/f'lambda_{lambda_force:g}'/f'seed_{seed}'
-    if seed < 0 or root not in output.parents or output.name != f'seed_{seed}':
-        raise ValueError(f'Unsafe output path: {output}')
-    return output
-
-
-def prepare_output(output: Path, overwrite: bool, dry_run: bool) -> None:
-    if output.is_symlink():
-        raise ValueError(f'Refusing symlinked output: {output}')
-    if not output.exists():
-        if not dry_run:
-            output.mkdir(parents=True, exist_ok=False)
-        return
-    if dry_run:
-        print(f'[touch_pkg] Dry run: preserving {output}')
-        return
-    if not overwrite:
-        raise FileExistsError(f'{output} exists; use --overwrite')
-    shutil.rmtree(output)
-    output.mkdir(parents=True, exist_ok=False)
-
-
-def save_checkpoint(output: Path, model: ForceDreamingACT,
-                    optimizer: torch.optim.Optimizer, scaler: torch.amp.GradScaler,
-                    step: int, metadata: dict[str, Any]) -> None:
-    """Persist complete ACT + auxiliary force head before updating last."""
-    checkpoint = output/'checkpoints'/f'{step:06d}'
-    checkpoint.mkdir(parents=True, exist_ok=False)
-    model.act_policy.save_pretrained(checkpoint/'pretrained_model')
-    torch.save(model.force_head.state_dict(), checkpoint/'force_dream_head.pt')
-    torch.save(optimizer.state_dict(), checkpoint/'optimizer.pt')
-    torch.save(scaler.state_dict(), checkpoint/'grad_scaler.pt')
-    (checkpoint/'force_dreaming.json').write_text(
-        json.dumps({'step': step, **metadata}, indent=2)+'\n', encoding='utf-8')
-    latest = output/'checkpoints'/'last'
-    if latest.is_symlink() or latest.is_file():
-        latest.unlink()
-    elif latest.exists():
-        raise FileExistsError(f'Refusing to replace directory {latest}')
-    latest.symlink_to(checkpoint.name, target_is_directory=True)
-
-
-def resolve_training_episodes(config: dict[str, Any], converted_root: Path) -> list[str]:
-    """Validate augmented lineage, prepared NPZs, and LeRobot episode order."""
-    names = resolve(config, split='train', require_prepared=True)
-    return verify_lerobot_order(names, converted_root)
-
-
-def train(config_path: str, seed: int, max_steps: int | None,
-          lambda_force_override: float | None, precision_override: str | None,
-          overwrite: bool, dry_run: bool) -> None:
-    config = load_yaml(config_path)
-    dataset_cfg = require_mapping(config, 'dataset')
-    model_cfg = require_mapping(config, 'model')
-    training_cfg = require_mapping(config, 'training')
-    steps = int(max_steps) if max_steps is not None else positive_int(training_cfg, 'steps', 'training')
-    if steps < 1:
-        raise ValueError('steps must be positive')
-    lambda_force = resolve_lambda(model_cfg.get('lambda_force'), lambda_force_override)
-    horizon = positive_int(model_cfg, 'horizon', 'model')
-    if int(model_cfg.get('force_dim', 6)) != 6:
-        raise ValueError('model.force_dim must be 6')
-    if bool(model_cfg.get('tactile_enabled', False)) or float(model_cfg.get('lambda_tactile', 0)) != 0:
-        raise ValueError('Force-only training requires tactile_enabled=false and lambda_tactile=0')
-    root = Path(dataset_cfg['root']).expanduser().resolve()
-    prepared_root = Path(dataset_cfg['prepared_root']).expanduser().resolve()
-    initial_policy = Path(model_cfg['initial_policy']).expanduser().resolve()
-    for required in (root/'meta'/'info.json', root/'meta'/'stats.json', initial_policy):
-        if not required.exists():
-            raise FileNotFoundError(required)
-    # Resolve augmented episodes before potentially deleting output directories.
-    episode_names = resolve_training_episodes(config, root)
-    device = torch.device(str(training_cfg.get('device', 'cuda')))
+def train(args):
+    if args.seed < 0:
+        raise ValueError('Seed must be nonnegative')
+    cfg = read_config(args.config)
+    policy_config = policy_from_config(cfg)
+    training = cfg['training']
+    steps = int(args.max_steps if args.max_steps is not None else training['steps'])
+    batch_size = int(training.get('batch_size', 16))
+    workers = int(training.get('num_workers', 2))
+    lr = float(training.get('lr', 1e-4))
+    # CLI lambda takes precedence without modifying the original YAML file.
+    weight = float(args.lambda_force if args.lambda_force is not None else
+                   training.get('lambda_force', 0.001 if policy_config.force_dreaming else 0.0))
+    if args.lambda_force is not None and not policy_config.force_dreaming:
+        raise ValueError('--lambda-force requires policy.force_dreaming=true')
+    cfg['training']['lambda_force'] = weight
+    grad_clip = float(training.get('grad_clip_norm', 1.0))
+    # Prefer primary action/flow loss over auxiliary force loss for selection.
+    best_metric = str(training.get('best_metric', 'flow_loss'))
+    if best_metric not in ('flow_loss', 'total_loss'):
+        raise ValueError('training.best_metric must be flow_loss or total_loss')
+    selection_window = int(training.get('best_window_steps', 100))
+    log_every = int(training.get('log_every_steps', 100))
+    checkpoint_every = int(training.get('checkpoint_every_steps', 5000))
+    if min(steps, batch_size, selection_window, log_every, checkpoint_every) < 1 or workers < 0:
+        raise ValueError('Invalid training counts')
+    if not all(math.isfinite(v) and v > 0 for v in (lr, grad_clip)):
+        raise ValueError('Invalid optimizer parameters')
+    if not math.isfinite(weight) or weight < 0:
+        raise ValueError('lambda_force must be finite and nonnegative')
+    device = torch.device(training.get('device', 'cuda'))
     if device.type == 'cuda' and not torch.cuda.is_available():
         raise RuntimeError('CUDA requested but unavailable')
-    precision = resolve_precision(training_cfg, precision_override, device)
-    amp_enabled, amp_dtype = autocast_settings(precision, device)
-    output = resolve_output(training_cfg['output_root'], lambda_force, seed)
-    best_cfg = training_cfg.get('best_checkpoint', {})
-    if not isinstance(best_cfg, dict):
-        raise ValueError('training.best_checkpoint must be a mapping')
-    best_enabled = best_cfg.get('enabled', True)
-    if not isinstance(best_enabled, bool):
-        raise ValueError('best_checkpoint.enabled must be boolean')
-    if best_enabled and (best_cfg.get('metric', 'train_loss') != 'train_loss'
-                         or best_cfg.get('selection_mode', 'min') != 'min'):
-        raise ValueError('Only train_loss/min checkpoint selection is supported')
-    best_window = positive_int({'best_window_steps': training_cfg.get('best_window_steps', 100)},
-                               'best_window_steps', 'training')
-    resolved = {'config': str(Path(config_path).expanduser().resolve()),
-                'dataset_root': str(root), 'prepared_root': str(prepared_root),
-                'initial_policy': str(initial_policy), 'lambda_force': lambda_force,
-                'horizon': horizon, 'steps': steps, 'seed': seed,
-                'output': str(output), 'device': str(device), 'precision': precision,
-                'episode_names': episode_names, 'episode_count': len(episode_names),
-                'best_checkpoint': {'enabled': best_enabled, 'metric': 'rolling_train_act_loss',
-                                    'window_steps': best_window}}
-    print(json.dumps(resolved, indent=2), flush=True)
-    prepare_output(output, overwrite, dry_run)
-    if dry_run:
+    output_base = Path(cfg['output']['directory']).expanduser().resolve()
+    # Force-dreaming lambda sweeps must never overwrite one another.
+    if policy_config.force_dreaming:
+        output_base = output_base / f'lambda_{weight:g}'
+    root = output_base / f'seed_{args.seed}'
+    # A true dry run must not initialize the dataset, train, or remove outputs.
+    if getattr(args, 'dry_run', False):
+        prepare_output(root, args.seed, args.overwrite, True)
+        print(f'[Dry run] Output: {root}; steps={steps}; batch_size={batch_size}')
         return
-    seed_everything(seed)
-    dataset = ForceDreamingDataset(str(dataset_cfg['repo_id']), root, prepared_root,
-                                   horizon, float(dataset_cfg['fps']), episode_names)
-    batch_size = positive_int(training_cfg, 'batch_size', 'training')
-    workers = int(training_cfg.get('num_workers', 4))
-    if workers < 0 or len(dataset) < batch_size:
-        raise ValueError('Invalid workers or batch size exceeds dataset length')
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+    dataset = dataset_from_config(cfg, policy_config)
+    if len(dataset) < batch_size:
+        raise ValueError('Dataset smaller than batch size')
+    prepare_output(root, args.seed, args.overwrite, False)
+    # Record effective lambda and all training settings for reproducibility.
+    with (root / 'training_config.yaml').open('w', encoding='utf-8') as stream:
+        yaml.safe_dump(cfg, stream, sort_keys=False)
+    model = FlowPolicy(policy_config)
+    if policy_config.shared_image_encoder:
+        assert model.left_image_encoder is model.right_image_encoder
+        if policy_config.image_processing_method == 'dis':
+            assert model.left_flow_encoder is model.left_image_encoder
+            assert model.right_flow_encoder is model.left_image_encoder
+    stats = fit_training_stats(model, dataset)
+    write_stats(root / 'training_normalization_stats.json', stats)
+    model = model.to(device).train()
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=workers,
-                        pin_memory=device.type == 'cuda', drop_last=True,
-                        persistent_workers=workers > 0)
-    stats = load_stats(root)
-    from lerobot.policies.act.modeling_act import ACTPolicy
-    policy = ACTPolicy.from_pretrained(initial_policy)
-    model = ForceDreamingACT(policy, force_dim=6).to(device)
-    model.train()
-    if not model.act_policy.training or not model.act_policy.model.training:
-        raise RuntimeError('ACT policy did not enter training mode')
-    optimizer = torch.optim.AdamW(model.parameters(),
-        lr=positive_float(training_cfg, 'learning_rate', 'training'),
-        weight_decay=float(training_cfg.get('weight_decay', 1e-4)))
-    scaler = torch.amp.GradScaler('cuda', enabled=precision == 'fp16' and device.type == 'cuda')
-    max_grad_norm = positive_float(training_cfg, 'max_grad_norm', 'training')
-    log_every = positive_int(training_cfg, 'log_every_steps', 'training')
-    checkpoint_every = positive_int(training_cfg, 'checkpoint_every_steps', 'training')
-    best_tracker = BestDreamingCheckpoint(output, window=best_window) if best_enabled else None
-    wandb_run = None
-    if bool(training_cfg.get('wandb', False)):
-        try:
-            import wandb
-        except ImportError as exc:
-            raise RuntimeError('training.wandb=true requires wandb') from exc
-        wandb_run = wandb.init(project=str(training_cfg.get('wandb_project', 'ur5e-force-dreaming-act')),
-            name=f'lambda_{lambda_force:g}_seed_{seed}', dir=str(output),
-            config={**resolved, 'wandb': True})
+                        pin_memory=device.type == 'cuda')
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+    loss_window = deque(maxlen=selection_window)
+    best_score = float('inf')
+    run = initialize_wandb(cfg, args.seed, root)
+    start = time.perf_counter()
+    interval = start
+    seen = 0
     iterator = iter(loader)
     try:
-        for step in range(1, steps+1):
+        for step in range(1, steps + 1):
             try:
-                raw_batch = next(iterator)
+                batch = next(iterator)
             except StopIteration:
                 iterator = iter(loader)
-                raw_batch = next(iterator)
-            batch, future_ft, future_pad = move_and_normalize_batch(raw_batch, stats, device)
+                batch = next(iterator)
+            data = prepare_training_batch(batch, device, policy_config.force_dreaming,
+                                          policy_config.image_processing_method)
+            seen += data['state'].shape[0]
             optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-                losses, _ = model(batch, future_ft, future_pad, lambda_force)
-            if not all(bool(torch.isfinite(value).all()) for value in
-                       (losses.total, losses.act, losses.force, losses.weighted_force, losses.R_F)):
+            total, flow, force = model(
+                data['state'], data['left'], data['right'], data['action'],
+                left_flow=data.get('left_flow'), right_flow=data.get('right_flow'),
+                future_ft=data.get('future_ft'), force_weight=weight,
+                action_mask=data.get('action_valid'), force_mask=data.get('force_valid'))
+            if not all(bool(torch.isfinite(x).all()) for x in (total, flow, force)):
                 raise FloatingPointError(f'Nonfinite loss at step {step}')
-            scaler.scale(losses.total).backward()
-            scaler.unscale_(optimizer)
-            bad = nonfinite_gradient_names(model)
-            if bad:
-                raise FloatingPointError(f'Nonfinite gradients at step {step}: {bad[:20]}')
-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-            if not bool(torch.isfinite(grad_norm)):
-                raise FloatingPointError(f'Nonfinite gradient norm at step {step}')
-            scaler.step(optimizer)
-            scaler.update()
-            # The force objective contributes gradients, but the primary ACT
-            # objective alone determines the training-best saved checkpoint.
-            if best_tracker is not None:
-                best_tracker.observe(float(losses.act.detach().item()))
-            if step == 1 or step % log_every == 0:
-                print(f'step={step} total={losses.total.item():.6f} '
-                      f'act={losses.act.item():.6f} force={losses.force.item():.6f} '
-                      f'weighted_force={losses.weighted_force.item():.6f} '
-                      f'R_F={losses.R_F.item():.6f} lambda_force={lambda_force:g} '
-                      f'precision={precision} grad_norm={float(grad_norm):.6f} '
-                      f'valid_force_elements={losses.valid_force_elements}', flush=True)
-            if wandb_run is not None and (step == 1 or step % log_every == 0 or step == steps):
-                wandb_run.log({'loss/total': float(losses.total.detach().item()),
-                    'loss/act': float(losses.act.detach().item()),
-                    'loss/force': float(losses.force.detach().item()),
-                    'loss/weighted_force': float(losses.weighted_force.detach().item()),
-                    'loss/R_F': float(losses.R_F.detach().item()),
-                    'train/grad_norm': float(grad_norm),
-                    'train/lambda_force': lambda_force,
-                    'train/valid_force_elements': losses.valid_force_elements}, step=step)
+            total.backward()
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip,
+                                                  error_if_nonfinite=True)
+            optimizer.step()
+            if step == 1 or step % log_every == 0 or step == steps:
+                if device.type == 'cuda':
+                    torch.cuda.synchronize(device)
+                now = time.perf_counter()
+                weighted = float(model.last_weighted_force.item())
+                ratio = float(model.last_R_F.item())
+                metrics = {'train/loss': float(total.detach().item()),
+                    'train/flow_loss': float(flow.detach().item()),
+                    'train/force_loss': float(force.detach().item()),
+                    'loss/weighted_force': weighted, 'loss/R_F': ratio,
+                    'train/lambda_force': weight, 'train/grad_norm': float(norm.item()),
+                    'train/learning_rate': lr,
+                    'train/samples_per_second': seen / max(now - interval, 1e-9),
+                    'train/elapsed_seconds': now - start}
+                print(f'step={step}/{steps} flow={metrics["train/flow_loss"]:.6f} '
+                      f'force={metrics["train/force_loss"]:.6f} R_F={ratio:.6f} '
+                      f'grad={metrics["train/grad_norm"]:.4f}', flush=True)
+                if run is not None:
+                    run.log(metrics, step=step)
+                interval, seen = time.perf_counter(), 0
+            # Observe each minibatch but select only fully saved checkpoints.
+            score = float(flow.detach().item()) if best_metric == 'flow_loss' else float(total.detach().item())
+            if not math.isfinite(score):
+                raise FloatingPointError(f'Nonfinite selection loss at step {step}')
+            loss_window.append(score)
             if step % checkpoint_every == 0 or step == steps:
-                save_checkpoint(output, model, optimizer, scaler, step, resolved)
-                if best_tracker is not None and best_tracker.consider(step):
-                    if wandb_run is not None:
-                        wandb_run.summary['best_step'] = best_tracker.step
-                        wandb_run.summary['best_train_act_loss'] = best_tracker.best
+                save_checkpoint(model, root, step)
+                rolling_score = float(np.mean(loss_window))
+                if rolling_score < best_score:
+                    save_best_checkpoint(model, root, step, rolling_score,
+                                         best_metric, selection_window)
+                    best_score = rolling_score
+                    if run is not None:
+                        run.summary['best_step'] = step
+                        run.summary['best_score'] = best_score
+                        run.summary['best_metric'] = best_metric
+                # Update last after each complete save, including interrupted runs.
+                update_checkpoint_link(root, 'last', step)
+        if run is not None:
+            run.summary['completed_steps'] = steps
     finally:
-        model.close()
-        if wandb_run is not None:
-            wandb_run.finish()
+        if run is not None:
+            run.finish()
 
 
-def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(prog='touch_runner dream-train')
-    parser.add_argument('--config', required=True)
-    parser.add_argument('--seed', type=int, default=0)
-    parser.add_argument('--max-steps', type=int)
-    parser.add_argument('--lambda-force', type=float, choices=_ALLOWED_LAMBDAS)
-    parser.add_argument('--precision', choices=('fp32', 'bf16', 'fp16'))
-    parser.add_argument('--dry-run', action='store_true')
-    parser.add_argument('--overwrite', action='store_true')
+def evaluate(args):
+    from .evaluate_figures import evaluate_with_figures
+    evaluate_with_figures(args)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='flow_runner')
+    subs = parser.add_subparsers(dest='command', required=True)
+    training = subs.add_parser('train')
+    training.add_argument('--config', required=True)
+    training.add_argument('--seed', type=int, default=0)
+    training.add_argument('--max-steps', type=int)
+    training.add_argument('--lambda-force', type=float, default=None,
+                          help='Override training.lambda_force for force dreaming')
+    training.add_argument('--overwrite', action='store_true')
+    training.add_argument('--dry-run', action='store_true')
+    training.set_defaults(func=train)
+    evaluation = subs.add_parser('evaluate')
+    evaluation.add_argument('--config', required=True)
+    evaluation.set_defaults(func=evaluate)
     args = parser.parse_args(argv)
-    train(args.config, args.seed, args.max_steps, args.lambda_force,
-          args.precision, args.overwrite, args.dry_run)
+    args.func(args)
 
 
 if __name__ == '__main__':
@@ -1586,273 +1384,85 @@ if __name__ == '__main__':
 
 ```
 
-## Reference
-
-### `touch_pkg/touch_pkg/force.py`
+### `/flow_pkg/flow_pkg/statistics.py`
 ```python
-from dataclasses import dataclass
-
-import numpy as np
-
-
-@dataclass(frozen=True)
-class ForceTorqueSpec:
-    calibration_samples: int = 10
-    low_pass_alpha: float = 0.2
-    clip_force_newton: float = 200.0
-    clip_torque_newton_meter: float = 20.0
-
-
-def process_ft(raw, spec):
-    x = np.asarray(raw, np.float32)
-    if (
-        x.ndim != 2
-        or x.shape[1] != 6
-        or len(x) < spec.calibration_samples
-        or not np.isfinite(x).all()
-    ):
-        raise ValueError("ft must be finite [T,6]")
-    bias = x[: spec.calibration_samples].mean(0).astype(np.float32)
-    x = x - bias
-    x[:, :3] = np.clip(
-        x[:, :3], -spec.clip_force_newton, spec.clip_force_newton
-    )
-    x[:, 3:] = np.clip(
-        x[:, 3:], -spec.clip_torque_newton_meter, spec.clip_torque_newton_meter
-    )
-    if spec.low_pass_alpha < 1:
-        y = x.copy()
-        for i in range(1, len(x)):
-            y[i] = (
-                spec.low_pass_alpha * x[i]
-                + (1 - spec.low_pass_alpha) * y[i - 1]
-            )
-        x = y
-    return x.astype(np.float32), bias
-
-
-def concatenate_state(q, ft):
-    q = np.asarray(q, np.float32)
-    ft = np.asarray(ft, np.float32)
-    if q.ndim != 2 or ft.shape != (len(q), 6):
-        raise ValueError("invalid state dimensions")
-    return np.concatenate((q, ft), -1).astype(np.float32)
-
-```
-
-### `touch_pkg/touch_pkg/step7_config.py`
-```python
+"""Training-only per-channel statistics with optional padding masks."""
 from __future__ import annotations
-
+import json
 from pathlib import Path
-from typing import Any, Mapping
+import torch
 
-import yaml
+class RunningStats:
+    def __init__(self, channels):
+        self.count = 0
+        self.mean = torch.zeros(channels, dtype=torch.float64)
+        self.m2 = torch.zeros(channels, dtype=torch.float64)
+        self.minimum = torch.full((channels,), float('inf'), dtype=torch.float64)
+        self.maximum = torch.full((channels,), float('-inf'), dtype=torch.float64)
 
-from .force import ForceTorqueSpec
+    def update(self, values, valid=None):
+        x = torch.as_tensor(values, dtype=torch.float64).reshape(-1, self.mean.numel())
+        if valid is not None:
+            mask = torch.as_tensor(valid, dtype=torch.bool).reshape(-1)
+            if mask.numel() != len(x):
+                raise ValueError('Validity mask shape mismatch')
+            x = x[mask]
+        if not len(x):
+            return
+        if not torch.isfinite(x).all():
+            raise ValueError('Nonfinite dataset feature')
+        n = len(x)
+        batch_mean = x.mean(0)
+        delta = batch_mean-self.mean
+        total = self.count+n
+        self.m2 += (x-batch_mean).square().sum(0) + delta.square()*(self.count*n/total)
+        self.mean += delta*n/total
+        self.minimum = torch.minimum(self.minimum, x.min(0).values)
+        self.maximum = torch.maximum(self.maximum, x.max(0).values)
+        self.count = total
 
-
-def load_yaml(path: str | Path) -> dict[str, Any]:
-    """Load one YAML configuration as a mapping.
-
-    The returned dictionary is intentionally not mutated by validation.
-    """
-
-    resolved = Path(path).expanduser().resolve()
-    if not resolved.is_file():
-        raise FileNotFoundError(f"Configuration file does not exist: {resolved}")
-
-    with resolved.open("r", encoding="utf-8") as stream:
-        value = yaml.safe_load(stream)
-
-    if value is None:
-        raise ValueError(f"Configuration file is empty: {resolved}")
-    if not isinstance(value, dict):
-        raise ValueError(
-            f"Configuration must contain a top-level mapping: {resolved}; "
-            f"got {type(value).__name__}"
-        )
-    return value
-
-
-def _mapping(value: Any, name: str) -> Mapping[str, Any]:
-    if not isinstance(value, Mapping):
-        raise ValueError(f"{name} must be a YAML mapping")
-    return value
-
-
-def _positive_float(value: Any, name: str) -> float:
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError) as error:
-        raise ValueError(f"{name} must be numeric; got {value!r}") from error
-    if parsed <= 0.0:
-        raise ValueError(f"{name} must be positive; got {parsed}")
-    return parsed
+    def result(self):
+        if not self.count:
+            raise ValueError('Empty statistics')
+        return self.mean.float(), (self.m2/self.count).sqrt().clamp_min(1e-6).float()
 
 
-def _positive_int(value: Any, name: str) -> int:
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be an integer; got boolean {value!r}")
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError) as error:
-        raise ValueError(f"{name} must be an integer; got {value!r}") from error
-    if parsed < 1:
-        raise ValueError(f"{name} must be at least 1; got {parsed}")
-    return parsed
+def fit_training_stats(model, dataset):
+    state = RunningStats(model.config.state_dim)
+    action = RunningStats(model.config.action_dim)
+    force = RunningStats(6)
+    for index in range(len(dataset)):
+        row = dataset[index]
+        state.update(row['state'], row.get('state_valid'))
+        action.update(row['action'], row.get('action_valid'))
+        if model.config.force_dreaming:
+            if 'future_ft' not in row:
+                raise ValueError('Missing future_ft for force dreaming')
+            force.update(row['future_ft'], row.get('force_valid'))
+    sm, ss = state.result()
+    am, ast = action.result()
+    fm, fs = force.result() if model.config.force_dreaming else (torch.zeros(6), torch.ones(6))
+    model.normalizer.fit(state_mean=sm, state_std=ss, action_mean=am, action_std=ast,
+                         state_min=state.minimum.float(), state_max=state.maximum.float(),
+                         action_min=action.minimum.float(), action_max=action.maximum.float(),
+                         force_mean=fm, force_std=fs)
+    return {'normalization_mode': model.normalizer.mode,
+            'state_mean': sm.tolist(), 'state_std': ss.tolist(),
+            'state_min': state.minimum.tolist(), 'state_max': state.maximum.tolist(),
+            'action_mean': am.tolist(), 'action_std': ast.tolist(),
+            'action_min': action.minimum.tolist(), 'action_max': action.maximum.tolist(),
+            'force_mean': fm.tolist(), 'force_std': fs.tolist(),
+            'state_count': state.count, 'action_count': action.count, 'force_count': force.count}
 
 
-def build_force_torque_spec(value: Any) -> ForceTorqueSpec:
-    """Construct ForceTorqueSpec without requiring a from_mapping method.
-
-    This keeps configuration parsing in config.py and the numerical processing
-    implementation in force.py. It is compatible with the fully reimplemented
-    dataclass whose public fields are calibration_samples, low_pass_alpha,
-    clip_force_newton, and clip_torque_newton_meter.
-    """
-
-    force_config = _mapping(value, "force_torque")
-
-    dimension = _positive_int(force_config.get("dimension", 6), "force_torque.dimension")
-    if dimension != 6:
-        raise ValueError(
-            "force_torque.dimension must be 6 for [fx, fy, fz, tx, ty, tz]; "
-            f"got {dimension}"
-        )
-
-    frame = str(force_config.get("frame", "tool")).strip()
-    if not frame:
-        raise ValueError("force_torque.frame must be a non-empty string")
-
-    calibration_samples = _positive_int(
-        force_config.get("calibration_samples", 10),
-        "force_torque.calibration_samples",
-    )
-    low_pass_alpha = _positive_float(
-        force_config.get("low_pass_alpha", 1.0),
-        "force_torque.low_pass_alpha",
-    )
-    if low_pass_alpha > 1.0:
-        raise ValueError(
-            "force_torque.low_pass_alpha must lie in (0, 1]; "
-            f"got {low_pass_alpha}"
-        )
-
-    clip_force = _positive_float(
-        force_config.get("clip_force_newton", 200.0),
-        "force_torque.clip_force_newton",
-    )
-    clip_torque = _positive_float(
-        force_config.get("clip_torque_newton_meter", 20.0),
-        "force_torque.clip_torque_newton_meter",
-    )
-
-    # The current ForceTorqueSpec intentionally contains only parameters used by
-    # preprocessing. dimension and frame remain validated configuration metadata.
-    return ForceTorqueSpec(
-        calibration_samples=calibration_samples,
-        low_pass_alpha=low_pass_alpha,
-        clip_force_newton=clip_force,
-        clip_torque_newton_meter=clip_torque,
-    )
-
-
-def validate_step7_config(value: dict[str, Any]) -> ForceTorqueSpec:
-    """Validate the complete force-conditioned ACT Step 7 contract."""
-
-    phase = value.get("phase")
-    step = value.get("step")
-    if phase != 4 or step != 7:
-        raise ValueError(
-            f"Configuration must declare phase: 4 and step: 7; got phase={phase!r}, step={step!r}"
-        )
-
-    policy = _mapping(value.get("policy"), "policy")
-    if policy.get("type") != "act":
-        raise ValueError(
-            f"Step 7 supports policy.type: act; got {policy.get('type')!r}"
-        )
-
-    dataset = _mapping(value.get("dataset"), "dataset")
-    state_features = dataset.get("state_features")
-    expected_features = ["observation.q_robot", "observation.ft"]
-    if state_features != expected_features:
-        raise ValueError(
-            "dataset.state_features must be exactly "
-            f"{expected_features} in that order; got {state_features!r}"
-        )
-
-    output_feature = dataset.get("output_state_feature", "observation.state")
-    if output_feature != "observation.state":
-        raise ValueError(
-            "dataset.output_state_feature must be 'observation.state'; "
-            f"got {output_feature!r}"
-        )
-
-    prestandardize = dataset.get("prestandardize_force_torque", False)
-    if prestandardize is not False:
-        raise ValueError(
-            "dataset.prestandardize_force_torque must be false because LeRobot ACT "
-            "applies MEAN_STD normalization to observation.state"
-        )
-
-    normalization_owner = dataset.get("normalization_owner", "lerobot_act")
-    if normalization_owner != "lerobot_act":
-        raise ValueError(
-            "dataset.normalization_owner must be 'lerobot_act'; "
-            f"got {normalization_owner!r}"
-        )
-
-    return build_force_torque_spec(value.get("force_torque"))
+def write_stats(path, stats):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(stats, indent=2), encoding='utf-8')
 
 ```
 
-### `act_pkg/config/deploy_act.yaml`
-```yaml
-act_inference_node:
-  ros__parameters:
-    checkpoints:
-      - "/workspace/outputs/act/batting_v1/seed_0/checkpoints/last/pretrained_model"
-
-    device: "cuda"
-    inference_rate_hz: 60.0 # executed number of steps is same as `execution_horizon` in train_act.yaml. Now 6 step / 60 Hz = 0.1 sec.
-    image_size: [512, 512]
-    maximum_inference_age_sec: 0.05
-    maximum_image_age_sec: 0.10
-    maximum_state_age_sec: 0.05
-
-    physically_disabled: true
-
-    use_ee_pose: false
-    use_ee_twist: false
-    use_ft: false
-
-act_command_filter_node:
-  ros__parameters:
-    control_rate_hz: 100.0
-    command_timeout_sec: 0.30 # tolearant watchdog for maximum discrepancy for each action.
-    action_lowpass_hz: 15.0
-
-    maximum_joint_velocity:
-      - 3.14
-      - 3.14
-      - 3.14
-      - 3.14
-      - 3.14
-      - 3.14
-
-    maximum_joint_acceleration:
-      - 4.71
-      - 4.71
-      - 4.71
-      - 4.71
-      - 4.71
-      - 4.71
-
-    # Keep false until the complete command path has been verified.
-    start_armed: false
-```
+## Reference
 
 ### `act_pkg/act_pkg/optflow.py`
 ```python
@@ -1922,412 +1532,284 @@ def flow_feature_names():
 
 ```
 
-### `act_pkg/act_pkg/test_img_process.py`
-```python
-"""Compare raw cameras and DIS/BGS in a 2x2 video dashboard."""
-from __future__ import annotations
-import argparse
-from collections import deque
-from pathlib import Path
-from time import perf_counter
-import cv2
-import numpy as np
-import yaml
-from .optflow import DISConfig, DISProcessor
-from .bgs import BGSConfig, BGSProcessor
-
-
-def read_config(path):
-    with Path(path).open(encoding='utf-8') as f:
-        dataset = yaml.safe_load(f)['dataset']
-    cfg = dataset.get('image_processing', {})
-    method = str(cfg.get('method', 'dis')).lower()
-    if method not in ('none', 'dis', 'bgs'):
-        raise ValueError('image_processing.method must be none, dis, or bgs')
-    return dataset, cfg, method
-
-
-def frames_in(folder):
-    paths = sorted(folder.glob('*.png'))
-    if not paths:
-        raise FileNotFoundError(f'No PNG images: {folder}')
-    return paths
-
-
-def read_rgb(path, size):
-    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
-    if image is None:
-        raise ValueError(f'Unable to read {path}')
-    return cv2.cvtColor(cv2.resize(image, size, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
-
-
-def panel(rgb, title):
-    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-    cv2.rectangle(bgr, (0,0), (min(bgr.shape[1]-1,430),32), (18,18,18), -1)
-    cv2.putText(bgr,title,(10,23),cv2.FONT_HERSHEY_SIMPLEX,.65,(255,255,255),2,cv2.LINE_AA)
-    return bgr
-
-
-def run(root, config_path, output, method_override=None, show=False, max_frames=None):
-    dataset, settings, method = read_config(config_path)
-    if method_override:
-        method = method_override
-    size_hw = dataset.get('image_size',[512,512])
-    height,width = map(int,size_hw)
-    size=(width,height)
-    left,right = frames_in(Path(root)/'image1'),frames_in(Path(root)/'image2')
-    if len(left) != len(right):
-        raise ValueError(f'Camera frame count mismatch: {len(left)} vs {len(right)}')
-    if [p.name for p in left] != [p.name for p in right]:
-        raise ValueError('Camera PNG basenames must match for synchronized comparison')
-    fps = float(dataset.get('fps',60))
-    dis_cfg = DISConfig.from_mapping(settings.get('dis',{}))
-    bgs_cfg = BGSConfig.from_mapping(settings.get('bgs',{}))
-    lag = dis_cfg.baseline_frames if method=='dis' else bgs_cfg.baseline_frames if method=='bgs' else 0
-    processors = ([DISProcessor(dis_cfg),DISProcessor(dis_cfg)] if method=='dis'
-                  else [BGSProcessor(bgs_cfg),BGSProcessor(bgs_cfg)] if method=='bgs' else [])
-    histories = [deque(maxlen=lag+1),deque(maxlen=lag+1)]
-    output=Path(output);output.parent.mkdir(parents=True,exist_ok=True)
-    writer=cv2.VideoWriter(str(output),cv2.VideoWriter_fourcc(*'mp4v'),fps,(width*2,height*2))
-    if not writer.isOpened():
-        raise RuntimeError(f'Cannot create {output}')
-    count=min(len(left),len(right),max_frames if max_frames is not None else len(left))
-    processed=0
-    started=perf_counter()
-    try:
-        for i in range(count):
-            loop_start=perf_counter()
-            current=[read_rgb(left[i],size),read_rgb(right[i],size)]
-            results=[]
-            for camera in range(2):
-                histories[camera].append(current[camera])
-                if method=='none':
-                    result=current[camera]
-                elif len(histories[camera])<lag+1:
-                    result=np.zeros_like(current[camera])
-                elif method=='dis':
-                    result=processors[camera].process(histories[camera][0],current[camera])
-                else:
-                    result=processors[camera].process(list(histories[camera]))
-                results.append(result)
-            processed+=1
-            elapsed=perf_counter()-started
-            avg_fps=processed/max(elapsed,1e-9)
-            dashboard=np.vstack((np.hstack((panel(current[0],f'Original image1 | {avg_fps:.1f} fps'),
-                                            panel(current[1],'Original image2'))),
-                                 np.hstack((panel(results[0],f'{method.upper()} image1'),
-                                            panel(results[1],f'{method.upper()} image2')))))
-            writer.write(dashboard)
-            if show:
-                cv2.imshow('Image processing comparison',dashboard)
-                if cv2.waitKey(1)&255==27:
-                    break
-    finally:
-        writer.release()
-        if show:
-            cv2.destroyAllWindows()
-    elapsed=perf_counter()-started
-    print(f'method={method} frames={processed} throughput_fps={processed/max(elapsed,1e-9):.2f} output={output}')
-
-
-def main(argv=None):
-    parser=argparse.ArgumentParser(description='DIS / BGS comparison dashboard')
-    parser.add_argument('--root',required=True,help='Folder containing image1/ and image2/')
-    parser.add_argument('--config',required=True)
-    parser.add_argument('--output',default='/workspace/outputs/img_process_test.mp4')
-    parser.add_argument('--method',choices=('none','dis','bgs'))
-    parser.add_argument('--show',action='store_true')
-    parser.add_argument('--max-frames',type=int)
-    args=parser.parse_args(argv)
-    run(args.root,args.config,args.output,args.method,args.show,args.max_frames)
-
-if __name__=='__main__':
-    main()
+### `diffusion_pkg/config/deploy_diffusion_async_baseline.yaml`
+```yaml
+diffusion_inference_node:
+  ros__parameters:
+    policy_mode: baseline
+    checkpoints:
+      - /workspace/outputs/diffusion/baseline/seed_0/checkpoints/best/pretrained_model
+    device: cuda
+    executor_threads: 4
+    inference_rate_hz: 60.0
+    prefetch_remaining: 8 # Start no later than 8 remaining actions.
+    expected_sampling_latency_sec: 0.11 # Initial estimate, replaced by measured P95.
+    prefetch_margin_sec: 0.02
+    # Smoothstep transition from old to timestamp-aligned new action plan.
+    blend_steps: 3 # 50 ms at 60 Hz; experimental starting value.
+    max_transition_jump: 0.5 # Maximum 6D joint-velocity L2 difference [rad/s].
+    maximum_sampling_latency_sec: 0.15
+    maximum_plan_age_sec: 0.25
+    image_processing_method: dis # Set none for RGB-only checkpoints.
+    dis_baseline_frames: 3
+    dis_preset: ULTRAFAST
+    dis_max_visual_motion_px: 40.0 # Must match dataset conversion.
+    image_size: [512, 512]
+    maximum_image_age_sec: 0.10
+    maximum_state_age_sec: 0.05
+    physically_disabled: true
 
 ```
 
-### `act_pkg/act_pkg/observation_buffer.py`
+### `diffusion_pkg/diffusion_pkg/observation_buffer.py`
 ```python
-"""ROS sensor buffer with optional DIS optical-flow images.
+"""Select baseline or calibrated-force observations with optional DIS images."""
+from act_pkg.observation_buffer import ObservationBuffer
+from touch_pkg.observation_buffer import ForceObservationBuffer
 
-The DIS baseline is exactly `baseline_frames` earlier synchronized camera
-pairs. Until that history exists, inference is blocked rather than supplied
-invented zero-flow observations.
+POLICY_MODES = ('baseline', 'force_conditioned', 'force_dreaming')
+
+def make_observation_buffer(node, *, state_mode, image_size,
+                            maximum_image_age_sec, maximum_state_age_sec,
+                            wrench_topic, calibration, image_processing_method='none',
+                            dis_config=None, callback_group=None):
+    if state_mode not in POLICY_MODES:
+        raise ValueError(f'Invalid policy mode: {state_mode}')
+    common = dict(image_size=image_size,
+                  maximum_image_age_sec=maximum_image_age_sec,
+                  maximum_state_age_sec=maximum_state_age_sec,
+                  image_processing_method=image_processing_method,
+                  dis_config=dis_config, callback_group=callback_group)
+    if state_mode == 'baseline':
+        return ObservationBuffer(node, use_ee_pose=False, use_ee_twist=False,
+                                 use_ft=False, **common)
+    return ForceObservationBuffer(node, calibration=calibration,
+                                  wrench_topic=wrench_topic, **common)
+
+```
+
+### `diffusion_pkg/diffusion_pkg/async_core.py` 
+```python
+"""ROS-independent AsyncDP observation history and smoothstep plan handoffs.
+
+All scheduler timestamps use monotonic nanoseconds. Never subtract ROS source
+stamps from monotonic time. The command filter remains the safety authority.
 """
 from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
-from threading import RLock
-import cv2
+from math import ceil, isfinite
+from typing import Any
 import numpy as np
-import rclpy
-from cv_bridge import CvBridge
-from sensor_msgs.msg import JointState
-from cam_pkg.msg import SynchronizedImages
-from .optflow import DISConfig, DISProcessor
 
 @dataclass(frozen=True)
-class ObservationSnapshot:
-    stamp_ns:int
-    state:np.ndarray
-    left_rgb:np.ndarray
-    right_rgb:np.ndarray
-    ee_pose:np.ndarray|None=None
-    ee_twist:np.ndarray|None=None
-    force_torque:np.ndarray|None=None
-    image_age_sec:float=0.
-    state_age_sec:float=0.
-    left_flow:np.ndarray|None=None
-    right_flow:np.ndarray|None=None
+class TimedObservation:
+    sensor_stamp_ns: int
+    receipt_ns: int
+    features: dict[str, Any]
 
-class ObservationBuffer:
-    """Latest-state, synchronized-camera buffer; no force sensor required."""
-    def __init__(self,node,*,image_size,maximum_image_age_sec,maximum_state_age_sec,
-                 use_ee_pose=False,use_ee_twist=False,use_ft=False,
-                 image_processing_method='none',dis_config=None,callback_group=None):
-        if use_ee_pose or use_ee_twist or use_ft:
-            raise ValueError('Baseline ACT runtime supports only 6D q_robot; use Touch buffer for auxiliary sensors')
-        self._node=node;self._bridge=CvBridge();self._lock=RLock()
-        self._width,self._height=map(int,image_size)
-        if min(self._width,self._height)<=0:raise ValueError('Invalid image_size')
-        self._image_age=float(maximum_image_age_sec);self._state_age=float(maximum_state_age_sec)
-        if min(self._image_age,self._state_age)<=0:raise ValueError('Invalid age limits')
-        if image_processing_method not in ('none','dis'):raise ValueError('image_processing_method must be none/dis')
-        self._mode=image_processing_method
-        self._dis=dis_config or DISConfig(enabled=image_processing_method=='dis')
-        self._history=deque(maxlen=self._dis.baseline_frames+1)
-        self._processors=(DISProcessor(self._dis),DISProcessor(self._dis)) if self._mode=='dis' else ()
-        self._images=None;self._state=None
-        qos=rclpy.qos.qos_profile_sensor_data
-        self._subscriptions=[
-            node.create_subscription(SynchronizedImages,'/camera/synchronized_images',self._image_callback,qos,callback_group=callback_group),
-            node.create_subscription(JointState,'/q_robot',self._state_callback,qos,callback_group=callback_group)]
+class ObservationHistory:
+    def __init__(self, steps: int, max_gap_ns: int):
+        if steps < 1 or max_gap_ns <= 0:
+            raise ValueError('Invalid observation history configuration')
+        self.steps = steps
+        self.max_gap_ns = max_gap_ns
+        self._frames = deque(maxlen=steps)
 
-    @staticmethod
-    def _stamp(stamp):return int(stamp.sec)*1_000_000_000+int(stamp.nanosec)
+    def clear(self):
+        self._frames.clear()
 
-    def _image_callback(self,message):
-        try:
-            stamp=self._stamp(message.header.stamp)
-            if stamp<=0:raise ValueError('Missing synchronized image timestamp')
-            frames=[]
-            for image in (message.image1,message.image2):
-                rgb=self._bridge.imgmsg_to_cv2(image,desired_encoding='rgb8')
-                if rgb.shape[:2]!=(self._height,self._width):
-                    rgb=cv2.resize(rgb,(self._width,self._height),interpolation=cv2.INTER_AREA)
-                if rgb.shape!=(self._height,self._width,3):raise ValueError('Invalid RGB image')
-                frames.append(np.ascontiguousarray(rgb).copy())
-            with self._lock:
-                if self._images is not None and stamp<=self._images[0]:
-                    self._history.clear()  # Clock discontinuity or out-of-order camera frames.
-                self._history.append((stamp,*frames))
-                flow=None
-                if self._mode=='dis' and len(self._history)==self._history.maxlen:
-                    old=self._history[0]
-                    flow=(self._processors[0].process(old[1],frames[0]),
-                          self._processors[1].process(old[2],frames[1]))
-                self._images=(stamp,frames[0],frames[1],flow)
-        except Exception as error:
-            self._node.get_logger().warning(f'Camera/DIS processing failed: {error}')
+    def append(self, frame: TimedObservation):
+        if self._frames:
+            gap = frame.sensor_stamp_ns - self._frames[-1].sensor_stamp_ns
+            if gap <= 0:
+                self.clear()
+                raise ValueError('Non-increasing observation timestamp')
+            if gap > self.max_gap_ns:
+                self.clear()
+        self._frames.append(frame)
 
-    def _state_callback(self,message):
-        if len(message.position)<6:return
-        state=np.asarray(message.position[:6],dtype=np.float32)
-        if not np.isfinite(state).all():return
-        stamp=self._stamp(message.header.stamp) or self._node.get_clock().now().nanoseconds
-        with self._lock:self._state=(stamp,state.copy())
+    @property
+    def ready(self):
+        return len(self._frames) == self.steps
 
-    def snapshot(self):
-        now=self._node.get_clock().now().nanoseconds
-        with self._lock:
-            image=self._images;state=self._state
-            if image is None or state is None:raise RuntimeError('Waiting for camera and robot state')
-            stamp,left,right,flow=image
-            state_stamp,q=state
-            left=left.copy();right=right.copy();q=q.copy()
-            if self._mode=='dis' and flow is None:raise RuntimeError('DIS history warming up')
-            lf,rf=(None,None) if flow is None else (flow[0].copy(),flow[1].copy())
-        ia=(now-stamp)*1e-9;sa=(now-state_stamp)*1e-9
-        if ia<0 or sa<0 or ia>self._image_age or sa>self._state_age:
-            raise RuntimeError(f'Stale/future sensor data: image={ia:.3f}s state={sa:.3f}s')
-        return ObservationSnapshot(max(stamp,state_stamp),q,left,right,image_age_sec=ia,
-                                   state_age_sec=sa,left_flow=lf,right_flow=rf)
-
-```
-
-### `act_pkg/act_pkg/policy_adapter.py` 
-```python
-"""LeRobot ACT v0.4.x async inference with explicit pre/postprocessing.
-
-Only the GPU worker touches policy state. Standard ACT _action_queue is used;
-temporal ensembling is rejected because it requires a different scheduler.
-"""
-from __future__ import annotations
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from pathlib import Path
-from threading import RLock
-from time import perf_counter
-import numpy as np
-import torch
+    def window(self):
+        if not self.ready:
+            raise RuntimeError('Observation history warming up')
+        return tuple(self._frames)
 
 @dataclass(frozen=True)
-class TickResult:
+class ActionPlan:
+    source_ns: int
+    actions: np.ndarray
+    uncertainty: np.ndarray
+    sampling_latency_sec: float
+    generation: int
+
+    def __post_init__(self):
+        if (self.source_ns < 0 or self.actions.ndim != 2 or self.actions.shape[1] != 6
+                or self.uncertainty.shape != self.actions.shape or not len(self.actions)
+                or not np.isfinite(self.actions).all() or not np.isfinite(self.uncertainty).all()):
+            raise ValueError('Invalid action plan')
+
+@dataclass(frozen=True)
+class ScheduleResult:
     action: np.ndarray | None
     uncertainty: np.ndarray | None
     remaining: int
-    worker_running: bool
-    sampling_latency_sec: float | None
-    handoff_missed: bool
-    generation: int
-    skipped_stale: int = 0
+    active: bool
+    pending: bool
+    handoff: bool
+    discarded_prefix: int
+    missed: bool
+    blending: bool = False
+    blend_alpha: float = 0.0
+    jump_norm: float = 0.0
 
+class ActionScheduler:
+    """Timestamp-aligned replacement with short smoothstep transition.
 
-def resolve_checkpoint(value):
-    p=Path(value).expanduser().resolve()
-    for candidate in (p,p/'pretrained_model'):
-        if candidate.is_dir() and any((candidate/n).is_file() for n in
-            ('model.safetensors','pytorch_model.bin','model.pt','model.pth')):
-            return candidate
-    raise FileNotFoundError(value)
-
-class AsyncACTPolicyAdapter:
-    """Chunk sampling and monotonic-clock-aligned handoff.
-
-    The source timestamp is converted to a monotonic timestamp by the ROS node
-    at observation receipt; raw ROS timestamps must never be subtracted from
-    perf_counter timestamps.
+    A completed pending plan is eligible for replacement immediately. During
+    blending, old/new actions are evaluated at the SAME monotonic time slot.
+    No old action is held beyond its valid horizon. A transition cannot be
+    restarted by another plan until it finishes or either plan expires.
     """
-    def __init__(self,checkpoints,*,device='cuda',prefetch_remaining=0,
-                 image_processing_method='none',action_rate_hz=60.0):
-        from lerobot.policies.act.modeling_act import ACTPolicy
-        from lerobot.policies.factory import make_pre_post_processors
-        self.device=torch.device(device)
-        if self.device.type=='cuda' and not torch.cuda.is_available():raise RuntimeError('CUDA unavailable')
-        self.items=[]
-        for path in checkpoints:
-            p=resolve_checkpoint(path)
-            policy=ACTPolicy.from_pretrained(p).to(self.device).eval()
-            if getattr(policy.config,'temporal_ensemble_coeff',None) is not None:
-                raise ValueError('Async chunking requires temporal_ensemble_coeff=None')
-            pre,post=make_pre_post_processors(policy.config,p)
-            policy.reset()
-            self.items.append((policy,pre,post))
-        if not self.items:raise ValueError('At least one checkpoint required')
-        self.n_action_steps=int(self.items[0][0].config.n_action_steps)
-        self.expected_state_dim=int(self.items[0][0].config.input_features['observation.state'].shape[0])
-        self.image_keys=tuple(self.items[0][0].config.image_features)
-        expected={'observation.images.left','observation.images.right'}
-        if image_processing_method=='dis':expected.update(('observation.images.left_flow','observation.images.right_flow'))
-        if set(self.image_keys)!=expected:raise ValueError(f'Image feature mismatch: {self.image_keys}')
-        for policy,_,_ in self.items:
-            if int(policy.config.n_action_steps)!=self.n_action_steps or tuple(policy.config.image_features)!=self.image_keys:
-                raise ValueError('Ensemble checkpoint mismatch')
-        if not 0<=int(prefetch_remaining)<self.n_action_steps:raise ValueError('Invalid prefetch')
-        if not np.isfinite(action_rate_hz) or action_rate_hz<=0:raise ValueError('Invalid action rate')
-        self.prefetch_remaining=int(prefetch_remaining)
-        self.period=1/float(action_rate_hz)
-        self._executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix='act-gpu')
-        self._lock=RLock();self._future=None;self._pending=None
-        self._actions=deque();self._std=deque();self._generation=0
-        self._latest=None;self._last_latency=None;self._closed=False;self._executed=False
-        self._last_tick=None
-
-    def _frame(self,obs):
-        state=np.asarray(obs.state,dtype=np.float32)
-        if state.shape!=(self.expected_state_dim,) or not np.isfinite(state).all():raise ValueError('Invalid state')
-        frame={'observation.state':torch.from_numpy(state.copy()).unsqueeze(0)}
-        for key,attr in (('observation.images.left','left_rgb'),('observation.images.right','right_rgb'),
-                         ('observation.images.left_flow','left_flow'),('observation.images.right_flow','right_flow')):
-            if key not in self.image_keys:continue
-            image=getattr(obs,attr,None)
-            if image is None or image.dtype!=np.uint8 or image.ndim!=3 or image.shape[-1]!=3:
-                raise ValueError(f'Missing/invalid {key}')
-            frame[key]=torch.from_numpy(np.ascontiguousarray(image).copy()).permute(2,0,1).float().div_(255).unsqueeze(0)
-        return frame
-
-    @staticmethod
-    def _vector(value):
-        a=torch.as_tensor(value).detach().cpu().numpy().reshape(-1).astype(np.float64)
-        if a.shape!=(6,) or not np.isfinite(a).all():raise ValueError('Invalid physical action')
-        return a.copy()
-
-    def _sample(self,frame,source_tick,generation):
-        started=perf_counter();members=[]
-        with torch.inference_mode():
-            for policy,pre,post in self.items:
-                policy.reset()
-                processed=pre({k:v.clone() for k,v in frame.items()})
-                processed={k:v.to(self.device) if torch.is_tensor(v) else v for k,v in processed.items()}
-                first=policy.select_action(processed)
-                queue=getattr(policy,'_action_queue',None)
-                if not isinstance(queue,deque) or len(queue)!=self.n_action_steps-1:
-                    raise RuntimeError('ACT _action_queue layout incompatible with expected v0.4.x behavior')
-                # Both first action and queued actions are normalized here.
-                # Postprocess each action exactly once before CPU conversion.
-                actions=[self._vector(post(first))]
-                actions.extend(self._vector(post(queue.popleft())) for _ in range(self.n_action_steps-1))
-                members.append(np.stack(actions))
-            if self.device.type=='cuda':torch.cuda.synchronize(self.device)
-        stacked=np.stack(members)
-        mean=stacked.mean(axis=0)
-        std=stacked.std(axis=0,ddof=1) if len(members)>1 else np.zeros_like(mean)
-        return generation,source_tick,mean,std,perf_counter()-started
-
-    def _submit(self):
-        if self._future is None and self._pending is None and self._latest is not None:
-            frame,tick=self._latest
-            self._future=self._executor.submit(self._sample,frame,tick,self._generation)
-
-    def tick(self,observation,*,control_tick:int):
-        """control_tick is a monotonically increasing 60 Hz action tick index."""
-        with self._lock:
-            if self._closed:raise RuntimeError('Adapter closed')
-            if self._last_tick is not None and control_tick<=self._last_tick:
-                raise ValueError('control_tick must strictly increase')
-            self._last_tick=control_tick
-            self._latest=(self._frame(observation),control_tick)
-            if self._future is not None and self._future.done():
-                future=self._future;self._future=None
-                generation,source,actions,std,latency=future.result()
-                if generation==self._generation:self._pending=(source,actions,std);self._last_latency=latency
-            skipped=0
-            if self._pending is not None and not self._actions:
-                source,actions,std=self._pending
-                # Discard predictions for control ticks that have already elapsed.
-                skipped=max(0,control_tick-source)
-                self._pending=None
-                if skipped<len(actions):
-                    self._actions=deque(actions[skipped:]);self._std=deque(std[skipped:])
-                elif not self._actions:
-                    self._actions.clear();self._std.clear()
-            if not self._actions:
-                self._submit()
-                return TickResult(None,None,0,self._future is not None,self._last_latency,self._executed,self._generation,skipped)
-            if self.prefetch_remaining and len(self._actions)<=self.prefetch_remaining:self._submit()
-            action=self._actions.popleft();uncertainty=self._std.popleft();self._executed=True
-            return TickResult(action,uncertainty,len(self._actions),self._future is not None,
-                              self._last_latency,False,self._generation,skipped)
+    def __init__(self, rate_hz: float, max_plan_age_sec: float, *,
+                 blend_steps: int = 3, max_transition_jump: float = 0.5):
+        if not isfinite(rate_hz) or rate_hz <= 0 or not isfinite(max_plan_age_sec) or max_plan_age_sec <= 0:
+            raise ValueError('Invalid scheduler settings')
+        if not isinstance(blend_steps, int) or blend_steps < 1:
+            raise ValueError('blend_steps must be a positive integer')
+        if not isfinite(max_transition_jump) or max_transition_jump <= 0:
+            raise ValueError('max_transition_jump must be positive')
+        self.period_ns = round(1e9 / rate_hz)
+        self.max_age_ns = round(max_plan_age_sec * 1e9)
+        self.blend_steps = blend_steps
+        self.max_transition_jump = max_transition_jump
+        self.active: ActionPlan | None = None
+        self.pending: ActionPlan | None = None
+        self._old: ActionPlan | None = None
+        self._transition_start: int | None = None
+        self._last_tick = -1
+        self.total_discarded = 0
+        self.handoff_count = 0
+        self.rejected_jumps = 0
 
     def reset(self):
-        with self._lock:
-            if self._future is not None:self._future.result();self._future=None
-            self._generation+=1;self._pending=None;self._latest=None
-            self._actions.clear();self._std.clear();self._executed=False;self._last_tick=None
-            for policy,_,_ in self.items:policy.reset()
+        self.active = None
+        self.pending = None
+        self._old = None
+        self._transition_start = None
+        self._last_tick = -1
+        self.total_discarded = 0
+        self.handoff_count = 0
+        self.rejected_jumps = 0
 
-    def close(self):
-        with self._lock:self._closed=True
-        self._executor.shutdown(wait=True,cancel_futures=True)
+    def _index(self, plan: ActionPlan, now_ns: int) -> int:
+        return max(0, (now_ns - plan.source_ns) // self.period_ns)
 
-ACTPolicyAdapter=AsyncACTPolicyAdapter
+    def _valid(self, plan: ActionPlan, now_ns: int) -> bool:
+        return (plan.source_ns <= now_ns and now_ns - plan.source_ns < self.max_age_ns
+                and self._index(plan, now_ns) < len(plan.actions))
+
+    def offer(self, plan: ActionPlan):
+        # A newer completed plan replaces a pending plan, never an active one
+        # while a smoothstep transition is already in progress.
+        if self.pending is None or plan.source_ns > self.pending.source_ns:
+            self.pending = plan
+
+    def remaining(self, now_ns: int) -> int:
+        if self.active is None or not self._valid(self.active, now_ns):
+            return 0
+        return max(0, len(self.active.actions) - self._index(self.active, now_ns))
+
+    def _begin_replacement(self, now_ns: int) -> tuple[bool, int, float]:
+        if self.pending is None or self._old is not None:
+            return False, 0, 0.0
+        candidate = self.pending
+        self.pending = None
+        if not self._valid(candidate, now_ns):
+            return False, 0, 0.0
+        if self.active is not None and candidate.source_ns <= self.active.source_ns:
+            return False, 0, 0.0
+        skipped = int(self._index(candidate, now_ns))
+        jump = 0.0
+        if self.active is not None and self._valid(self.active, now_ns):
+            old_action = self.active.actions[self._index(self.active, now_ns)]
+            new_action = candidate.actions[skipped]
+            jump = float(np.linalg.norm(new_action - old_action))
+            if jump > self.max_transition_jump:
+                # Fail closed for a large disagreement. Keep the valid old plan.
+                self.rejected_jumps += 1
+                return False, 0, jump
+            self._old = self.active
+            self._transition_start = now_ns
+        self.active = candidate
+        self.total_discarded += skipped
+        self.handoff_count += 1
+        return True, skipped, jump
+
+    def pop(self, now_ns: int) -> ScheduleResult:
+        if now_ns < 0:
+            raise ValueError('Invalid monotonic time')
+        # Never publish the same control slot twice.
+        tick = now_ns // self.period_ns
+        if tick <= self._last_tick:
+            return ScheduleResult(None, None, self.remaining(now_ns), self.active is not None,
+                                  self.pending is not None, False, 0, False)
+        self._last_tick = tick
+        if self.active is not None and not self._valid(self.active, now_ns):
+            self.active = None
+            self._old = None
+            self._transition_start = None
+        handoff, skipped, jump = self._begin_replacement(now_ns)
+        if self.active is None or not self._valid(self.active, now_ns):
+            return ScheduleResult(None, None, 0, False, self.pending is not None,
+                                  handoff, skipped, True, jump_norm=jump)
+        index = self._index(self.active, now_ns)
+        action = self.active.actions[index].copy()
+        variance = np.square(self.active.uncertainty[index])
+        blending = False
+        alpha = 1.0
+        if self._old is not None and self._transition_start is not None:
+            elapsed = (now_ns - self._transition_start) / (self.blend_steps * self.period_ns)
+            s = float(np.clip(elapsed, 0.0, 1.0))
+            alpha = 3 * s * s - 2 * s * s * s
+            if s < 1.0 and self._valid(self._old, now_ns):
+                old_index = self._index(self._old, now_ns)
+                action = (1 - alpha) * self._old.actions[old_index] + alpha * action
+                # Independent ensemble uncertainty approximation; does not
+                # include between-plan disagreement.
+                variance = ((1 - alpha) ** 2 * np.square(self._old.uncertainty[old_index])
+                            + alpha ** 2 * variance)
+                blending = True
+            else:
+                # Old plan has expired or transition is complete. Never reuse it.
+                self._old = None
+                self._transition_start = None
+        remaining = max(0, len(self.active.actions) - index - 1)
+        return ScheduleResult(action, np.sqrt(variance), remaining, True,
+                              self.pending is not None, handoff, skipped, False,
+                              blending, alpha, jump)
+
+    def should_prefetch(self, now_ns: int, threshold: int,
+                        estimated_latency_sec: float, margin_sec: float = 0.0) -> bool:
+        if self.pending is not None:
+            return False
+        if not isfinite(estimated_latency_sec) or estimated_latency_sec < 0 or margin_sec < 0:
+            raise ValueError('Invalid sampling latency or margin')
+        if self.active is None:
+            return True
+        needed = ceil((estimated_latency_sec + margin_sec) * 1e9 / self.period_ns)
+        return self.remaining(now_ns) <= max(threshold, needed)
+
 ```
-### `act_pkg/act_pkg/inference_node.py`
+### `diffusion_pkg/diffusion_pkg/inference_node.py`
 ```python
-"""ROS ACT runtime: optional DIS, asynchronous action chunks, raw-only output.
+"""ROS 2 AsyncDP inference: sensor callbacks, GPU worker, and timer are separate.
 
-The separate command-filter node owns robot arming and safety limits.
+Only publishes raw learned velocity. The independent command filter owns arming,
+velocity/acceleration limits and the command watchdog.
 """
 from __future__ import annotations
 import json
@@ -2336,142 +1818,375 @@ from threading import Lock
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from rclpy.callback_groups import ReentrantCallbackGroup,MutuallyExclusiveCallbackGroup
+from rclpy.callback_groups import ReentrantCallbackGroup, MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.parameter import Parameter
-from std_msgs.msg import Float64MultiArray,String
+from std_msgs.msg import Float64MultiArray, String
 from std_srvs.srv import Trigger
-from .observation_buffer import ObservationBuffer
-from .policy_adapter import AsyncACTPolicyAdapter
-from .optflow import DISConfig
+from act_pkg.optflow import DISConfig
+from touch_pkg.observation_buffer import ForceCalibrationConfig
+from .observation_buffer import make_observation_buffer
+from .policy_adapter import AsyncDiffusionPolicyAdapter
 
-class ACTInferenceNode(Node):
+class DiffusionInferenceNode(Node):
     def __init__(self):
-        super().__init__('act_inference_node')
-        self._sensor_group=ReentrantCallbackGroup()
-        self._timer_group=MutuallyExclusiveCallbackGroup()
-        self._service_group=MutuallyExclusiveCallbackGroup()
-        self._lock=Lock()
-        paths=self.declare_parameter('checkpoints',Parameter.Type.STRING_ARRAY).value
-        if not paths:raise ValueError('checkpoints required')
-        device=str(self.declare_parameter('device','cuda').value)
-        self.executor_threads=int(self.declare_parameter('executor_threads',4).value)
-        self.rate=float(self.declare_parameter('inference_rate_hz',60.).value)
-        self._control_tick=0
-        self.prefetch=int(self.declare_parameter('prefetch_remaining',0).value)
-        self.max_sampling=float(self.declare_parameter('maximum_sampling_latency_sec',.15).value)
-        self.physically_disabled=bool(self.declare_parameter('physically_disabled',True).value)
-        image_size=tuple(int(x) for x in self.declare_parameter('image_size',[512,512]).value)
-        mode=str(self.declare_parameter('image_processing_method','none').value).lower()
-        dis=DISConfig(enabled=mode=='dis',
-            baseline_frames=int(self.declare_parameter('dis_baseline_frames',3).value),
-            preset=str(self.declare_parameter('dis_preset','ULTRAFAST').value),
-            max_visual_motion_px=float(self.declare_parameter('dis_max_visual_motion_px',40.).value))
-        image_age=float(self.declare_parameter('maximum_image_age_sec',.10).value)
-        state_age=float(self.declare_parameter('maximum_state_age_sec',.05).value)
-        if self.executor_threads<2 or self.rate<=0 or self.max_sampling<=0:raise ValueError('Invalid runtime limits')
-        self.adapter=AsyncACTPolicyAdapter(paths,device=device,prefetch_remaining=self.prefetch,
-                                           image_processing_method=mode,action_rate_hz=self.rate)
-        self.buffer=ObservationBuffer(self,image_size=image_size,
-            maximum_image_age_sec=image_age,maximum_state_age_sec=state_age,
-            image_processing_method=mode,dis_config=dis,callback_group=self._sensor_group)
-        self.raw_pub=self.create_publisher(Float64MultiArray,'/learned_qdot_raw',10)
-        self.std_pub=self.create_publisher(Float64MultiArray,'/learning_uncertainty',10)
-        self.status_pub=self.create_publisher(String,'/learning_controller/status',10)
-        self.reset_srv=self.create_service(Trigger,'/act_policy/reset',self._reset,
-                                           callback_group=self._service_group)
-        self.last_stamp=None
-        self.timer=self.create_timer(1/self.rate,self._infer,callback_group=self._timer_group)
-        self._status('PREFILLING')
-        self.get_logger().warning('ACT publishes raw predictions only; command filter must remain disarmed during validation')
+        super().__init__('diffusion_inference_node')
+        self._sensor_group = ReentrantCallbackGroup()
+        self._timer_group = MutuallyExclusiveCallbackGroup()
+        self._service_group = MutuallyExclusiveCallbackGroup()
+        self._lock = Lock()
+        paths = self.declare_parameter('checkpoints', Parameter.Type.STRING_ARRAY).value
+        if not paths:
+            raise ValueError('At least one checkpoint required')
+        mode = str(self.declare_parameter('policy_mode', 'baseline').value)
+        device = str(self.declare_parameter('device', 'cuda').value)
+        self.executor_threads = int(self.declare_parameter('executor_threads', 4).value)
+        rate = float(self.declare_parameter('inference_rate_hz', 60.).value)
+        prefetch = int(self.declare_parameter('prefetch_remaining', 8).value)
+        max_sampling = float(self.declare_parameter('maximum_sampling_latency_sec', .15).value)
+        image_age = float(self.declare_parameter('maximum_image_age_sec', .10).value)
+        state_age = float(self.declare_parameter('maximum_state_age_sec', .05).value)
+        self.physically_disabled = bool(self.declare_parameter('physically_disabled', True).value)
+        size = tuple(int(v) for v in self.declare_parameter('image_size', [512, 512]).value)
+        image_mode = str(self.declare_parameter('image_processing_method', 'none').value).lower()
+        dis = DISConfig(enabled=image_mode == 'dis',
+                        baseline_frames=int(self.declare_parameter('dis_baseline_frames', 3).value),
+                        preset=str(self.declare_parameter('dis_preset', 'ULTRAFAST').value),
+                        max_visual_motion_px=float(self.declare_parameter('dis_max_visual_motion_px', 40.).value))
+        if self.executor_threads < 2 or rate <= 0 or max_sampling <= 0:
+            raise ValueError('Invalid runtime limits')
+        calibration = ForceCalibrationConfig(
+            samples=int(self.declare_parameter('ft_calibration_samples', 60).value),
+            clip_force_newton=float(self.declare_parameter('clip_force_newton', 200.).value),
+            clip_torque_newton_meter=float(self.declare_parameter('clip_torque_newton_meter', 20.).value),
+            maximum_std_force_newton=float(self.declare_parameter('calibration_max_force_std', .5).value),
+            maximum_std_torque_newton_meter=float(self.declare_parameter('calibration_max_torque_std', .05).value))
+        self.adapter = AsyncDiffusionPolicyAdapter(
+            paths, policy_mode=mode, device=device, prefetch_remaining=prefetch,
+            image_processing_method=image_mode, action_rate_hz=rate,
+            maximum_plan_age_sec=float(self.declare_parameter('maximum_plan_age_sec', .25).value),
+            expected_sampling_latency_sec=float(self.declare_parameter('expected_sampling_latency_sec', .08).value),
+            prefetch_margin_sec=float(self.declare_parameter('prefetch_margin_sec', .02).value),
+            blend_steps=int(self.declare_parameter('blend_steps', 3).value),
+            max_transition_jump=float(self.declare_parameter('max_transition_jump', .5).value))
+        self.buffer = make_observation_buffer(
+            self, state_mode=mode, image_size=size,
+            maximum_image_age_sec=image_age, maximum_state_age_sec=state_age,
+            wrench_topic=str(self.declare_parameter('wrench_topic', '/ur_ft').value),
+            calibration=calibration, image_processing_method=image_mode,
+            dis_config=dis, callback_group=self._sensor_group)
+        self.raw_pub = self.create_publisher(Float64MultiArray, '/learned_qdot_raw', 10)
+        self.uncertainty_pub = self.create_publisher(Float64MultiArray, '/learning_uncertainty', 10)
+        self.status_pub = self.create_publisher(String, '/learning_controller/status', 10)
+        self.reset_srv = self.create_service(Trigger, '/diffusion_policy/reset', self._reset,
+                                             callback_group=self._service_group)
+        self.timer = self.create_timer(1 / rate, self._infer, callback_group=self._timer_group)
+        self.get_logger().warning('AsyncDP publishes raw actions only; keep command filter disarmed during tests')
 
-    def _status(self,state,**extra):
-        msg=String();msg.data=json.dumps({'state':state,**extra},allow_nan=False)
+    def _status(self, state, **fields):
+        msg = String()
+        msg.data = json.dumps({'state': state, **fields}, allow_nan=False)
         self.status_pub.publish(msg)
 
-    def _reset(self,request,response):
+    def _reset(self, request, response):
         del request
         with self._lock:
-            self.adapter.reset();self.last_stamp=None;self._control_tick=0
-        response.success=True;response.message='ACT action queues reset'
+            self.adapter.reset()
+            if hasattr(self.buffer, 'reset_calibration'):
+                self.buffer.reset_calibration()
+        response.success = True
+        response.message = 'AsyncDP plans, history and calibration reset'
         self._status('RESET')
         return response
 
     def _infer(self):
         try:
-            obs=self.buffer.snapshot()
+            # Continue scheduling even if no new sensor frame arrived.
+            # Stale observations are not supplied as fresh observations.
+            try:
+                observation = self.buffer.snapshot()
+            except RuntimeError:
+                observation = None
             with self._lock:
-                if obs.stamp_ns==self.last_stamp:return
-                result=self.adapter.tick(obs,control_tick=self._control_tick)
-                self._control_tick+=1
-                self.last_stamp=obs.stamp_ns
-            if result.sampling_latency_sec is not None and result.sampling_latency_sec>self.max_sampling:
-                self._status('SAMPLING_OVERRUN',latency_ms=result.sampling_latency_sec*1000)
-            if result.action is None:
-                self._status('HANDOFF_MISSED' if result.handoff_missed else 'PREFILLING',
-                             remaining=result.remaining,worker_running=result.worker_running)
+                result = self.adapter.tick(observation)
+            action = result['action']
+            if action is None:
+                self._status('PREFILLING_OR_HANDOFF_MISSED', **{k: v for k, v in result.items()
+                    if k not in ('action', 'uncertainty')})
                 return
-            for publisher,value in ((self.raw_pub,result.action),(self.std_pub,result.uncertainty)):
-                vector=np.asarray(value,dtype=np.float64)
-                if vector.shape!=(6,) or not np.isfinite(vector).all():raise ValueError('Invalid output vector')
-                msg=Float64MultiArray();msg.data=vector.tolist();publisher.publish(msg)
-            self._status('INFERENCE_OK_DISABLED' if self.physically_disabled else 'INFERENCE_OK_RAW_ONLY',
-                         remaining=result.remaining,skipped_stale=result.skipped_stale,image_age_ms=obs.image_age_sec*1000,
-                         state_age_ms=obs.state_age_sec*1000)
-        except Exception as exc:
-            self._status('INFERENCE_BLOCKED',reason=str(exc))
-            self.get_logger().warning(f'Inference blocked: {exc}')
+            for publisher, value in ((self.raw_pub, action),
+                                     (self.uncertainty_pub, result['uncertainty'])):
+                vector = np.asarray(value, dtype=np.float64)
+                if vector.shape != (6,) or not np.isfinite(vector).all():
+                    raise ValueError('Invalid action or uncertainty')
+                message = Float64MultiArray()
+                message.data = vector.tolist()
+                publisher.publish(message)
+            fields = {k: v for k, v in result.items() if k not in ('action', 'uncertainty')}
+            self._status('INFERENCE_OK_DISABLED' if self.physically_disabled
+                         else 'INFERENCE_OK_RAW_ONLY', **fields)
+        except Exception as error:
+            self._status('INFERENCE_BLOCKED', reason=str(error))
+            self.get_logger().warning(f'Inference blocked: {error}')
 
     def destroy_node(self):
-        with self._lock:self.adapter.close()
+        with self._lock:
+            self.adapter.close()
         return super().destroy_node()
 
-def main(args:Sequence[str]|None=None):
-    rclpy.init(args=args);node=None;executor=None
+def main(args: Sequence[str] | None = None):
+    rclpy.init(args=args)
+    node = None
+    executor = None
     try:
-        node=ACTInferenceNode()
-        executor=MultiThreadedExecutor(num_threads=node.executor_threads)
-        executor.add_node(node);executor.spin()
-    except KeyboardInterrupt:pass
+        node = DiffusionInferenceNode()
+        executor = MultiThreadedExecutor(num_threads=node.executor_threads)
+        executor.add_node(node)
+        executor.spin()
+    except KeyboardInterrupt:
+        pass
     finally:
-        if executor is not None:executor.shutdown(timeout_sec=5.)
-        if node is not None:node.destroy_node()
-        if rclpy.ok():rclpy.shutdown()
+        if executor is not None:
+            executor.shutdown(timeout_sec=5.)
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
-if __name__=='__main__':main()
+if __name__ == '__main__':
+    main()
 
 ```
 
-### `act_pkg/config/deploy_act.yaml`
-```yaml
-act_inference_node:
-  ros__parameters:
-    # ACT best links directly to pretrained_model; last links to numbered directory.
-    checkpoints:
-      - /workspace/outputs/act/batting_v1/seed_0/checkpoints/best
-    device: cuda
-    executor_threads: 4
-    inference_rate_hz: 60.0 # Timer rate, not guaranteed achieved control frequency.
-    prefetch_remaining: 1 # 0 = no overlap; 3 = start next chunk with 3 actions remaining.
-    maximum_sampling_latency_sec: 0.15
-    image_size: [512, 512] # [width, height]
-    maximum_image_age_sec: 0.10
-    maximum_state_age_sec: 0.05
-    # Match the actual dataset conversion and checkpoint image features.
-    image_processing_method: dis # none = two RGB; dis = two RGB + two DIS RGB.
-    dis_baseline_frames: 3 # 50 ms at 60 Hz
-    dis_preset: ULTRAFAST
-    dis_max_visual_motion_px: 40.0
-    physically_disabled: true
+### `diffusion_pkg/diffusion_pkg/policy_adapter.py`
 
-act_command_filter_node:
-  ros__parameters:
-    control_rate_hz: 100.0
-    command_timeout_sec: 0.30 # Watchdog for command publication gaps.
-    action_lowpass_hz: 15.0
-    maximum_joint_velocity: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
-    maximum_joint_acceleration: [4.71, 4.71, 4.71, 4.71, 4.71, 4.71]
-    # Keep false until the complete command path has been verified.
-    start_armed: false
+```python
+"""AsyncDP adapter with direct observation-queue population and one DDIM pass.
+
+Requires the supplied LeRobot v0.4.3 populate_queues/predict_action_chunk contract.
+"""
+from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import RLock
+from time import monotonic_ns, perf_counter
+import numpy as np
+import torch
+from .async_core import ActionPlan, ActionScheduler, ObservationHistory, TimedObservation
+
+POLICY_MODES = ('baseline', 'force_conditioned', 'force_dreaming')
+
+def resolve_pretrained_model(value):
+    root = Path(value).expanduser().resolve()
+    for candidate in (root, root / 'pretrained_model'):
+        if candidate.is_dir() and any((candidate / n).is_file() for n in
+                                      ('model.safetensors', 'pytorch_model.bin', 'model.pt')):
+            return candidate
+    raise FileNotFoundError(value)
+
+class AsyncDiffusionPolicyAdapter:
+    def __init__(self, checkpoints, *, policy_mode, device='cuda', prefetch_remaining=3,
+                 image_processing_method='none', action_rate_hz=60.0,
+                 maximum_plan_age_sec=0.25, expected_sampling_latency_sec=0.08,
+                 prefetch_margin_sec=0.02, blend_steps=3,
+                 max_transition_jump=0.5):
+        from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
+        from lerobot.policies.factory import make_pre_post_processors
+        if policy_mode not in POLICY_MODES:
+            raise ValueError('Unknown policy_mode')
+        self.device = torch.device(device)
+        if self.device.type == 'cuda' and not torch.cuda.is_available():
+            raise RuntimeError('CUDA unavailable')
+        self.items = []
+        for value in checkpoints:
+            checkpoint = resolve_pretrained_model(value)
+            policy = DiffusionPolicy.from_pretrained(checkpoint).to(self.device).eval()
+            pre, post = make_pre_post_processors(policy.config, checkpoint)
+            self.items.append((policy, pre, post))
+        if not self.items:
+            raise ValueError('No checkpoints')
+        config = self.items[0][0].config
+        self.n_action_steps = int(config.n_action_steps)
+        self.n_obs_steps = int(config.n_obs_steps)
+        self.num_inference_steps = int(config.num_inference_steps)
+        self.image_keys = tuple(config.image_features)
+        self.expected_state_dim = int(config.input_features['observation.state'].shape[0])
+        expected = {'observation.images.left', 'observation.images.right'}
+        if image_processing_method == 'dis':
+            expected |= {'observation.images.left_flow', 'observation.images.right_flow'}
+        if image_processing_method not in ('none', 'dis') or set(self.image_keys) != expected:
+            raise ValueError('Image mode and checkpoint features disagree')
+        if self.expected_state_dim != (6 if policy_mode == 'baseline' else 12):
+            raise ValueError('Invalid state dimension')
+        if not 0 <= prefetch_remaining < self.n_action_steps:
+            raise ValueError('Invalid prefetch_remaining')
+        for policy, _, _ in self.items:
+            c = policy.config
+            if (int(c.n_obs_steps), int(c.n_action_steps), tuple(c.image_features)) != (
+                    self.n_obs_steps, self.n_action_steps, self.image_keys):
+                raise ValueError('Incompatible ensemble')
+        self.prefetch_remaining = prefetch_remaining
+        self.estimated_latency = expected_sampling_latency_sec
+        self.prefetch_margin_sec = prefetch_margin_sec
+        self.history = ObservationHistory(self.n_obs_steps, round(2e9 / action_rate_hz))
+        self.scheduler = ActionScheduler(
+            action_rate_hz, maximum_plan_age_sec,
+            blend_steps=blend_steps, max_transition_jump=max_transition_jump)
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='dp-gpu')
+        self._lock = RLock()
+        self._future = None
+        self._generation = 0
+        self._last_sensor_stamp = None
+        self._last_submitted_stamp = None
+        self._closed = False
+        self._latencies = []
+
+    def _frame(self, observation):
+        state = np.asarray(observation.state, dtype=np.float32)
+        if state.shape != (self.expected_state_dim,) or not np.isfinite(state).all():
+            raise ValueError('Invalid state')
+        features = {'observation.state': torch.from_numpy(state.copy()).unsqueeze(0)}
+        for key, attribute in (
+            ('observation.images.left', 'left_rgb'),
+            ('observation.images.right', 'right_rgb'),
+            ('observation.images.left_flow', 'left_flow'),
+            ('observation.images.right_flow', 'right_flow'),
+        ):
+            if key not in self.image_keys:
+                continue
+            image = getattr(observation, attribute, None)
+            if not isinstance(image, np.ndarray) or image.dtype != np.uint8 or image.ndim != 3 or image.shape[-1] != 3:
+                raise ValueError(f'Missing or invalid {key}')
+            features[key] = (torch.from_numpy(np.ascontiguousarray(image).copy())
+                             .permute(2, 0, 1).float().div_(255).unsqueeze(0))
+        return features
+
+    @staticmethod
+    def _vector(value):
+        result = torch.as_tensor(value).detach().cpu().numpy().reshape(-1).astype(np.float64)
+        if result.shape != (6,) or not np.isfinite(result).all():
+            raise ValueError('Invalid physical action')
+        return result.copy()
+
+    @staticmethod
+    def _normalized_chunk(policy, preprocessor, window, device):
+        """Populate the exact LeRobot observation queues without warmup DDIM.
+
+        This is deliberately version-specific: the supplied LeRobot implementation
+        exposes populate_queues, OBS_STATE, OBS_IMAGES and predict_action_chunk.
+        We never fabricate repeated observations or manipulate the action deque.
+        """
+        from lerobot.policies.utils import populate_queues
+        from lerobot.utils.constants import OBS_STATE, OBS_IMAGES, ACTION
+
+        policy.reset()
+        required = {OBS_STATE}
+        if policy.config.image_features:
+            required.add(OBS_IMAGES)
+        for frame in window:
+            raw = {key: value.clone() for key, value in frame.features.items()}
+			#normalize input states
+            processed = preprocessor(raw)
+            processed = {
+                key: value.to(device) if torch.is_tensor(value) else value
+                for key, value in processed.items()
+            }
+            if policy.config.image_features:
+                # Same image stacking as DiffusionPolicy.select_action().
+                processed = dict(processed)
+                processed[OBS_IMAGES] = torch.stack(
+                    [processed[key] for key in policy.config.image_features], dim=-4
+                )
+            if not required.issubset(processed):
+                raise RuntimeError(f'Missing preprocessed observation keys: {required - set(processed)}')
+            # populate_queues updates only recognized keys and pads early history
+            # in LeRobot; here we require a complete real history window.
+            policy._queues = populate_queues(policy._queues, processed)
+
+        for key in required:
+            if len(policy._queues[key]) != int(policy.config.n_obs_steps):
+                raise RuntimeError(f'Incomplete observation queue: {key}')
+        if len(policy._queues[ACTION]) != 0:
+            raise RuntimeError('Action queue unexpectedly populated before sampling')
+        # One and only one diffusion generation per policy member.
+        chunk = policy.predict_action_chunk({key: None for key in required})
+        expected = (1, int(policy.config.n_action_steps), 6)
+        if tuple(chunk.shape) != expected or not torch.isfinite(chunk).all():
+            raise RuntimeError(f'Invalid normalized chunk {tuple(chunk.shape)}; expected {expected}')
+        return chunk
+
+    def _sample(self, window, generation):
+        started = perf_counter()
+        members = []
+        with torch.inference_mode():
+            for policy, pre, post in self.items:
+                normalized = self._normalized_chunk(policy, pre, window, self.device)
+                # Postprocess each chronological action exactly once. LeRobot's
+                # raw predict_action_chunk output is still normalized.
+                actions = [self._vector(post(normalized[:, index]))
+                           for index in range(self.n_action_steps)]
+                members.append(np.stack(actions))
+            if self.device.type == 'cuda':
+                torch.cuda.synchronize(self.device)
+        stack = np.stack(members)
+        return ActionPlan(window[-1].receipt_ns, stack.mean(axis=0),
+                          stack.std(axis=0, ddof=1) if len(stack) > 1 else np.zeros_like(stack[0]),
+                          perf_counter() - started, generation)
+
+    def tick(self, observation=None, *, now_ns=None):
+        now_ns = monotonic_ns() if now_ns is None else now_ns
+        with self._lock:
+            if self._closed:
+                raise RuntimeError('Adapter closed')
+            if observation is not None and observation.stamp_ns != self._last_sensor_stamp:
+                self.history.append(TimedObservation(observation.stamp_ns, now_ns, self._frame(observation)))
+                self._last_sensor_stamp = observation.stamp_ns
+            if self._future is not None and self._future.done():
+                completed = self._future
+                self._future = None
+                plan = completed.result()
+                if plan.generation == self._generation:
+                    self.scheduler.offer(plan)
+                    self._latencies.append(plan.sampling_latency_sec)
+                    self._latencies = self._latencies[-64:]
+            result = self.scheduler.pop(now_ns)
+            # P95 measured latency plus margin prevents systematic late starts.
+            estimate = (float(np.percentile(self._latencies, 95)) if self._latencies
+                        else self.estimated_latency)
+            should_start = self.scheduler.should_prefetch(
+                now_ns, self.prefetch_remaining, estimate, self.prefetch_margin_sec)
+            if self.history.ready and self._future is None and should_start:
+                window = self.history.window()
+                if window[-1].sensor_stamp_ns != self._last_submitted_stamp:
+                    self._last_submitted_stamp = window[-1].sensor_stamp_ns
+                    self._future = self._pool.submit(self._sample, window, self._generation)
+            return {'action': result.action, 'uncertainty': result.uncertainty,
+                    'remaining': result.remaining, 'worker_running': self._future is not None,
+                    'sampling_latency_sec': estimate, 'history_ready': self.history.ready,
+                    'pending': result.pending, 'handoff': result.handoff,
+                    'discarded_prefix': result.discarded_prefix, 'missed': result.missed,
+                    'total_discarded': self.scheduler.total_discarded,
+                    'blending': result.blending, 'blend_alpha': result.blend_alpha,
+                    'handoff_jump_norm': result.jump_norm,
+                    'rejected_jumps': self.scheduler.rejected_jumps}
+
+    def reset(self):
+        with self._lock:
+            if self._future is not None:
+                self._future.result()
+                self._future = None
+            self._generation += 1
+            self.history.clear()
+            self.scheduler.reset()
+            self._last_sensor_stamp = None
+            self._last_submitted_stamp = None
+            self._latencies.clear()
+            for policy, _, _ in self.items:
+                policy.reset()
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+        self._pool.shutdown(wait=True, cancel_futures=True)
 
 ```
