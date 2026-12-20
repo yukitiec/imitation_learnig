@@ -302,7 +302,8 @@ execute current chunk
 - t = 250 ms  Pop B3
 - t = 300 ms  Pop B4; start generating C1–C6
 
-![Async. DP Inference](async_dp_inference.png)
+![Async. DP Inference (1st & 2nd)](async_dp_inference.png)
+![Async. DP Inference (after 2nd)](async_dp_inference_2.png)
 - GPU worker
  	- preprocessing
  	- image/state transfer to CUDA

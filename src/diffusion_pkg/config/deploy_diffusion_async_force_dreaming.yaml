@@ -2,12 +2,22 @@ diffusion_inference_node:
   ros__parameters:
     policy_mode: force_dreaming
     checkpoints:
-      - /workspace/outputs/diffusion/force_dreaming/lambda_0.01/seed_0/checkpoints/last/pretrained_model
+      - /workspace/outputs/diffusion/force_dreaming/lambda_0.01/seed_0/checkpoints/best/pretrained_model
     device: cuda
     executor_threads: 4
-    inference_rate_hz: 60.0 # >> 60 Hz by increasing the n_action_steps to 12
-    prefetch_remaining: 8 # >> 8 if 60 Hz
+    inference_rate_hz: 60.0
+    prefetch_remaining: 8 # Start no later than 8 remaining actions.
+    expected_sampling_latency_sec: 0.11 # Initial estimate, replaced by measured P95.
+    prefetch_margin_sec: 0.02
+    # Smoothstep transition from old to timestamp-aligned new action plan.
+    blend_steps: 3 # 50 ms at 60 Hz; experimental starting value.
+    max_transition_jump: 0.5 # Maximum 6D joint-velocity L2 difference [rad/s].
     maximum_sampling_latency_sec: 0.15
+    maximum_plan_age_sec: 0.25
+    image_processing_method: dis # Set none for RGB-only checkpoints.
+    dis_baseline_frames: 3
+    dis_preset: ULTRAFAST
+    dis_max_visual_motion_px: 40.0 # Must match dataset conversion.
     image_size: [512, 512]
     maximum_image_age_sec: 0.10
     maximum_state_age_sec: 0.05

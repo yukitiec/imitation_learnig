@@ -99,6 +99,7 @@ def predict_wrench(model,preprocessor,raw,device):
     Future wrench and future action labels are deliberately removed.
     """
     observations={k:v for k,v in raw.items() if k.startswith('observation.')}
+	#normalize input
     batch=preprocessor(observations)
     batch={k:v.to(device) if torch.is_tensor(v) else v for k,v in batch.items()}
     work=dict(batch)
@@ -156,6 +157,7 @@ def evaluate(config_path):
                       num_workers=int(ev.get('num_workers',0)),pin_memory=device.type=='cuda')
     by_episode=defaultdict(list)
     for raw in loader:
+		#denormlize the predicted wrench using MEAN_STD
         predicted=predict_wrench(model,preprocessor,raw,device)*std+mean
         target=raw['future_ft'].cpu().numpy()
         valid=~raw['future_ft_is_pad'].cpu().numpy().astype(bool)
@@ -179,8 +181,10 @@ def evaluate(config_path):
         impact=hits[raw_episode]
         if impact not in frames:raise ValueError(f'Impact frame not present: {raw_episode}')
         time_frames=np.asarray(sorted(first));times=time_frames/fps
-        predicted=np.asarray([first[i][0] for i in time_frames]);target=np.asarray([first[i][1] for i in time_frames])
-        if not len(times):raise ValueError('No future wrench predictions')
+        predicted=np.asarray([first[i][0] for i in time_frames])
+        target=np.asarray([first[i][1] for i in time_frames])
+        if not len(times):
+            raise ValueError('No future wrench predictions')
         metrics=wrench_metrics(times,predicted,target,impact/fps)
         group=condition(raw_episode);position=positions[raw_episode]
         for frame,p,y in zip(time_frames,predicted,target):
