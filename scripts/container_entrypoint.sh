@@ -36,6 +36,11 @@ configure_environment() {
     prepend_path PYTHONPATH "${WORKSPACE_ROOT}/src"
     prepend_path PYTHONPATH "${LEROBOT_ROOT}/src"
     prepend_path CMAKE_PREFIX_PATH /usr/local
+    # MPC_STEP1_ACADOS: expose optional compiled solver libraries.
+    if [[ -f /opt/acados/lib/libacados.so ]]; then
+        export ACADOS_SOURCE_DIR=/opt/acados
+        prepend_path LD_LIBRARY_PATH /opt/acados/lib
+    fi
     for lib in /usr/local/lib /usr/local/lib64 /usr/local/lib/x86_64-linux-gnu /usr/lib; do
         prepend_path LD_LIBRARY_PATH "$lib"
     done
@@ -112,12 +117,13 @@ install_workspace_packages() {
         install_editable_if_needed "$LEROBOT_ROOT" lerobot '' lerobot lerobot
     fi
     local name command
-    for name in act_pkg touch_pkg diffusion_pkg flow_pkg; do
+    for name in act_pkg touch_pkg diffusion_pkg flow_pkg mpc_pkg; do
         case "$name" in
             act_pkg) command=act_runner ;;
             touch_pkg) command=touch_runner ;;
             diffusion_pkg) command=diffusion_runner ;;
             flow_pkg) command=flow_runner ;;
+            mpc_pkg) command= ;; # MPC package may have no console script yet.
         esac
         install_editable_if_needed "${WORKSPACE_ROOT}/src/${name}" \
             "$name" "$command" "$name" "$name"
@@ -133,7 +139,7 @@ import setuptools
 import torch
 root = Path(os.environ['WORKSPACE_ROOT']) / 'src'
 required = ['torch', 'lerobot']
-for name in ('act_pkg', 'touch_pkg', 'diffusion_pkg', 'flow_pkg'):
+for name in ('act_pkg', 'touch_pkg', 'diffusion_pkg', 'flow_pkg', 'mpc_pkg'):
     if (root / name).is_dir() or os.environ['REQUIRE_ALL_WORKSPACE_PACKAGES'] == '1':
         required.append(name)
 missing = [name for name in required if importlib.util.find_spec(name) is None]
@@ -147,6 +153,17 @@ PY
     if [[ -f "/opt/ros/${ROS_DISTRO}/setup.bash" ]]; then
         python3 -c 'import rclpy; from cv_bridge import CvBridge; import cairo' \
             || die 'ROS Python imports failed'
+    fi
+    # MPC_STEP1_SMOKE: core symbolic and geometric APIs, no solver generation.
+    if python3 -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec("casadi") and importlib.util.find_spec("mujoco") else 1)'; then
+    python3 - <<'PY_MPC'
+import casadi as ca
+import mujoco
+x = ca.SX.sym('q', 6)
+assert ca.jacobian(ca.dot(x, x), x).shape == (1, 6)
+assert hasattr(mujoco, 'mj_geomDistance')
+print('[imitation-entrypoint] MPC dependencies ready:', ca.__version__, mujoco.__version__)
+PY_MPC
     fi
 }
 

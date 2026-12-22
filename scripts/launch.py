@@ -19,7 +19,9 @@ DEFAULT_IMAGES: Final = {
     'runtime': 'imitation-runtime:latest',
 }
 SECRET_ENVIRONMENT_VARIABLES: Final = ('HF_TOKEN', 'WANDB_API_KEY')
-PYTHON_PACKAGES: Final = ('act_pkg', 'touch_pkg', 'diffusion_pkg', 'flow_pkg')
+PYTHON_PACKAGES: Final = ('act_pkg', 'touch_pkg', 'diffusion_pkg', 'flow_pkg', 'mpc_pkg')
+# MPC_STEP1_PACKAGE: optional fifth editable ROS/Python package.
+
 
 
 def require_command(command: str) -> None:
@@ -56,6 +58,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--image', help='Override the Docker image name.')
     parser.add_argument('--name', help='Override the container name.')
     parser.add_argument('--no-gpu', action='store_true')
+    parser.add_argument('--mujoco-gl', choices=('osmesa', 'egl', 'glfw'), default=None,
+                        help='MuJoCo renderer; defaults to osmesa when headless.')
     parser.add_argument('--keep', action='store_true')
     parser.add_argument('--replace', action=argparse.BooleanOptionalAction, default=True,
                         help='Replace an existing container with the same name (default: true).')
@@ -186,6 +190,14 @@ def main() -> None:
     if use_gpu:
         docker_command.extend(['--gpus', 'all'])
     if arguments.mode == 'runtime':
+        # MPC_STEP1_RENDERER: pass backend to the container explicitly.
+        renderer = arguments.mujoco_gl or ('glfw' if gui_requested else 'osmesa')
+        docker_command.extend(['--env', f'MUJOCO_GL={renderer}'])
+        if renderer == 'osmesa':
+            docker_command.extend(['--env', 'PYOPENGL_PLATFORM=osmesa'])
+        elif renderer == 'egl':
+            docker_command.extend(['--env', 'PYOPENGL_PLATFORM=egl'])
+
         if arguments.privileged:
             docker_command.append('--privileged')
         docker_command.extend(['--volume', '/dev/bus/usb:/dev/bus/usb:rw'])

@@ -18,7 +18,8 @@ from .force_dreaming_dataset import ForceDreamingDataset
 from .force_dreaming_model import ForceDreamingDiffusion
 from .image_features import validate_dataset_images, assert_shared_diffusion_encoder
 
-ALLOWED_FORCE_WEIGHTS = (0.001, 0.01, 0.05, 0.1)
+ALLOWED_FORCE_WEIGHTS = (0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007,
+                    0.008, 0.009, 0.01, 0.05, 0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0)
 
 
 def require_mapping(document: dict[str, Any], key: str) -> dict[str, Any]:

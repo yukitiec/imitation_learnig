@@ -17,6 +17,14 @@ ARG PACKAGING_VERSION=25.0
 ARG PANDAS_VERSION=2.2.3
 ARG DATASETS_VERSION=4.1.1
 ARG PYARROW_VERSION=21.0.0
+# MPC Step 1: keep the Ubuntu 22.04 / ROS Humble / Python 3.10 ABI.
+ARG MUJOCO_VERSION=3.3.7
+ARG CASADI_VERSION=3.7.2
+# acados is intentionally optional: building its C solver requires a separate,
+# pinned source checkout, shared libraries and the acados_template interface.
+ARG INSTALL_ACADOS=0
+ARG ACADOS_REF=
+
 
 ENV DEBIAN_FRONTEND=noninteractive \
     ROS_DISTRO=${ROS_DISTRO} \
@@ -46,6 +54,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libtiff-dev libusb-1.0-0-dev libxext6 libxrender1 libavcodec-dev \
     libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev \
     libswresample-dev libswscale-dev python3 python3-cairo python3-dev \
+    libosmesa6 libosmesa6-dev libegl1 libglfw3 libglew2.2 \
     python3-opencv python3-pip python3-setuptools python3-venv python3-yaml \
     && locale-gen en_US en_US.UTF-8 \
     && git lfs install --system \
@@ -190,6 +199,49 @@ RUN set -eux; \
         "pandas==${PANDAS_VERSION}" "pyarrow==${PYARROW_VERSION}" \
         "opencv-python-headless==${OPENCV_PY_VERSION}"; \
     python3 -m pip check
+
+# MPC_STEP1_DEPENDENCIES: MuJoCo, CasADi and optional acados.
+# Install after LeRobot and its pinned dependency stack to avoid NumPy upgrades.
+# MuJoCo 3.x includes its own native shared library. OSMesa works headlessly;
+# EGL can be selected at runtime when the NVIDIA graphics stack is available.
+ENV MUJOCO_GL=osmesa \
+    PYOPENGL_PLATFORM=osmesa \
+    ACADOS_SOURCE_DIR=/opt/acados \
+    LD_LIBRARY_PATH=/opt/acados/lib:${LD_LIBRARY_PATH}
+RUN python3 -m pip install --no-cache-dir --no-deps \
+    "mujoco==${MUJOCO_VERSION}" "casadi==${CASADI_VERSION}" \
+    && python3 -m pip check \
+    && python3 - <<'PY_CHECK_MPC'
+import numpy as np
+import mujoco
+import casadi as ca
+assert np.__version__ == '1.26.4'
+assert mujoco.__version__ == '3.3.7'
+assert ca.__version__ == '3.7.2'
+x = ca.SX.sym('x', 6)
+assert ca.jacobian(ca.dot(x, x), x).shape == (1, 6)
+model = mujoco.MjModel.from_xml_string('<mujoco><worldbody><body><freejoint/><geom type="sphere" size="0.1" mass="1"/></body></worldbody></mujoco>')
+data = mujoco.MjData(model)
+mujoco.mj_forward(model, data)
+print('MPC CasADi/MuJoCo smoke check OK')
+PY_CHECK_MPC
+
+# acados requires a source build; do not silently substitute CasADi/IPOPT.
+RUN if [[ "${INSTALL_ACADOS}" == "1" ]]; then \
+      test -n "${ACADOS_REF}"; \
+      git clone --recursive https://github.com/acados/acados.git /opt/acados; \
+      git -C /opt/acados checkout "${ACADOS_REF}"; \
+      git -C /opt/acados submodule update --init --recursive; \
+      cmake -S /opt/acados -B /opt/acados/build \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/acados \
+        -DACADOS_WITH_QPOASES=ON; \
+      cmake --build /opt/acados/build --parallel 4; \
+      cmake --install /opt/acados/build; \
+      python3 -m pip install --no-cache-dir --no-deps --no-build-isolation \
+        -e /opt/acados/interfaces/acados_template; \
+      test -f /opt/acados/lib/libacados.so; \
+      python3 -c 'import acados_template'; \
+    fi
 
 # Keep the original ABI and ROS checks; fail the build if they regress.
 RUN set -eux; \
