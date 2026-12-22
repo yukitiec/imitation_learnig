@@ -54,8 +54,8 @@ class ForceDreamingACT(nn.Module):
 
     def forward(
         self,
-        batch: dict[str, Tensor],
-        future_ft: Tensor,
+        batch: dict[str, Tensor], #normalized state
+        future_ft: Tensor, #normalized wrench reference
         future_ft_is_pad: Tensor,
         lambda_force: float,
     ) -> tuple[ForceDreamingLoss, Tensor]:

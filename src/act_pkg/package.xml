@@ -3,7 +3,7 @@
   <name>act_pkg</name>
   <version>0.1.1</version>
   <description>UR5e ACT dataset conversion, training, evaluation, and ROS runtime inference.</description>
-  <maintainer email="kawawaki@g.ecc.u-tokyo.ac.jp">yuki</maintainer>
+  <maintainer email="kawawaki-yuki628@g.ecc.u-tokyo.ac.jp">yuki</maintainer>
   <license>Apache-2.0</license>
 
   <!-- Runtime Python/data dependencies used by training and evaluation. -->

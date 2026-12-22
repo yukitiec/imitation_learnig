@@ -8,11 +8,28 @@
 	- CASADi requires us to implement in a symbolic style.
 	- Proper formatting is necessary for objectives, variables, constraints formulation, as well as transition function.
 - MPC is mainly formulated as tracking global path while complying with robot kinematic specifications and safe set.
-- I will proceed with each process one-by-one, starting from Step 1 in **Procedure** section.
-- Please first update three files:
-	- `/home/yuki/imitation_ws/docker/Dockerfile.runtime`
-	- `/home/yuki/imitation_ws/scripts/launch.py`
-	- `/home/yuki/imitation_ws/scripts/container_entrypoint.sh`
+
+## Quick Run
+```bash
+## Launch Docker Image 
+cd ~/imitation_ws && python3 scripts/launch.py \
+  runtime \
+  --name imitation_runtime_touch_build \
+  --keep
+
+## Only render
+export MUJOCO_GL=osmesa && python3 -m mpc_pkg.step2_tracking \
+  --config /workspace/src/mpc_pkg/config/mpc_step2.yaml \
+  --output /workspace/outputs/mpc_step2 \
+  --render-only
+
+## Run offline tracking experiment under MuJoCo env.
+export MUJOCO_GL=osmesa && python3 -m mpc_pkg.step2_tracking \
+  --config /workspace/src/mpc_pkg/config/mpc_step2.yaml \
+  --output /workspace/outputs/mpc_step2 \
+  --seconds 24 \
+  --video
+```
 
 ## Problem Formulation
 - Global path is obtained from imitation learning
@@ -104,695 +121,6 @@ maximum_joint_acceleration: [4.71, 4.71, 4.71, 4.71, 4.71, 4.71]
 	- robot jacobian 			: `cal_jacobian(self, joints: np.ndarray)` in `/mpc_pkg/mpc_pkg/robot/ur5e_fk.py`
 
 ## Reference
-
-### `/home/yuki/imitation_ws/docker/Dockerfile.runtime`
-```text
-# syntax=docker/dockerfile:1.7
-FROM nvidia/cuda:11.8.0-devel-ubuntu22.04
-
-ARG ROS_DISTRO=humble
-ARG UR_RTDE_REF=master
-ARG XIMEA_SDK_URL=https://updates.ximea.com/public/ximea_linux_sp_beta.tgz
-ARG LEROBOT_TAG=v0.4.3
-ARG PYTORCH_VERSION=2.6.0
-ARG TORCHVISION_VERSION=0.21.0
-ARG TORCHAUDIO_VERSION=2.6.0
-ARG TORCHCODEC_VERSION=0.2.1
-ARG CMAKE_PY_VERSION=3.31.6
-ARG OPENCV_PY_VERSION=4.11.0.86
-ARG SETUPTOOLS_VERSION=79.0.1
-ARG NUMPY_VERSION=1.26.4
-ARG PACKAGING_VERSION=25.0
-ARG PANDAS_VERSION=2.2.3
-ARG DATASETS_VERSION=4.1.1
-ARG PYARROW_VERSION=21.0.0
-
-ENV DEBIAN_FRONTEND=noninteractive \
-    ROS_DISTRO=${ROS_DISTRO} \
-    LANG=en_US.UTF-8 \
-    LC_ALL=en_US.UTF-8 \
-    PYTHONUNBUFFERED=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_ROOT_USER_ACTION=ignore \
-    CMAKE_PREFIX_PATH=/usr/local \
-    LD_LIBRARY_PATH=/usr/local/lib:/usr/local/lib64:/usr/local/lib/x86_64-linux-gnu:/usr/lib \
-    HF_HOME=/workspace/.cache/huggingface \
-    TORCH_HOME=/workspace/.cache/torch \
-    MPLCONFIGDIR=/workspace/.cache/matplotlib \
-    PYTHONPATH=/workspace/src:/opt/lerobot/src \
-    PATH=/workspace/install/flow_pkg/lib/flow_pkg:/workspace/install/lib/flow_pkg:${PATH}
-
-WORKDIR /workspace
-SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-
-# Preserve the existing Ubuntu and ROS package set.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    apt-transport-https build-essential ca-certificates cmake curl ffmpeg git \
-    git-lfs gnupg2 locales lsb-release nano pkg-config software-properties-common \
-    udev unzip usbutils wget libcairo2-dev libboost-program-options-dev \
-    libboost-system-dev libboost-thread-dev libeigen3-dev libgl1 libglib2.0-0 \
-    libhidapi-dev libjpeg-dev libopencv-dev libpng-dev libsm6 libssl-dev \
-    libtiff-dev libusb-1.0-0-dev libxext6 libxrender1 libavcodec-dev \
-    libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev \
-    libswresample-dev libswscale-dev python3 python3-cairo python3-dev \
-    python3-opencv python3-pip python3-setuptools python3-venv python3-yaml \
-    && locale-gen en_US en_US.UTF-8 \
-    && git lfs install --system \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN curl -fsSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
-        -o /usr/share/keyrings/ros-archive-keyring.gpg \
-    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu $(. /etc/os-release && echo ${UBUNTU_CODENAME}) main" \
-        > /etc/apt/sources.list.d/ros2.list \
-    && apt-get update && apt-get install -y --no-install-recommends \
-    python3-colcon-common-extensions python3-rosdep \
-    ros-${ROS_DISTRO}-ros-base \
-    ros-${ROS_DISTRO}-ament-cmake \
-    ros-${ROS_DISTRO}-ament-cmake-python \
-    ros-${ROS_DISTRO}-camera-info-manager \
-    ros-${ROS_DISTRO}-compressed-image-transport \
-    ros-${ROS_DISTRO}-control-msgs \
-    ros-${ROS_DISTRO}-cv-bridge \
-    ros-${ROS_DISTRO}-geometry-msgs \
-    ros-${ROS_DISTRO}-image-transport \
-    ros-${ROS_DISTRO}-launch \
-    ros-${ROS_DISTRO}-launch-ros \
-    ros-${ROS_DISTRO}-message-filters \
-    ros-${ROS_DISTRO}-rclcpp \
-    ros-${ROS_DISTRO}-rclpy \
-    ros-${ROS_DISTRO}-realsense2-camera \
-    ros-${ROS_DISTRO}-realsense2-description \
-    ros-${ROS_DISTRO}-robot-state-publisher \
-    ros-${ROS_DISTRO}-ros2action \
-    ros-${ROS_DISTRO}-ros2bag \
-    ros-${ROS_DISTRO}-ros2cli \
-    ros-${ROS_DISTRO}-ros2component \
-    ros-${ROS_DISTRO}-ros2doctor \
-    ros-${ROS_DISTRO}-ros2interface \
-    ros-${ROS_DISTRO}-ros2launch \
-    ros-${ROS_DISTRO}-ros2node \
-    ros-${ROS_DISTRO}-ros2param \
-    ros-${ROS_DISTRO}-ros2pkg \
-    ros-${ROS_DISTRO}-ros2run \
-    ros-${ROS_DISTRO}-ros2service \
-    ros-${ROS_DISTRO}-ros2topic \
-    ros-${ROS_DISTRO}-rosidl-default-generators \
-    ros-${ROS_DISTRO}-rosidl-default-runtime \
-    ros-${ROS_DISTRO}-sensor-msgs \
-    ros-${ROS_DISTRO}-std-msgs \
-    ros-${ROS_DISTRO}-std-srvs \
-    ros-${ROS_DISTRO}-tf2 \
-    ros-${ROS_DISTRO}-tf2-geometry-msgs \
-    ros-${ROS_DISTRO}-tf2-ros \
-    ros-${ROS_DISTRO}-trajectory-msgs \
-    ros-${ROS_DISTRO}-xacro \
-    && rm -rf /var/lib/apt/lists/* \
-    && if [[ ! -f /etc/ros/rosdep/sources.list.d/20-default.list ]]; then rosdep init; fi \
-    && rosdep update --rosdistro "${ROS_DISTRO}"
-
-RUN set -eux; \
-    set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u; \
-    command -v ros2; \
-    for verb in action bag component doctor interface launch node param pkg run service topic; do \
-        ros2 "${verb}" --help >/dev/null; \
-    done
-
-# XIMEA SDK: retain the existing download and installation layout.
-RUN set -eux; \
-    mkdir -p /tmp/ximea /opt/XIMEA/include/m3api /opt/XIMEA/samples/_libs/xiAPIplusOpenCV; \
-    wget --progress=dot:giga -O /tmp/ximea.tgz "${XIMEA_SDK_URL}"; \
-    tar -xzf /tmp/ximea.tgz -C /tmp/ximea; \
-    package_dir="$(find /tmp/ximea -maxdepth 3 -type d -name package -print -quit)"; \
-    [[ -n "${package_dir}" ]] || package_dir=/tmp/ximea; \
-    header="$(find "${package_dir}" -type f -name xiApi.h -print -quit)"; \
-    library="$(find "${package_dir}" -type f -name 'libm3api.so.*' -print | sort -V | tail -n 1)"; \
-    wrapper="$(find "${package_dir}" -type f -name xiApiPlusOcv.hpp -print -quit)"; \
-    test -n "${header}"; test -n "${library}"; test -n "${wrapper}"; \
-    cp -a "$(dirname "${header}")"/. /opt/XIMEA/include/m3api/; \
-    ln -sfn /opt/XIMEA/include/m3api/xiApi.h /opt/XIMEA/include/xiApi.h; \
-    install -m 0755 "${library}" "/usr/local/lib/$(basename "${library}")"; \
-    ln -sfn "$(basename "${library}")" /usr/local/lib/libm3api.so; \
-    ln -sfn /usr/local/lib/libm3api.so /usr/lib/libm3api.so; \
-    cp -a "$(dirname "${wrapper}")"/. /opt/XIMEA/samples/_libs/xiAPIplusOpenCV/; \
-    ldconfig; \
-    test -f /opt/XIMEA/include/m3api/xiApi.h; \
-    test -f /opt/XIMEA/samples/_libs/xiAPIplusOpenCV/xiApiPlusOcv.cpp; \
-    rm -rf /tmp/ximea /tmp/ximea.tgz
-
-# ur_rtde: preserve original C++ build and library checks.
-RUN set -eux; \
-    git clone --recursive --branch "${UR_RTDE_REF}" --depth 1 \
-        https://gitlab.com/sdurobotics/ur_rtde.git /tmp/ur_rtde; \
-    cmake -S /tmp/ur_rtde -B /tmp/ur_rtde/build \
-        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
-        -DPYTHON_BINDINGS=OFF -DEXAMPLES=OFF; \
-    cmake --build /tmp/ur_rtde/build --parallel "$(nproc)"; \
-    cmake --install /tmp/ur_rtde/build; \
-    ldconfig; \
-    test -f /usr/local/include/ur_rtde/rtde_control_interface.h; \
-    test -f /usr/local/lib/librtde.so; \
-    rm -rf /tmp/ur_rtde
-
-# Pin the ROS-compatible NumPy 1.x ABI and CUDA 11.8 torch stack.
-RUN python3 -m pip install --no-cache-dir --upgrade \
-    "pip<25" "setuptools==${SETUPTOOLS_VERSION}" wheel \
-    "numpy==${NUMPY_VERSION}" "packaging==${PACKAGING_VERSION}"
-RUN python3 -m pip install --no-cache-dir \
-    "torch==${PYTORCH_VERSION}" "torchvision==${TORCHVISION_VERSION}" \
-    "torchaudio==${TORCHAUDIO_VERSION}" \
-    --index-url https://download.pytorch.org/whl/cu118
-RUN python3 -m pip install --no-cache-dir \
-    "cmake==${CMAKE_PY_VERSION}" \
-    "opencv-python-headless==${OPENCV_PY_VERSION}" \
-    "torchcodec==${TORCHCODEC_VERSION}"
-
-# Keep compatibility exclusions identical to the original runtime image.
-COPY requirements.txt /tmp/requirements.in
-RUN set -eux; \
-    sed -E \
-        -e '/^[[:space:]]*(#|$)/d' \
-        -e '/^[[:space:]]*(cmake|numpy|setuptools|packaging|pandas|pyarrow|datasets|opencv-python|opencv-python-headless|rerun-sdk|torchcodec|cmeel-boost|pin|ur-rtde|zmq)([<>=!~ ].*)?$/Id' \
-        /tmp/requirements.in > /tmp/requirements.runtime.txt; \
-    python3 -m pip install --no-cache-dir -r /tmp/requirements.runtime.txt; \
-    rm -f /tmp/requirements.in /tmp/requirements.runtime.txt
-
-COPY external/lerobot /opt/lerobot
-RUN touch /opt/lerobot/COLCON_IGNORE
-RUN set -eux; \
-    test -f /opt/lerobot/pyproject.toml; \
-    test "$(git -C /opt/lerobot describe --tags --exact-match)" = "${LEROBOT_TAG}"; \
-    cp /opt/lerobot/pyproject.toml /opt/lerobot/pyproject.toml.upstream; \
-    sed -i -E '/^[[:space:]]*"rerun-sdk([^\"]*)",?[[:space:]]*$/d' /opt/lerobot/pyproject.toml; \
-    ! grep -Eq '^[[:space:]]*"rerun-sdk' /opt/lerobot/pyproject.toml; \
-    python3 -m pip install --no-cache-dir \
-        "accelerate>=1.2,<2" "av>=15,<16" "datasets==${DATASETS_VERSION}" \
-        "deepdiff>=7.0.1,<9" "diffusers>=0.27.2,<0.36" \
-        "draccus==0.10.0" "einops>=0.8,<1" "gymnasium>=1.1.1,<2" \
-        "huggingface-hub[cli,hf-transfer]>=0.34.2,<0.36" \
-        "imageio>=2.34,<3" "jsonlines>=4,<5" \
-        "pandas==${PANDAS_VERSION}" "pyarrow==${PYARROW_VERSION}" \
-        "pynput>=1.7.7,<1.9" "pyserial>=3.5,<4" \
-        "safetensors>=0.4,<1" "wandb>=0.24,<0.25"; \
-    python3 -m pip install --no-cache-dir --no-build-isolation --editable /opt/lerobot; \
-    python3 -m pip install --no-cache-dir --force-reinstall --no-deps \
-        "numpy==${NUMPY_VERSION}" "packaging==${PACKAGING_VERSION}" \
-        "pandas==${PANDAS_VERSION}" "pyarrow==${PYARROW_VERSION}" \
-        "opencv-python-headless==${OPENCV_PY_VERSION}"; \
-    python3 -m pip check
-
-# Keep the original ABI and ROS checks; fail the build if they regress.
-RUN set -eux; \
-    set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u; \
-    ros2 pkg prefix rosidl_default_generators; \
-    ros2 pkg prefix rosidl_default_runtime; \
-    for verb in action bag component doctor interface launch node param pkg run service topic; do \
-        ros2 "${verb}" --help >/dev/null; \
-    done; \
-    python3 -m pip check; \
-    python3 - <<'PY'
-import cairo
-import cmake
-import cv2
-import datasets
-import numpy as np
-import packaging
-import pandas
-import pyarrow
-import rclpy
-import setuptools
-import torch
-import torchcodec
-from cv_bridge import CvBridge
-from datasets import Dataset
-from lerobot.policies.act.modeling_act import ACTPolicy
-assert np.__version__ == '1.26.4', np.__version__
-assert packaging.__version__ == '25.0', packaging.__version__
-assert setuptools.__version__ == '79.0.1', setuptools.__version__
-assert pandas.__version__ == '2.2.3', pandas.__version__
-assert pyarrow.__version__ == '21.0.0', pyarrow.__version__
-assert datasets.__version__ == '4.1.1', datasets.__version__
-assert cv2.__version__ == '4.11.0', cv2.__version__
-assert torch.__version__.startswith('2.6.0'), torch.__version__
-assert torch.version.cuda == '11.8', torch.version.cuda
-assert Dataset is not None and ACTPolicy is not None
-bridge = CvBridge()
-source = np.zeros((4, 4, 3), dtype=np.uint8)
-message = bridge.cv2_to_imgmsg(source, encoding='bgr8')
-restored = bridge.imgmsg_to_cv2(message, desired_encoding='bgr8')
-assert np.array_equal(restored, source)
-print('ROS, cv_bridge, ACT, CUDA and NumPy ABI checks: OK')
-PY
-
-# Shared entrypoint handles both runtime and training images.
-COPY scripts/container_entrypoint.sh /usr/local/bin/imitation-entrypoint
-RUN chmod 0755 /usr/local/bin/imitation-entrypoint \
-    && mkdir -p /workspace/build /workspace/install /workspace/log \
-       /workspace/datasets /workspace/outputs /workspace/.cache/entrypoint \
-       /workspace/.cache/huggingface /workspace/.cache/torch \
-       /workspace/.cache/matplotlib \
-    && test -x /opt/ros/${ROS_DISTRO}/bin/ros2 \
-    && test -d /opt/ros/${ROS_DISTRO}/share/rosidl_default_generators \
-    && test -d /opt/ros/${ROS_DISTRO}/share/rosidl_default_runtime \
-    && test -d /opt/ros/${ROS_DISTRO}/share/ros2run \
-    && test -d /opt/ros/${ROS_DISTRO}/share/ros2topic \
-    && test -d /opt/ros/${ROS_DISTRO}/share/ros2node \
-    && test -d /opt/ros/${ROS_DISTRO}/share/ros2service \
-    && test -d /opt/ros/${ROS_DISTRO}/share/ros2param \
-    && test -f /usr/local/include/ur_rtde/rtde_control_interface.h \
-    && test -L /usr/lib/libm3api.so \
-    && test -f /opt/XIMEA/include/m3api/xiApi.h \
-    && test -f /opt/XIMEA/samples/_libs/xiAPIplusOpenCV/xiApiPlusOcv.cpp
-
-ENTRYPOINT ["/usr/local/bin/imitation-entrypoint"]
-CMD ["bash"]
-
-```
-
-### `/home/yuki/imitation_ws/scripts/launch.py`
-```python
-#!/usr/bin/env python3
-"""Launch training/runtime containers with an external Toshiba dataset bind mount."""
-from __future__ import annotations
-
-import argparse
-import os
-import shlex
-import shutil
-import subprocess
-import sys
-from pathlib import Path
-from typing import Final
-
-ROOT: Final = Path(__file__).resolve().parents[1]
-DATASETS_ROOT: Final = Path('/mnt/toshiba/yuki/imitation_ws/datasets')
-TOSHIBA_MOUNT: Final = Path('/mnt/toshiba')
-DEFAULT_IMAGES: Final = {
-    'training': 'imitation-training:latest',
-    'runtime': 'imitation-runtime:latest',
-}
-SECRET_ENVIRONMENT_VARIABLES: Final = ('HF_TOKEN', 'WANDB_API_KEY')
-PYTHON_PACKAGES: Final = ('act_pkg', 'touch_pkg', 'diffusion_pkg', 'flow_pkg')
-
-
-def require_command(command: str) -> None:
-    if shutil.which(command) is None:
-        raise RuntimeError(f'Required command was not found in PATH: {command}')
-
-
-def run_quiet(arguments: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(arguments, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, text=True, check=False)
-
-
-def image_exists(image: str) -> bool:
-    return run_quiet(['docker', 'image', 'inspect', image]).returncode == 0
-
-
-def remove_existing_container(name: str, replace: bool) -> None:
-    if run_quiet(['docker', 'container', 'inspect', name]).returncode != 0:
-        return
-    if not replace:
-        raise RuntimeError(f"Container '{name}' already exists. Use --replace to remove it.")
-    print(f'Removing existing container: {name}')
-    subprocess.run(['docker', 'rm', '--force', name], check=True)
-
-
-def gpu_is_available() -> bool:
-    return run_quiet(['nvidia-smi']).returncode == 0
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description='Launch an imitation-learning training or ROS runtime container.')
-    parser.add_argument('mode', choices=tuple(DEFAULT_IMAGES))
-    parser.add_argument('--image', help='Override the Docker image name.')
-    parser.add_argument('--name', help='Override the container name.')
-    parser.add_argument('--no-gpu', action='store_true')
-    parser.add_argument('--keep', action='store_true')
-    parser.add_argument('--replace', action=argparse.BooleanOptionalAction, default=True,
-                        help='Replace an existing container with the same name (default: true).')
-    parser.add_argument('--read-only-workspace', action='store_true')
-    parser.add_argument('--gui', action=argparse.BooleanOptionalAction, default=None,
-                        help='Forward host X11. Defaults to enabled for runtime when DISPLAY is set.')
-    parser.add_argument('--privileged', action=argparse.BooleanOptionalAction, default=True,
-                        help='Use privileged mode for runtime (default: true).')
-    parser.add_argument('--install-workspace-python', action=argparse.BooleanOptionalAction,
-                        default=True, help='In training mode, install act_pkg, touch_pkg, '
-                        'diffusion_pkg and flow_pkg editable before the requested command.')
-    parser.add_argument('--datasets-root', type=Path, default=DATASETS_ROOT,
-                        help='Host datasets directory on Toshiba HDD.')
-    arguments, command = parser.parse_known_args()
-    if command[:1] == ['--']:
-        command = command[1:]
-    arguments.command = command
-    return arguments
-
-
-def forward_secret(command: list[str], variable: str) -> None:
-    if os.environ.get(variable):
-        command.extend(['--env', variable])
-
-
-def enable_x11_for_root() -> bool:
-    require_command('xhost')
-    result = subprocess.run(['xhost', '+SI:localuser:root'], check=False, text=True)
-    if result.returncode != 0:
-        raise RuntimeError('xhost could not authorize container root for the X server')
-    return True
-
-
-def disable_x11_for_root() -> None:
-    subprocess.run(['xhost', '-SI:localuser:root'], stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL, check=False)
-
-
-def training_bootstrap(command: list[str]) -> list[str]:
-    """Install workspace Python packages, then execute the user command.
-
-    This is deliberately pip-only. The training image has no ROS/colcon and
-    must never source /workspace/install/setup.bash.
-    """
-    package_paths = [f'/workspace/src/{name}' for name in PYTHON_PACKAGES]
-    lines = ['set -Eeuo pipefail']
-    for path in package_paths:
-        lines.extend([
-            f'if [[ -f {shlex.quote(path + "/pyproject.toml")} ]]; then',
-            ' python3 -m pip install --disable-pip-version-check '
-            '--root-user-action=ignore --no-cache-dir --no-deps '
-            f'--editable {shlex.quote(path)}',
-            'fi',
-        ])
-    lines.append('exec ' + shlex.join(command) if command else 'exec bash')
-    return ['bash', '-lc', '\n'.join(lines)]
-
-
-def validate_dataset_mount(path: Path) -> Path:
-    """Fail closed when Toshiba is unmounted; never write data to the SSD fallback."""
-    if not TOSHIBA_MOUNT.is_mount():
-        raise RuntimeError(f'Toshiba HDD is not mounted at {TOSHIBA_MOUNT}')
-    if not path.is_dir():
-        raise FileNotFoundError(f'Datasets directory not found: {path}')
-    resolved = path.expanduser().resolve(strict=True)
-    mount = TOSHIBA_MOUNT.resolve(strict=True)
-    if resolved == mount or mount not in resolved.parents:
-        raise ValueError(f'Datasets must reside below the Toshiba mount: {resolved}')
-    if resolved == ROOT.resolve() or ROOT.resolve() in resolved.parents:
-        raise ValueError('Dataset mount must be external to the workspace')
-    return resolved
-
-
-def bind_mount(source: Path, target: str, readonly: bool = False) -> str:
-    # Docker --mount fails if source does not exist, unlike -v.
-    if ',' in str(source):
-        raise ValueError('Docker bind mount source cannot contain a comma')
-    return f'type=bind,source={source},target={target}' + (',readonly' if readonly else '')
-
-
-def main() -> None:
-    arguments = parse_args()
-    require_command('docker')
-    if not ROOT.is_dir():
-        raise RuntimeError(f'Workspace was not found: {ROOT}')
-    datasets_root = validate_dataset_mount(arguments.datasets_root)
-
-    user = os.environ.get('USER') or str(os.getuid())
-    image = arguments.image or os.environ.get(
-        f'IMITATION_{arguments.mode.upper()}_IMAGE', DEFAULT_IMAGES[arguments.mode])
-    name = arguments.name or f'imitation_{arguments.mode}_{user}'
-    if not image_exists(image):
-        raise RuntimeError(f"Docker image '{image}' does not exist. Build it first.")
-
-    use_gpu = not arguments.no_gpu
-    if use_gpu and not gpu_is_available():
-        raise RuntimeError('nvidia-smi failed. Repair NVIDIA support or use --no-gpu.')
-
-    gui_requested = arguments.gui
-    if gui_requested is None:
-        gui_requested = arguments.mode == 'runtime' and bool(os.environ.get('DISPLAY'))
-    if gui_requested and not os.environ.get('DISPLAY'):
-        raise RuntimeError('GUI forwarding was requested, but DISPLAY is not set')
-    if gui_requested and not Path('/tmp/.X11-unix').is_dir():
-        raise RuntimeError('GUI forwarding was requested, but /tmp/.X11-unix is unavailable')
-
-    workspace_mode = 'ro' if arguments.read_only_workspace else 'rw'
-    docker_command = ['docker', 'run']
-    if not arguments.keep:
-        docker_command.append('--rm')
-    docker_command.extend([
-        '--name', name,
-        '--network=host',
-        '--ipc=host',
-        '--shm-size=16g',
-        '--workdir=/workspace',
-        '--env', 'IMITATION_WS_ROOT=/workspace',
-        '--env', 'HF_HOME=/workspace/.cache/huggingface',
-        '--env', 'TORCH_HOME=/workspace/.cache/torch',
-        # Everything except datasets remains in the original host workspace.
-        '--mount', bind_mount(ROOT, '/workspace', readonly=workspace_mode == 'ro'),
-        # Nested mount shadows /workspace/datasets with the Toshiba HDD.
-        '--mount', bind_mount(datasets_root, '/workspace/datasets',
-                              readonly=workspace_mode == 'ro'),
-    ])
-    for variable in SECRET_ENVIRONMENT_VARIABLES:
-        forward_secret(docker_command, variable)
-    if use_gpu:
-        docker_command.extend(['--gpus', 'all'])
-    if arguments.mode == 'runtime':
-        if arguments.privileged:
-            docker_command.append('--privileged')
-        docker_command.extend(['--volume', '/dev/bus/usb:/dev/bus/usb:rw'])
-
-    x11_authorized = False
-    try:
-        if gui_requested:
-            x11_authorized = enable_x11_for_root()
-            docker_command.extend([
-                '--env', f"DISPLAY={os.environ['DISPLAY']}",
-                '--env', 'QT_X11_NO_MITSHM=1',
-                '--volume', '/tmp/.X11-unix:/tmp/.X11-unix:rw',
-            ])
-        docker_command.append('--interactive')
-        if sys.stdin.isatty() and sys.stdout.isatty():
-            docker_command.append('--tty')
-
-        container_command = arguments.command or ['bash']
-        # container_entrypoint.sh already run "pip install -e."
-        #if arguments.mode == "training" and arguments.install_workspace_python:
-        # container_command = training_bootstrap(container_command)
-        docker_command.extend([image, *container_command])
-        print(f'Workspace: {ROOT}')
-        print(f'Datasets: {datasets_root} -> /workspace/datasets')
-        print(f'Mode: {arguments.mode}')
-        print(f'Image: {image}')
-        print(f'Container: {name}')
-        print(f'GPU: {"enabled" if use_gpu else "disabled"}')
-        print(f'X11 GUI: {"enabled" if gui_requested else "disabled"}')
-        print('Workspace Python: ' + ('entrypoint editable install' if
-              arguments.install_workspace_python else 'entrypoint/default'))
-        # Only replace an existing container once all mount and GPU checks pass.
-        remove_existing_container(name, arguments.replace)
-        subprocess.run(docker_command, check=True)
-    except subprocess.CalledProcessError as error:
-        raise SystemExit(error.returncode) from error
-    finally:
-        if x11_authorized:
-            disable_x11_for_root()
-
-
-if __name__ == '__main__':
-    main()
-```
-
-### `/home/yuki/imitation_ws/scripts/container_entrypoint.sh`
-```sh
-#!/usr/bin/env bash
-set -Eeuo pipefail
-
-WORKSPACE_ROOT="${IMITATION_WS_ROOT:-/workspace}"
-ROS_DISTRO="${ROS_DISTRO:-humble}"
-LEROBOT_ROOT="${LEROBOT_ROOT:-${WORKSPACE_ROOT}/external/lerobot}"
-CACHE_DIR="${WORKSPACE_ROOT}/.cache/entrypoint"
-INSTALL_WORKSPACE_PYTHON="${INSTALL_WORKSPACE_PYTHON:-1}"
-REQUIRE_ALL_WORKSPACE_PACKAGES="${REQUIRE_ALL_WORKSPACE_PACKAGES:-0}"
-
-log() { printf '[imitation-entrypoint] %s\n' "$*"; }
-warn() { printf '[imitation-entrypoint] WARNING: %s\n' "$*" >&2; }
-die() { printf '[imitation-entrypoint] ERROR: %s\n' "$*" >&2; exit 1; }
-
-prepend_path() {
-    local key="$1" value="$2" current="${!1:-}"
-    case ":${current}:" in *":${value}:"*) return 0 ;; esac
-    printf -v "$key" '%s%s%s' "$value" "${current:+:}" "$current"
-    export "$key"
-}
-
-source_setup() {
-    local file="$1" status=0
-    [[ -f "$file" ]] || return 0
-    log "Sourcing $file"
-    set +u
-    # shellcheck disable=SC1090
-    source "$file" || status=$?
-    set -u
-    (( status == 0 )) || die "Failed to source $file (status $status)"
-}
-
-configure_environment() {
-    prepend_path PATH "${WORKSPACE_ROOT}/install/lib/flow_pkg"
-    prepend_path PATH "${WORKSPACE_ROOT}/install/flow_pkg/lib/flow_pkg"
-    prepend_path PYTHONPATH "${WORKSPACE_ROOT}/src"
-    prepend_path PYTHONPATH "${LEROBOT_ROOT}/src"
-    prepend_path CMAKE_PREFIX_PATH /usr/local
-    for lib in /usr/local/lib /usr/local/lib64 /usr/local/lib/x86_64-linux-gnu /usr/lib; do
-        prepend_path LD_LIBRARY_PATH "$lib"
-    done
-    export HF_HOME="${HF_HOME:-${WORKSPACE_ROOT}/.cache/huggingface}"
-    export TORCH_HOME="${TORCH_HOME:-${WORKSPACE_ROOT}/.cache/torch}"
-    export MPLCONFIGDIR="${MPLCONFIGDIR:-${WORKSPACE_ROOT}/.cache/matplotlib}"
-    mkdir -p "$CACHE_DIR" "$HF_HOME" "$TORCH_HOME" "$MPLCONFIGDIR" \
-        "${WORKSPACE_ROOT}/datasets" "${WORKSPACE_ROOT}/outputs"
-}
-
-fingerprint() {
-    local root="$1" file
-    local -a files=()
-    while IFS= read -r -d '' file; do files+=("$file"); done < <(
-        find "$root" -maxdepth 2 -type f \
-            \( -name pyproject.toml -o -name setup.py -o -name setup.cfg \) \
-            -print0 | sort -z
-    )
-    (( ${#files[@]} )) || die "No package metadata in $root"
-    sha256sum "${files[@]}" | sha256sum | awk '{print $1}'
-}
-
-check_distribution() {
-    local distribution="$1" command="$2" module="$3"
-    DIST_NAME="$distribution" CMD_NAME="$command" MOD_NAME="$module" python3 - <<'PY'
-import importlib.util
-import os
-from importlib.metadata import PackageNotFoundError, distribution
-try:
-    dist = distribution(os.environ['DIST_NAME'])
-except PackageNotFoundError:
-    raise SystemExit(1)
-command = os.environ['CMD_NAME']
-if command and not any(e.group == 'console_scripts' and e.name == command for e in dist.entry_points):
-    raise SystemExit(1)
-module = os.environ['MOD_NAME']
-if module and importlib.util.find_spec(module) is None:
-    raise SystemExit(1)
-PY
-}
-
-install_editable_if_needed() {
-    local root="$1" name="$2" command="$3" module="$4" distribution="$5"
-    [[ -d "$root" ]] || return 0
-    if [[ ! -f "$root/setup.py" && ! -f "$root/pyproject.toml" ]]; then
-        warn "Skipping $name: no Python packaging metadata in $root"
-        return 0
-    fi
-    local current stamp previous
-    current="$(fingerprint "$root")"
-    stamp="${CACHE_DIR}/${name}.sha256"
-    previous="$(cat "$stamp" 2>/dev/null || true)"
-    if [[ "$current" == "$previous" ]] \
-        && check_distribution "$distribution" "$command" "$module" \
-        && { [[ -z "$command" ]] || command -v "$command" >/dev/null 2>&1; }; then
-        log "$name installation is current"
-        return 0
-    fi
-    log "Installing editable $name (--no-deps): $root"
-    # No dependency resolution: protects the pinned CUDA/ROS Python stack.
-    python3 -m pip install --no-cache-dir --no-deps --no-build-isolation --editable "$root"
-    check_distribution "$distribution" "$command" "$module" \
-        || die "$name entry point/module verification failed"
-    if [[ -n "$command" ]]; then
-        command -v "$command" >/dev/null 2>&1 \
-            || die "Executable $command not found after installing $name"
-    fi
-    printf '%s\n' "$current" > "$stamp"
-}
-
-install_workspace_packages() {
-    # Image already installs /opt/lerobot; avoid reinstalling the checkout on every start.
-    if ! python3 -c 'import lerobot' >/dev/null 2>&1 && [[ -d "$LEROBOT_ROOT" ]]; then
-        install_editable_if_needed "$LEROBOT_ROOT" lerobot '' lerobot lerobot
-    fi
-    local name command
-    for name in act_pkg touch_pkg diffusion_pkg flow_pkg; do
-        case "$name" in
-            act_pkg) command=act_runner ;;
-            touch_pkg) command=touch_runner ;;
-            diffusion_pkg) command=diffusion_runner ;;
-            flow_pkg) command=flow_runner ;;
-        esac
-        install_editable_if_needed "${WORKSPACE_ROOT}/src/${name}" \
-            "$name" "$command" "$name" "$name"
-    done
-}
-
-verify_environment() {
-    WORKSPACE_ROOT="$WORKSPACE_ROOT" REQUIRE_ALL_WORKSPACE_PACKAGES="$REQUIRE_ALL_WORKSPACE_PACKAGES" python3 - <<'PY'
-import importlib.util
-import os
-from pathlib import Path
-import setuptools
-import torch
-root = Path(os.environ['WORKSPACE_ROOT']) / 'src'
-required = ['torch', 'lerobot']
-for name in ('act_pkg', 'touch_pkg', 'diffusion_pkg', 'flow_pkg'):
-    if (root / name).is_dir() or os.environ['REQUIRE_ALL_WORKSPACE_PACKAGES'] == '1':
-        required.append(name)
-missing = [name for name in required if importlib.util.find_spec(name) is None]
-if missing:
-    raise SystemExit(f'Missing Python modules: {missing}')
-version = tuple(int(x) for x in setuptools.__version__.split('.')[:2])
-if not (71, 0) <= version < (80, 0):
-    raise SystemExit(f'Unexpected setuptools version: {setuptools.__version__}')
-print(f'[imitation-entrypoint] PyTorch: {torch.__version__}; setuptools: {setuptools.__version__}')
-PY
-    if [[ -f "/opt/ros/${ROS_DISTRO}/setup.bash" ]]; then
-        python3 -c 'import rclpy; from cv_bridge import CvBridge; import cairo' \
-            || die 'ROS Python imports failed'
-    fi
-}
-
-main() {
-    configure_environment
-    if [[ -d "${WORKSPACE_ROOT}/external/lerobot" ]]; then
-        touch "${WORKSPACE_ROOT}/external/lerobot/COLCON_IGNORE"
-    fi
-    if [[ -f "/opt/ros/${ROS_DISTRO}/setup.bash" ]]; then
-        source_setup "/opt/ros/${ROS_DISTRO}/setup.bash"
-        source_setup "${WORKSPACE_ROOT}/install/setup.bash"
-    fi
-    if [[ "$INSTALL_WORKSPACE_PYTHON" == 1 ]]; then
-        install_workspace_packages
-    else
-        log 'Skipping workspace editable installs (INSTALL_WORKSPACE_PYTHON=0)'
-    fi
-    verify_environment
-    (( $# )) || set -- bash
-    cd "$WORKSPACE_ROOT"
-    log "Starting: $*"
-    exec "$@"
-}
-main "$@"
-```
-
-### Docerfile for `mpc_pkg/mpc_pkg/safety/*` and MuJoCo
-```text
-FROM python:3.11-slim-bookworm
-ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 MUJOCO_GL=osmesa
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libgl1 libosmesa6 libegl1 libglfw3 libglew2.2 git ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir 'mujoco>=3.2,<4' 'numpy>=1.26,<3' 'scipy>=1.11,<2' \
-    'PyYAML>=6,<7' 'matplotlib>=3.8,<4' 'Pillow>=10,<12'
-WORKDIR /gello
-ENV PYTHONPATH=/gello
-CMD ["python", "-m", "offline_safety", "--config", "/gello/offline_safety/config/offline_safety.yaml"]
-```
 
 ### `mpc_pkg/mpc_pkg/robot/ur5e_fk.py`
 ```python
@@ -1180,4 +508,1063 @@ class URCustom:
         pose7[:3] = pose6[:3]
         pose7[3:] = q
         return pose7
+```
+
+### `mpc_pkg/mpc_pkg/safety/runtime_collision_checker.py`
+```python
+"""Low-overhead static collision query for UR5e + racket.
+
+Uses the existing offline CollisionChecker geometry model, but skips TCP pose
+serialization and returns only the safety-critical metrics. This is a *query*
+engine, not a certified real-time safety controller.
+"""
+from __future__ import annotations
+from dataclasses import dataclass
+from time import perf_counter_ns
+import numpy as np
+import mujoco
+from .collision import CollisionChecker
+
+@dataclass(frozen=True)
+class CollisionResult:
+    safe: bool
+    label: int
+    environment_clearance: float
+    self_distance: float
+    obstacle_distance: float
+    lower_clearance: float
+    upper_clearance: float
+    closest_self_pair: tuple[int,int]
+    closest_obstacle_pair: tuple[int,int]
+    elapsed_ns: int
+    fk_ns: int
+    environment_ns: int
+    self_ns: int
+    obstacle_ns: int
+
+class RuntimeCollisionChecker:
+    """One instance per thread. Robot/MjData are mutable and not thread-safe."""
+    def __init__(self, robot, cfg):
+        self.robot=robot
+        self.offline=CollisionChecker(robot,cfg)
+        self.model=robot.model
+        self.data=robot.data
+        self.margin=self.offline.margin
+        self.obstacle_margin=float(cfg.get('runtime_collision',{}).get('obstacle_margin_m',self.margin))
+        if not np.isfinite(self.obstacle_margin) or self.obstacle_margin<0:
+            raise ValueError('obstacle_margin_m must be finite and >=0')
+        # Only explicitly named obstacle geoms; never silently classify world geoms
+        # as obstacles (e.g. lights, ground plane, non-collision decorations).
+        names=cfg.get('runtime_collision',{}).get('obstacle_geom_names',[])
+        if not isinstance(names,list) or any(not isinstance(x,str) for x in names):
+            raise ValueError('obstacle_geom_names must be a list of strings')
+        self.obstacle_ids=[]
+        for name in names:
+            gid=mujoco.mj_name2id(self.model,mujoco.mjtObj.mjOBJ_GEOM,name)
+            if gid<0:raise ValueError(f'Obstacle geom not found: {name}')
+            if gid in self.offline.geomids:raise ValueError(f'Obstacle {name} is part of the robot collision set')
+            if int(self.model.geom_type[gid])==int(mujoco.mjtGeom.mjGEOM_PLANE):
+                raise ValueError('Use z_min/z_max for horizontal planes; explicit plane obstacle not supported')
+            self.obstacle_ids.append(gid)
+        self.obstacle_pairs=[(g,o) for g in self.offline.geomids for o in self.obstacle_ids]
+        self.fromto=np.zeros(6,dtype=np.float64)
+        self.cutoff=max(self.offline.cutoff,self.obstacle_margin+0.001)
+
+    def check(self,q,profile=False):
+        """Compute full static distances; label bits 1,2,4,8.
+
+        Obstacle bit 8 is additional to offline labels. An absent obstacle list
+        means no external obstacle is evaluated (only the two Z boundaries).
+        """
+        t0=perf_counter_ns()
+        self.robot.set_q(q)  # includes mj_forward
+        t1=perf_counter_ns()
+        lower_z=np.inf;upper_z=-np.inf
+        for gid in self.offline.geomids:
+            a,b=self.offline._z_extent(gid)
+            lower_z=min(lower_z,a);upper_z=max(upper_z,b)
+        lower=lower_z-self.offline.zmin
+        upper=self.offline.zmax-upper_z
+        env=min(lower,upper)
+        t2=perf_counter_ns()
+        self_distance=np.inf;self_pair=(-1,-1)
+        for a,b in self.offline.pairs:
+            d=self.offline._distance(a,b)
+            if d<self_distance:self_distance,self_pair=d,(a,b)
+        t3=perf_counter_ns()
+        obstacle_distance=np.inf;obstacle_pair=(-1,-1)
+        for a,b in self.obstacle_pairs:
+            d=float(mujoco.mj_geomDistance(self.model,self.data,a,b,self.cutoff,self.fromto))
+            if np.isnan(d):raise RuntimeError(f'NaN obstacle distance for {a},{b}')
+            if d<obstacle_distance:obstacle_distance,obstacle_pair=d,(a,b)
+        t4=perf_counter_ns()
+        label=(1 if lower<0 else 0)|(2 if upper<0 else 0)|\
+              (4 if self_distance<self.margin else 0)|\
+              (8 if obstacle_distance<self.obstacle_margin else 0)
+        return CollisionResult(label==0,label,env,self_distance,obstacle_distance,
+            lower,upper,self_pair,obstacle_pair,t4-t0,t1-t0,t2-t1,t3-t2,t4-t3)
+```
+
+### `mpc_pkg/mpc_pkg/safety/collision.py`
+```python
+"""UR5e static safety: geometry-to-horizontal-plane clearance and self-distance.
+
+For a horizontal plane, min/max world Z of a convex geom gives exact plane
+clearance. Mesh support is evaluated over compiled MuJoCo mesh vertices.
+"""
+from __future__ import annotations
+import numpy as np
+import mujoco
+
+class CollisionChecker:
+    def __init__(self, robot, cfg):
+        self.robot, self.model, self.data = robot, robot.model, robot.data
+        c, e = cfg['collision'], cfg['environment']
+        self.margin = float(c.get('minimum_separation_m', 0.01))
+        self.zmin, self.zmax = float(e['z_min']), float(e['z_max'])
+        self.cutoff = float(c.get('distance_cutoff_m', 10.0))
+        if not np.isfinite([self.margin,self.zmin,self.zmax,self.cutoff]).all():
+            raise ValueError('Safety parameters must be finite')
+        if self.margin < 0 or self.zmin >= self.zmax or self.cutoff <= self.margin:
+            raise ValueError('Require margin>=0, z_min<z_max, distance_cutoff>margin')
+        m = self.model
+        # Collision geoms only: avoid counting visual-only racket copies.
+        self.geomids = [i for i in range(m.ngeom)
+                        if int(m.geom_bodyid[i]) != 0 and
+                        (int(m.geom_contype[i]) != 0 or int(m.geom_conaffinity[i]) != 0)]
+        if not self.geomids:
+            raise ValueError('No collision geoms in model')
+        self.pairs = []
+        for index, a in enumerate(self.geomids):
+            ba = int(m.geom_bodyid[a])
+            for b in self.geomids[index+1:]:
+                bb = int(m.geom_bodyid[b])
+                if ba == bb or int(m.body_parentid[ba]) == bb or int(m.body_parentid[bb]) == ba:
+                    continue
+                # Explicit bitmask compatibility. Parent-child exclusions are intentional.
+                if not ((int(m.geom_contype[a]) & int(m.geom_conaffinity[b])) or
+                        (int(m.geom_contype[b]) & int(m.geom_conaffinity[a]))):
+                    continue
+                self.pairs.append((a,b))
+        self.fromto = np.zeros(6, dtype=np.float64)
+        self._mesh_vertices = {}
+        for gid in self.geomids:
+            if int(m.geom_type[gid]) == int(mujoco.mjtGeom.mjGEOM_MESH):
+                mid = int(m.geom_dataid[gid])
+                start = int(m.mesh_vertadr[mid]); count = int(m.mesh_vertnum[mid])
+                if count < 1: raise ValueError(f'Mesh geom {gid} has no vertices')
+                # Compiled mesh_vert coordinates are in the compiled mesh geom frame.
+                self._mesh_vertices[gid] = np.array(m.mesh_vert[start:start+count],copy=True)
+        self._supported = {
+            int(mujoco.mjtGeom.mjGEOM_SPHERE), int(mujoco.mjtGeom.mjGEOM_CAPSULE),
+            int(mujoco.mjtGeom.mjGEOM_CYLINDER), int(mujoco.mjtGeom.mjGEOM_BOX),
+            int(mujoco.mjtGeom.mjGEOM_ELLIPSOID), int(mujoco.mjtGeom.mjGEOM_MESH),
+        }
+        for gid in self.geomids:
+            if int(m.geom_type[gid]) not in self._supported:
+                raise NotImplementedError(f'Unsupported collision geom {gid}: {m.geom_type[gid]}')
+
+    def _z_extent(self, gid):
+        """Exact min/max world Z for the compiled convex geom representation."""
+        m,d = self.model,self.data
+        typ = int(m.geom_type[gid]); size = m.geom_size[gid]
+        z = float(d.geom_xpos[gid,2]); R = d.geom_xmat[gid].reshape(3,3)
+        row = R[2,:]
+        if typ == int(mujoco.mjtGeom.mjGEOM_SPHERE):
+            extent = float(size[0])
+        elif typ == int(mujoco.mjtGeom.mjGEOM_CAPSULE):
+            extent = float(size[0] + abs(row[2])*size[1])
+        elif typ == int(mujoco.mjtGeom.mjGEOM_CYLINDER):
+            extent = float(size[1]*abs(row[2]) + size[0]*np.hypot(row[0],row[1]))
+        elif typ == int(mujoco.mjtGeom.mjGEOM_BOX):
+            extent = float(np.dot(np.abs(row),size[:3]))
+        elif typ == int(mujoco.mjtGeom.mjGEOM_ELLIPSOID):
+            extent = float(np.linalg.norm(row*size[:3]))
+        elif typ == int(mujoco.mjtGeom.mjGEOM_MESH):
+            # No bounding sphere: project each compiled vertex onto world Z.
+            # For nonconvex meshes this is still exact for vertical extrema.
+            local_z = self._mesh_vertices[gid] @ row
+            return z + float(np.min(local_z)), z + float(np.max(local_z))
+        else:
+            raise NotImplementedError(f'Unsupported geom type: {typ}')
+        return z-extent, z+extent
+
+    def _distance(self, a, b):
+        d = float(mujoco.mj_geomDistance(self.model,self.data,int(a),int(b),
+                                         self.cutoff,self.fromto))
+        if np.isnan(d): raise RuntimeError(f'NaN geom distance for {a},{b}')
+        # MuJoCo versions may return a large sentinel for pairs outside cutoff.
+        # This is safely above the minimum separation threshold.
+        return d
+
+    def evaluate(self, q):
+        self.robot.set_q(q)
+        low,high = np.inf,-np.inf
+        for gid in self.geomids:
+            a,b = self._z_extent(gid)
+            low = min(low,a); high = max(high,b)
+        lower = low-self.zmin
+        upper = self.zmax-high
+        envdist = min(lower,upper)
+        dself,pair = np.inf,(-1,-1)
+        for a,b in self.pairs:
+            dist = self._distance(a,b)
+            if dist < dself:
+                dself,pair = dist,(a,b)
+        self_bad = dself < self.margin
+        label = (1 if lower<0 else 0) | (2 if upper<0 else 0) | (4 if self_bad else 0)
+        return {'safe': label==0, 'label':label,
+                'environment_clearance':envdist,
+                'lower_clearance':lower,'upper_clearance':upper,
+                'self_distance':dself,'pair':pair,
+                'tcp':self.robot.pose(),
+                'tip':self.data.site_xpos[self.robot.tip].copy(),
+                'bottom':self.data.site_xpos[self.robot.bottom].copy()}
+```
+
+### `mpc_pkg/mpc_pkg/safety/model.py`
+```python
+"""Load the pre-augmented UR5e MJCF and expose FK and joint bounds.
+
+The racket is defined exactly once in ur5e_with_racket.xml. This module never
+modifies the MJCF or adds collision geoms. All positions are in meters.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional, Sequence
+
+import mujoco
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+JOINTS = (
+    "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
+    "wrist_1_joint", "wrist_2_joint", "wrist_3_joint",
+)
+EXPECTED_SITES = {
+    "racket_attachment": np.array([0.0, 0.0, 0.0]),
+    "racket_tip": np.array([0.0, 0.215, 0.050]),
+    "racket_bottom": np.array([0.0, -0.045, 0.050]),
+}
+
+
+def build_model(xml_path: str | Path, stl_path: Optional[str | Path] = None,
+                use_stl: bool = False) -> mujoco.MjModel:
+    """Load a complete MJCF with a racket already attached to the TCP.
+
+    `use_stl` does not dynamically inject an STL. If enabled, the XML must
+    already contain a visual mesh geom named `racket_stl_visual`.
+    """
+    path = Path(xml_path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"UR5e racket MJCF not found: {path}")
+    if use_stl and stl_path is not None and not Path(stl_path).expanduser().is_file():
+        raise FileNotFoundError(f"Racket STL not found: {stl_path}")
+    model = mujoco.MjModel.from_xml_path(str(path))
+    required_bodies = ("wrist_3_link", "racket")
+    required_sites = ("attachment_site", *EXPECTED_SITES)
+    for name in required_bodies:
+        if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name) < 0:
+            raise ValueError(f"MJCF is missing body '{name}'")
+    for name in required_sites:
+        if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, name) < 0:
+            raise ValueError(f"MJCF is missing site '{name}'")
+    if use_stl and mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM,
+                                     "racket_stl_visual") < 0:
+        raise ValueError("use_stl_visual=true, but racket_stl_visual is not enabled in MJCF")
+    return model
+
+
+class Robot:
+    """Six-joint UR5e with fixed racket geometry defined in its MJCF."""
+
+    def __init__(self, cfg: dict):
+        settings = cfg["robot"]
+        self.model = build_model(
+            settings["xml_path"],
+            settings.get("stl_path"),
+            bool(settings.get("use_stl_visual", False)),
+        )
+        self.data = mujoco.MjData(self.model)
+        self.joints = tuple(settings.get("joint_names", JOINTS))
+        if len(self.joints) != 6 or len(set(self.joints)) != 6:
+            raise ValueError("joint_names must contain six distinct UR5e joints")
+        self.jids = []
+        for name in self.joints:
+            jid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, name)
+            if jid < 0:
+                raise ValueError(f"Joint '{name}' is missing from MJCF")
+            if self.model.jnt_type[jid] != mujoco.mjtJoint.mjJNT_HINGE:
+                raise ValueError(f"Joint '{name}' must be a hinge")
+            self.jids.append(jid)
+        self.qadr = np.asarray([self.model.jnt_qposadr[i] for i in self.jids], dtype=int)
+        self.dadr = np.asarray([self.model.jnt_dofadr[i] for i in self.jids], dtype=int)
+
+        fallback = np.asarray(settings.get("unlimited_joint_bounds", [-2*np.pi, 2*np.pi]), dtype=float)
+        if fallback.shape != (2,) or not np.isfinite(fallback).all() or fallback[0] >= fallback[1]:
+            raise ValueError("unlimited_joint_bounds must be a finite increasing pair")
+        bounds = np.tile(fallback, (6, 1))
+        for k, jid in enumerate(self.jids):
+            if self.model.jnt_limited[jid]:
+                bounds[k] = self.model.jnt_range[jid]
+        self.lower, self.upper = bounds[:, 0].copy(), bounds[:, 1].copy()
+        if np.any(self.lower >= self.upper):
+            raise ValueError("Invalid UR5e joint limits")
+
+        self.tcp = self.model.site("attachment_site").id
+        self.attachment = self.model.site("racket_attachment").id
+        self.tip = self.model.site("racket_tip").id
+        self.bottom = self.model.site("racket_bottom").id
+        self.racket_body = self.model.body("racket").id
+        self.set_q(np.clip(np.zeros(6), self.lower, self.upper))
+        self.validate_attachment()
+
+    def set_q(self, q: Sequence[float]) -> None:
+        q = np.asarray(q, dtype=float)
+        if q.shape != (6,) or not np.isfinite(q).all():
+            raise ValueError("q must be a finite six-element vector")
+        if np.any(q < self.lower - 1e-8) or np.any(q > self.upper + 1e-8):
+            raise ValueError("Joint configuration exceeds the configured limits")
+        self.data.qpos[self.qadr] = q
+        self.data.qvel[:] = 0.0
+        mujoco.mj_forward(self.model, self.data)
+
+    def pose(self, site: Optional[int] = None) -> np.ndarray:
+        """World pose [x,y,z,rotation-vector XYZ] of a site."""
+        sid = self.tcp if site is None else int(site)
+        rotation = Rotation.from_matrix(self.data.site_xmat[sid].reshape(3, 3))
+        return np.r_[self.data.site_xpos[sid].copy(), rotation.as_rotvec()]
+
+    def transform(self, site: int) -> np.ndarray:
+        """4x4 homogeneous world-from-site transformation."""
+        sid = int(site)
+        matrix = np.eye(4)
+        matrix[:3, :3] = self.data.site_xmat[sid].reshape(3, 3)
+        matrix[:3, 3] = self.data.site_xpos[sid]
+        return matrix
+
+    def validate_attachment(self, atol: float = 1e-6) -> None:
+        """Verify all three reference sites against the actual TCP frame."""
+        world_tcp = self.transform(self.tcp)
+        inv_tcp = np.linalg.inv(world_tcp)
+        for name, expected in EXPECTED_SITES.items():
+            sid = self.model.site(name).id
+            tcp_to_site = inv_tcp @ self.transform(sid)
+            if not np.allclose(tcp_to_site[:3, 3], expected, atol=atol, rtol=0):
+                raise ValueError(
+                    f"{name} TCP translation mismatch: got {tcp_to_site[:3, 3]}, "
+                    f"expected {expected}"
+                )
+            if not np.allclose(tcp_to_site[:3, :3], np.eye(3), atol=atol, rtol=0):
+                raise ValueError(f"{name} orientation differs from TCP orientation")
+```
+### `mpc_pkg/mpc_pkg/safety/benchmark_runtime.py`
+```python
+"""Reproducible offline latency benchmark of the runtime query path."""
+from __future__ import annotations
+import argparse,csv,json,platform
+from pathlib import Path
+from time import perf_counter_ns
+import numpy as np
+import yaml
+from scipy.stats import qmc
+from .model import Robot
+from .runtime_collision import RuntimeCollisionChecker
+
+
+def stats_ms(values):
+    a=np.asarray(values,dtype=np.float64)/1e6
+    if not len(a):raise ValueError('No timing samples')
+    return {'p1_ms':float(np.percentile(a,1)),
+            'mean_ms':float(np.mean(a)),
+            'median_ms':float(np.median(a)),
+            'q3_ms':float(np.percentile(a,75)),
+            'p99_ms':float(np.percentile(a,99)),
+            'max_ms':float(np.max(a)),
+            'min_ms':float(np.min(a))}
+
+def run_benchmark(cfg,output,source=None,n=2048,warmup=100,seed=42,repeat=1):
+    if n<1 or warmup<0 or repeat<1:raise ValueError('Invalid benchmark sizes')
+    robot=Robot(cfg)
+    checker=RuntimeCollisionChecker(robot,cfg)
+    if source:
+        with np.load(source,allow_pickle=False) as f:qs=np.asarray(f['q'],dtype=float)
+        if qs.ndim!=2 or qs.shape[1]!=6 or not len(qs):raise ValueError('NPZ q must be (N,6)')
+        if not np.isfinite(qs).all():raise ValueError('Nonfinite q')
+        qs=qs[np.arange(n)%len(qs)]
+        sample_source=str(source)
+    else:
+        sampler=qmc.Sobol(d=6,scramble=True,seed=seed)
+        qs=qmc.scale(sampler.random(n),robot.lower,robot.upper)
+        sample_source='scrambled_sobol'
+    # Warm-up uses same distribution and does not enter reported timings.
+    for i in range(warmup):checker.check(qs[i%len(qs)])
+    records=[]
+    for r in range(repeat):
+        for i,q in enumerate(qs):
+            result=checker.check(q)
+            records.append({'repeat':r,'sample':i,'label':result.label,
+                'safe':int(result.safe),'elapsed_ns':result.elapsed_ns,
+                'fk_ns':result.fk_ns,'environment_ns':result.environment_ns,
+                'self_ns':result.self_ns,'obstacle_ns':result.obstacle_ns,
+                'environment_clearance_m':result.environment_clearance,
+                'self_distance_m':result.self_distance,
+                'obstacle_distance_m':result.obstacle_distance})
+    out=Path(output);out.mkdir(parents=True,exist_ok=True)
+    with (out/'runtime_latency_samples.csv').open('w',newline='') as f:
+        writer=csv.DictWriter(f,fieldnames=list(records[0]))
+        writer.writeheader();writer.writerows(records)
+    summary={
+        'n_queries':len(records),'warmup_queries':warmup,'repeat':repeat,
+        'sample_source':sample_source,'seed':seed,
+        'robot_collision_geoms':len(checker.offline.geomids),
+        'self_pairs':len(checker.offline.pairs),
+        'obstacle_pairs':len(checker.obstacle_pairs),
+        'safe_queries':sum(x['safe'] for x in records),
+        'dangerous_queries':sum(not x['safe'] for x in records),
+        'timings':{name:stats_ms([x[name] for x in records]) for name in
+                   ('elapsed_ns','fk_ns','environment_ns','self_ns','obstacle_ns')},
+        'system':{'platform':platform.platform(),'python':platform.python_version()},
+        'interpretation':'Python sequential static-query latency, not hard real-time worst-case execution time.'}
+    (out/'runtime_latency_summary.json').write_text(json.dumps(summary,indent=2))
+    return summary
+
+def main():
+    p=argparse.ArgumentParser(description='Benchmark UR5e runtime collision queries')
+    p.add_argument('--config',required=True)
+    p.add_argument('--output',default='/gello/outputs/offline_safety/runtime_benchmark')
+    p.add_argument('--npz',default=None)
+    p.add_argument('--samples',type=int,default=2048)
+    p.add_argument('--warmup',type=int,default=100)
+    p.add_argument('--repeat',type=int,default=1)
+    p.add_argument('--seed',type=int,default=42)
+    a=p.parse_args()
+    with open(a.config) as f:cfg=yaml.safe_load(f)
+    summary=run_benchmark(cfg,a.output,a.npz,a.samples,a.warmup,a.seed,a.repeat)
+    print(json.dumps(summary,indent=2))
+if __name__=='__main__':main()
+```
+
+### `mpc_pkg/mpc_pkg/package.xml`
+```xml
+<?xml version="1.0"?>
+<package format="3">
+  <name>mpc_pkg</name>
+  <version>0.1.0</version>
+  <description>Conditional flow-matching policy for UR5e</description>
+  <maintainer email="maintainer@example.com">Workspace maintainer</maintainer>
+  <license>BSD-3-Clause</license>
+  <buildtool_depend>ament_python</buildtool_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>act_pkg</exec_depend>
+  <exec_depend>touch_pkg</exec_depend>
+  <exec_depend>diffusion_pkg</exec_depend>
+  <exec_depend>flow_pkg</exec_depend>
+  <exec_depend>cam_pkg</exec_depend>
+  <export><build_type>ament_python</build_type></export>
+</package>
+```
+
+### `mpc_pkg/mpc_pkg/pyproject.toml`
+```text
+[build-system]
+requires = [
+    "setuptools>=71,<80",
+    "wheel",
+]
+build-backend = "setuptools.build_meta"
+```
+
+### `mpc_pkg/mpc_pkg/setup.cfg`
+```config
+[develop]
+script_dir=$base/lib/mpc_pkg
+
+[install]
+install_scripts=$base/lib/mpc_pkg
+```
+
+### `mpc_pkg/mpc_pkg/setup.py`
+```python
+"""ROS 2 package setup for the MPC-based safe controller including Image-based Visual Servo."""
+
+from pathlib import Path
+
+from setuptools import find_packages, setup
+
+
+PACKAGE_NAME = "mpc_pkg"
+PACKAGE_VERSION = "0.1.0"
+
+PACKAGE_ROOT = Path(__file__).resolve().parent
+
+
+def collect_config_files():
+    """Collect all YAML configuration files."""
+
+    config_dir = PACKAGE_ROOT / "config"
+
+    if not config_dir.is_dir():
+        return []
+
+    return sorted(
+        str(path.relative_to(PACKAGE_ROOT))
+        for path in config_dir.glob("*.yaml")
+        if path.is_file()
+    )
+
+
+setup(
+    name=PACKAGE_NAME,
+    version=PACKAGE_VERSION,
+
+    packages=find_packages(
+        exclude=[
+            "test",
+            "test.*",
+            "tests",
+            "tests.*",
+        ]
+    ),
+
+    data_files=[
+        (
+            "share/ament_index/resource_index/packages",
+            [f"resource/{PACKAGE_NAME}"],
+        ),
+        (
+            f"share/{PACKAGE_NAME}",
+            ["package.xml"],
+        ),
+        (
+            f"share/{PACKAGE_NAME}/config",
+            collect_config_files(),
+        ),
+    ],
+
+    install_requires=[
+        "setuptools",
+    ],
+
+    zip_safe=False,
+
+    maintainer="yuki",
+    maintainer_email="kawawaki-yuki628@g.ecc.u-tokyo.ac.jp",
+
+    description=(
+        "Unified MPC Controller"
+        "for UR5e robotic batting"
+    ),
+
+    license="Apache-2.0",
+
+    tests_require=[
+        "pytest",
+    ],
+
+    entry_points={
+        "console_scripts": [
+            #"flow_runner = mpc_pkg.runner:main",
+            #"flow_infer = mpc_pkg.inference_node:main",
+        ],
+    },
+)
+```
+### `mpc_pkg/mpc_pkg/safety/render_examples.py` : Reference for rendering simulated cases.
+
+```python
+#!/usr/bin/env python3
+"""Headless full-body UR5e + racket snapshots, including all sampled classes.
+
+The free camera is fitted to the world-space bounding spheres of *visible*
+robot geometries for every configuration. No racket-only close-up is generated.
+"""
+from __future__ import annotations
+import os
+os.environ.setdefault('MUJOCO_GL', 'osmesa')
+import argparse
+import json
+import math
+from pathlib import Path
+import mujoco
+import numpy as np
+from PIL import Image, ImageDraw
+
+JOINTS = ('shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint',
+          'wrist_1_joint', 'wrist_2_joint', 'wrist_3_joint')
+INITIAL = np.array([0., 0., 0., 4.712, -4.722, -1.571])
+
+
+def get_site_id(model, name):
+    sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, name)
+    if sid < 0:
+        raise ValueError(f'Missing site: {name}')
+    return sid
+
+
+def validate_attachment(model, data):
+    tcp = get_site_id(model, 'attachment_site')
+    origin = data.site_xpos[tcp]
+    rotation = data.site_xmat[tcp].reshape(3, 3)
+    expected = {
+        'racket_attachment': (0., 0., 0.),
+        'racket_tip': (0., .215, .05),
+        'racket_bottom': (0., -.045, .05),
+    }
+    for name, offset in expected.items():
+        sid = get_site_id(model, name)
+        actual = rotation.T @ (data.site_xpos[sid] - origin)
+        if not np.allclose(actual, offset, atol=1e-6, rtol=0):
+            raise RuntimeError(f'Invalid TCP-to-{name} offset: {actual} vs {offset}')
+
+
+def visible_geom_ids(model, show_collision):
+    groups = (2, 3) if show_collision else (2,)
+    ids = np.flatnonzero(np.isin(model.geom_group, groups))
+    if not len(ids):
+        raise RuntimeError('No visible robot geoms found in groups 2/3')
+    # Require both racket and UR5e geometry to be present.
+    racket = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'racket')
+    if racket < 0 or not np.any(model.geom_bodyid[ids] == racket):
+        raise RuntimeError('Racket has no visible geometry in the selected groups')
+    if not np.any((model.geom_bodyid[ids] != racket) & (model.geom_bodyid[ids] != 0)):
+        raise RuntimeError('UR5e visual geometry is missing')
+    return ids
+
+
+def fitted_camera(model, data, geom_ids, width, height, azimuth, elevation, padding):
+    """Fit bounding spheres inside a conservative 40-degree vertical FOV.
+
+    The distance formula bounds the complete model by a sphere and accommodates
+    narrow images; this avoids cropping in extreme joint configurations.
+    """
+    centers = data.geom_xpos[geom_ids]
+    radii = np.maximum(model.geom_rbound[geom_ids], 0.)
+    if not np.isfinite(centers).all() or not np.isfinite(radii).all():
+        raise RuntimeError('Invalid world geometry bounds')
+    low = np.min(centers - radii[:, None], axis=0)
+    high = np.max(centers + radii[:, None], axis=0)
+    center = (low + high) / 2.
+    radius = float(np.max(np.linalg.norm(centers - center, axis=1) + radii))
+    radius = max(radius, .05)
+    vfov = math.radians(40.)
+    hfov = 2 * math.atan((width / height) * math.tan(vfov / 2))
+    half_fov = min(vfov, hfov) / 2
+    distance = max(1.0, padding * radius / math.sin(half_fov))
+    camera = mujoco.MjvCamera()
+    camera.type = mujoco.mjtCamera.mjCAMERA_FREE
+    camera.lookat[:] = center
+    camera.distance = distance
+    camera.azimuth = azimuth
+    camera.elevation = elevation
+    return camera
+
+
+def render_pose(model, data, renderer, q, qpos_indices, geom_ids, path, title,
+                width, height, azimuth, elevation, padding, show_collision):
+    q = np.asarray(q, dtype=float)
+    if q.shape != (6,) or not np.isfinite(q).all():
+        raise ValueError('Expected six finite joint angles')
+    data.qpos[qpos_indices] = q
+    data.qvel[:] = 0
+    mujoco.mj_forward(model, data)
+    camera = fitted_camera(model, data, geom_ids, width, height,
+                           azimuth, elevation, padding)
+    options = mujoco.MjvOption()
+    options.geomgroup[:] = 0
+    options.geomgroup[2] = 1
+    if show_collision:
+        options.geomgroup[3] = 1
+    renderer.update_scene(data, camera=camera, scene_option=options)
+    image = Image.fromarray(renderer.render()).convert('RGB')
+    canvas = Image.new('RGB', (image.width, image.height + 58), 'white')
+    canvas.paste(image, (0, 58))
+    pen = ImageDraw.Draw(canvas)
+    color = '#a32626' if title.startswith('DANGEROUS') else '#147345' if title.startswith('SAFE') else '#222222'
+    pen.text((12, 7), title, fill=color)
+    pen.text((12, 31), 'q [rad]: ' + ', '.join(f'{x:.3f}' for x in q), fill='#222222')
+    canvas.save(path)
+    print('Saved', path)
+
+
+def main():
+    p = argparse.ArgumentParser(description='Render complete UR5e and green racket')
+    p.add_argument('--xml', required=True)
+    p.add_argument('--npz', default=None)
+    p.add_argument('--out', default='/gello/outputs/offline_safety/rendered_examples')
+    p.add_argument('--per-class', type=int, default=3)
+    p.add_argument('--width', type=int, default=1000)
+    p.add_argument('--height', type=int, default=750)
+    p.add_argument('--azimuth', type=float, default=140.)
+    p.add_argument('--elevation', type=float, default=-20.)
+    p.add_argument('--padding', type=float, default=1.35)
+    p.add_argument('--show-collision', action='store_true')
+    args = p.parse_args()
+    if args.per_class < 1 or min(args.width, args.height) < 1:
+        p.error('per-class, width and height must be positive')
+    if not np.isfinite([args.azimuth, args.elevation, args.padding]).all() or args.padding < 1.0:
+        p.error('camera angles must be finite and padding >= 1')
+    out = Path(args.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    model = mujoco.MjModel.from_xml_path(str(Path(args.xml).expanduser().resolve()))
+    if args.width > model.vis.global_.offwidth or args.height > model.vis.global_.offheight:
+        p.error('Image dimensions exceed MJCF offscreen framebuffer')
+    data = mujoco.MjData(model)
+    indices = np.array([model.jnt_qposadr[model.joint(n).id] for n in JOINTS])
+    data.qpos[indices] = INITIAL
+    mujoco.mj_forward(model, data)
+    validate_attachment(model, data)
+    geoms = visible_geom_ids(model, args.show_collision)
+    manifest = []
+    def save(renderer, q, filename, title):
+        render_pose(model, data, renderer, q, indices, geoms, out / filename, title,
+                    args.width, args.height, args.azimuth, args.elevation,
+                    args.padding, args.show_collision)
+    with mujoco.Renderer(model, width=args.width, height=args.height) as renderer:
+        save(renderer, INITIAL, 'initial_ur5e_racket.png', 'INITIAL UR5e + RACKET')
+        if args.npz:
+            with np.load(args.npz, allow_pickle=False) as samples:
+                q = np.asarray(samples['q'], dtype=float)
+                safe = np.asarray(samples['safe'], dtype=bool)
+                if q.ndim != 2 or q.shape[1] != 6 or safe.shape != (len(q),):
+                    raise ValueError('NPZ q must be (N,6), safe must be (N,)')
+                labels = samples['label'] if 'label' in samples.files else None
+                for flag, category in ((True, 'SAFE'), (False, 'DANGEROUS')):
+                    candidates = np.flatnonzero(safe == flag)
+                    if not len(candidates):
+                        print('No examples in class', category)
+                        continue
+                    chosen = candidates[np.linspace(0, len(candidates)-1,
+                                         min(args.per_class, len(candidates)), dtype=int)]
+                    for number, idx in enumerate(chosen, 1):
+                        filename = f'{category.lower()}_{number:02d}.png'
+                        save(renderer, q[idx], filename, f'{category} | sample {idx}')
+                        manifest.append({'category': category, 'sample_index': int(idx),
+                                         'q_rad': q[idx].tolist(), 'image': filename,
+                                         'label_bits': int(labels[idx]) if labels is not None else None})
+    (out / 'manifest.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')
+
+if __name__ == '__main__':
+    main()
+```
+
+### Exampl for `mpc_ss_ex.py`
+
+```Python
+import casadi as csd
+import matplotlib.pyplot as plt
+import numpy as np
+import timeit
+from matplotlib import animation
+
+# Model parameters
+sampling_time   = 0.1                  # Sampling time [s]
+n_steps         = 50                   # Prediction horizon steps [-]
+time_initial    = 0                    # Simulation start time [s]
+time_span       = 7.5                  # Simulation end time [s]
+map_limits      = (-3.0, 3.0)          # Map extents in the X direction
+state_initial   = [0.0, 0.0, 0.0]      # AGV initial state
+state_reference = [2.0, -1.0, np.pi/4] # AGV final state
+v_max           = 0.5                  # Minimum longitudinal speed [m/s]
+v_min           = -0.5                 # Maximum longitudinal speed [m/s]
+omega_min       = -np.pi/3             # Minimum angular speed [m/s]
+omega_max       = np.pi/3              # Maximum angular speed [m/s]
+solver_linear   = 'ma27'               # IPOPT linear solver (mumps, ma27)
+
+# Define the states
+x = csd.SX.sym('x')
+y = csd.SX.sym('y')
+theta = csd.SX.sym('theta')
+states = csd.vertcat(x, y, theta)
+n_states = states.shape[0]
+
+# Define the controls
+v = csd.SX.sym('v')
+omega = csd.SX.sym('omega')
+controls = csd.vertcat(v, omega)
+n_controls = controls.shape[0]
+
+# Define the RHS of the motion model equation.
+rhs = csd.vertcat(v * csd.cos(theta), v * csd.sin(theta), omega)
+
+# Define a function for the robot kinematics.
+# The function receives the state of the robot and the controls and
+# returns the RHS of the model equation.
+f = csd.Function('f', [states, controls], [rhs])
+
+############################################
+# Optimal control problem (OCP) definition #
+############################################
+
+# Define the decision variables (controls).
+# There are as many control actions as prediction steps.
+U = csd.SX.sym('U', n_controls, n_steps)
+
+# Define the problem parameters.
+# These include the initial state and the reference state of the robot.
+P = csd.SX.sym('P', 2 * n_states)
+
+# Define the states over the optimisation problem.
+# The size is n_states x (1 + n_steps) as it stores all states for the initial
+# state of the robot and all prediction steps.
+X = csd.SX.sym('X', n_states, (1 + n_steps))
+
+# Initialise the prediction states with the initial state of the robot.
+X[:, 0] = P[0:3]
+
+# Perform integration using Euler method.
+for k in range(0, n_steps):
+    current_state = X[:, k]
+    current_control = U[:, k]
+    f_linearised = f(current_state, current_control)
+    X[:,k + 1] = current_state + (sampling_time * f_linearised)
+
+Q = np.zeros((3, 3)) # Reference state weights
+Q[0, 0] = 5.0
+Q[1, 1] = 5.0
+Q[2, 2] = 0.5
+
+R = np.zeros((2, 2)) # Control weights
+R[0, 0] = 0.5
+R[1, 1] = 0.05
+
+# Sum up all the contributions to the objective function.
+phi = 0
+for k in range(0, n_steps):
+    current_state = X[:,k]
+    current_control = U[:,k]
+    phi += (
+        (current_state - P[3:6]).T @ Q @ (current_state - P[3:6]) +
+        current_control.T @ R @ current_control
+    )
+
+# Add state constraints.
+g = [] 
+for k in range(0, n_steps + 1):
+    g = csd.vertcat(g, X[0,k]) # Constraint for the X position
+    g = csd.vertcat(g, X[1,k]) # Constraint for the Y position
+
+# Define a nonlinear programming problem (NLP).
+variables = csd.reshape(U, 2 * n_steps, 1)
+nlp = {'f': phi, 'x': variables, 'g': g, 'p': P}
+opts = {
+    'ipopt.print_level': 0,
+    'ipopt.sb': 'yes',
+    'print_time': 0,
+    'ipopt.tol': 1e-3,
+    'ipopt.max_iter': 20,
+    'ipopt.linear_solver': solver_linear
+}
+
+solver = csd.nlpsol('solver', 'ipopt', nlp, opts)
+
+lbx = np.zeros(2*n_steps)
+ubx = np.zeros(2*n_steps)
+lbx[0::2] = v_min
+ubx[0::2] = v_max
+lbx[1::2] = omega_min
+ubx[1::2] = omega_max
+
+args = {
+    'lbg': map_limits[0],
+    'ubg': map_limits[1],
+    'lbx': lbx,
+    'ubx': ubx
+}
+
+###################
+# Simulation loop #
+###################
+
+time_solver_start = timeit.default_timer()
+
+x0 = csd.vertcat(state_initial)   # Initial state
+xs = csd.vertcat(state_reference) # Reference state
+
+# Initialise history of the states.
+states_simulated = np.zeros((x0.shape[0], int(time_span / sampling_time) + 1))
+states_simulated[:, :0] = x0[:, 0]
+
+t = np.zeros(int(time_span / sampling_time))
+t[0] = time_initial
+u0 = np.zeros((n_steps, 2))
+
+i = 0
+u_cl = np.zeros((1, 2))
+
+while (csd.norm_2(x0 - xs) > 1e-2 and i < time_span / sampling_time):
+    # Set the values of the parameters vector.
+    args['p'] = csd.vertcat(x0, xs)
+
+    # Initial value of the optimisation.
+    args['x0'] = csd.reshape(u0.T, 2 * n_steps, 1)
+
+    sol = solver(
+        x0=args['x0'],
+        lbx=args['lbx'],
+        ubx=args['ubx'],
+        lbg=args['lbg'],
+        ubg=args['ubg'],
+        p=args['p']
+    )
+
+    u = csd.reshape((sol['x']).T, 2, n_steps).T
+
+    # Save first control action
+    if i == 0:
+        u_cl[0] = u[0, :]
+    else:
+        u_cl = csd.vertcat(u_cl, u[0,:])
+
+    # Set the initial state and control.
+    state = x0
+    control = u[0,:].T
+
+    # Compute the function for the given state and control.
+    f_value = f(state, control)
+
+    # Advance the state using an Euler integration step.
+    state = state + (sampling_time * f_value)
+
+    # Advance time.
+    x0 = state.full()
+    u0 = csd.vertcat(u[1::u.shape[1]], u[u.shape[0]:])
+
+    # Store the current time and state.
+    t[i] = time_initial
+    states_simulated[:, i:i+1] = x0
+
+    # Advance time and i counter.
+    time_initial += 1
+    i += 1
+
+time_solver_end = timeit.default_timer()
+elapsed_time = time_solver_end - time_solver_start
+
+print(f'''
+MPC with linear solver {solver_linear.upper()} took {(elapsed_time):0.2f} s
+for {time_span} s of simulation
+''')
+
+################
+# Plot results #
+################
+
+plt.style.use('bmh')
+
+# Robot controls plot.
+figure, axes = plt.subplots(2, 1,
+    figsize=(8.0, 6.0)
+)
+axes[0].plot(t, u_cl[:, 0])
+axes[0].set_xlim((0, None))
+axes[0].set_xlabel('Time (s)')
+axes[0].set_ylabel('Speed (m/s)')
+axes[1].plot(t, u_cl[:, 1])
+axes[1].set_xlim((0, None))
+axes[1].set_xlabel('Time (s)')
+axes[1].set_ylabel('Yaw rate (rad/s)')
+figure.tight_layout()
+figure.align_ylabels()
+figure.savefig('assets/img/dd-controls.png')
+
+# Robot states plot.
+figure, axes = plt.subplots(3, 1,
+    figsize=(8.0, 6.0)
+)
+axes[0].plot(t, states_simulated[0, :-1])
+axes[0].set_xlim((t[0], t[-1]))
+axes[0].set_xlabel('Time (s)')
+axes[0].set_ylabel('X coordinate (m)')
+axes[1].plot(t, states_simulated[1, :-1])
+axes[1].set_xlim((t[0], t[-1]))
+axes[1].set_xlabel('Time (s)')
+axes[1].set_ylabel('Y coordinate (m)')
+axes[2].plot(t, states_simulated[2, :-1])
+axes[2].set_xlim((t[0], t[-1]))
+axes[2].set_xlabel('Time (s)')
+axes[2].set_ylabel('Yaw (rad)')
+figure.tight_layout()
+figure.align_ylabels()
+figure.savefig('assets/img/dd-states.png')
+
+########################
+# Trajectory animation #
+########################
+
+figure, axes = plt.subplots(1, 1,
+    figsize=(8.0, 8.0)
+)
+figure.tight_layout()
+axes.set_xlim(map_limits[0], map_limits[1])
+axes.set_ylim(map_limits[0], map_limits[1])
+axes.set_aspect('equal', 'box')
+axes.set_xlabel('X coordinate (m)')
+axes.set_ylabel('Y coordinate (m)')
+line, = axes.plot([], [])
+patch_robot_envelope = plt.Circle((0.0,0.0), 0.45)
+patch_robot_orientation = plt.Circle((0.1,0.0), 0.1,
+    color=(1.0, 1.0, 0.0)
+)
+
+# Add an arrow for the reference state.
+axes.add_patch(
+    plt.Arrow(
+        state_reference[0],
+        state_reference[1],
+        0.5 * csd.cos(state_reference[2]),
+        0.5 * csd.sin(state_reference[2]),
+        width=0.25,
+        color=[1.0, 0.0, 0.0],
+        zorder=100
+    )
+)
+
+def initialise_animation():
+
+    axes.add_patch(patch_robot_envelope)
+    axes.add_patch(patch_robot_orientation)
+    line.set_data([], [])
+    
+    return []
+
+def animate_envelope(i):
+
+    x = states_simulated[0,:i]
+    y = states_simulated[1,:i]
+    line.set_data(x, y)
+    patch_robot_envelope.center = (states_simulated[0,i], states_simulated[1,i])
+    
+    return patch_robot_envelope, 
+
+def animate_orientation(i):
+
+    patch_robot_orientation.center = (
+        states_simulated[0,i] + 0.25 * csd.cos(states_simulated[2,i]),
+        states_simulated[1,i] + 0.25 * csd.sin(states_simulated[2,i])
+    )
+
+    return patch_robot_orientation,
+
+def animate_robot(i):
+
+    animate_envelope(i)
+    animate_orientation(i)
+
+    return []
+
+animation_function = animation.FuncAnimation(figure, animate_robot,
+    init_func=initialise_animation,
+    frames=len(states_simulated[0,:]),
+    interval=100,
+    blit=True
+)
+
+animation_function.save('assets/img/dd-trajectory.gif',
+    writer='imagemagick',
+    fps=5
+)
 ```

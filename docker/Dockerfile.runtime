@@ -208,15 +208,15 @@ ENV MUJOCO_GL=osmesa \
     ACADOS_SOURCE_DIR=/opt/acados \
     LD_LIBRARY_PATH=/opt/acados/lib:${LD_LIBRARY_PATH}
 RUN set -eux; \
-    python3 -m pip install --no-cache-dir \
-        "absl-py>=1.0" \
-        "etils[epath]>=1.5.0" \
-        "glfw>=2.5.5" \
-        "PyOpenGL>=3.1.4"; \
+    python3 -m pip install --no-cache-dir --no-deps \
+        "absl-py>=1.0" "etils>=1.5.0" "glfw>=2.5.5" "PyOpenGL>=3.1.4"; \
     python3 -m pip install --no-cache-dir --no-deps \
         "mujoco==${MUJOCO_VERSION}" "casadi==${CASADI_VERSION}"; \
-    python3 -m pip check; \
-    python3 - <<'PY_CHECK_MPC'
+    python3 -m pip check
+
+# A successful pip check prints 'No broken requirements found.' to stdout.
+# Do not interpret that success message as a missing dependency.
+RUN python3 - <<'PY_CHECK_MPC'
 import numpy as np
 import mujoco
 import casadi as ca
@@ -260,8 +260,8 @@ RUN set -eux; \
     for verb in action bag component doctor interface launch node param pkg run service topic; do \
         ros2 "${verb}" --help >/dev/null; \
     done; \
-    python3 -m pip check; \
-    python3 - <<'PY'
+    python3 -m pip check
+RUN set -e; source "/opt/ros/${ROS_DISTRO}/setup.bash"; python3 - <<'PY'
 import cairo
 import cmake
 import cv2

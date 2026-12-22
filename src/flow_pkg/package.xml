@@ -3,7 +3,7 @@
   <name>flow_pkg</name>
   <version>0.1.0</version>
   <description>Conditional flow-matching policy for UR5e</description>
-  <maintainer email="maintainer@example.com">Workspace maintainer</maintainer>
+  <maintainer email="kawawaki-yuki628@g.ecc.u-tokyo.ac.jp">Workspace maintainer</maintainer>
   <license>BSD-3-Clause</license>
   <buildtool_depend>ament_python</buildtool_depend>
   <exec_depend>rclpy</exec_depend>

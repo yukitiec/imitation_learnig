@@ -1,35 +1,29 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-
 WORKSPACE_ROOT="${IMITATION_WS_ROOT:-/workspace}"
 ROS_DISTRO="${ROS_DISTRO:-humble}"
 LEROBOT_ROOT="${LEROBOT_ROOT:-${WORKSPACE_ROOT}/external/lerobot}"
 CACHE_DIR="${WORKSPACE_ROOT}/.cache/entrypoint"
 INSTALL_WORKSPACE_PYTHON="${INSTALL_WORKSPACE_PYTHON:-1}"
 REQUIRE_ALL_WORKSPACE_PACKAGES="${REQUIRE_ALL_WORKSPACE_PACKAGES:-0}"
-
 log() { printf '[imitation-entrypoint] %s\n' "$*"; }
 warn() { printf '[imitation-entrypoint] WARNING: %s\n' "$*" >&2; }
 die() { printf '[imitation-entrypoint] ERROR: %s\n' "$*" >&2; exit 1; }
-
 prepend_path() {
     local key="$1" value="$2" current="${!1:-}"
     case ":${current}:" in *":${value}:"*) return 0 ;; esac
     printf -v "$key" '%s%s%s' "$value" "${current:+:}" "$current"
     export "$key"
 }
-
 source_setup() {
     local file="$1" status=0
     [[ -f "$file" ]] || return 0
     log "Sourcing $file"
     set +u
-    # shellcheck disable=SC1090
     source "$file" || status=$?
     set -u
     (( status == 0 )) || die "Failed to source $file (status $status)"
 }
-
 configure_environment() {
     prepend_path PATH "${WORKSPACE_ROOT}/install/lib/flow_pkg"
     prepend_path PATH "${WORKSPACE_ROOT}/install/flow_pkg/lib/flow_pkg"
@@ -50,7 +44,6 @@ configure_environment() {
     mkdir -p "$CACHE_DIR" "$HF_HOME" "$TORCH_HOME" "$MPLCONFIGDIR" \
         "${WORKSPACE_ROOT}/datasets" "${WORKSPACE_ROOT}/outputs"
 }
-
 fingerprint() {
     local root="$1" file
     local -a files=()
@@ -62,7 +55,6 @@ fingerprint() {
     (( ${#files[@]} )) || die "No package metadata in $root"
     sha256sum "${files[@]}" | sha256sum | awk '{print $1}'
 }
-
 check_distribution() {
     local distribution="$1" command="$2" module="$3"
     DIST_NAME="$distribution" CMD_NAME="$command" MOD_NAME="$module" python3 - <<'PY'
@@ -81,7 +73,6 @@ if module and importlib.util.find_spec(module) is None:
     raise SystemExit(1)
 PY
 }
-
 install_editable_if_needed() {
     local root="$1" name="$2" command="$3" module="$4" distribution="$5"
     [[ -d "$root" ]] || return 0
@@ -110,26 +101,32 @@ install_editable_if_needed() {
     fi
     printf '%s\n' "$current" > "$stamp"
 }
-
 install_workspace_packages() {
     # Image already installs /opt/lerobot; avoid reinstalling the checkout on every start.
     if ! python3 -c 'import lerobot' >/dev/null 2>&1 && [[ -d "$LEROBOT_ROOT" ]]; then
         install_editable_if_needed "$LEROBOT_ROOT" lerobot '' lerobot lerobot
     fi
     local name command
-    for name in act_pkg touch_pkg diffusion_pkg flow_pkg mpc_pkg; do
+    for name in act_pkg touch_pkg diffusion_pkg flow_pkg; do
         case "$name" in
-            act_pkg) command=act_runner ;;
-            touch_pkg) command=touch_runner ;;
-            diffusion_pkg) command=diffusion_runner ;;
-            flow_pkg) command=flow_runner ;;
-            mpc_pkg) command= ;; # MPC package may have no console script yet.
+            act_pkg) command= ;;
+            touch_pkg) command= ;;
+            diffusion_pkg) command= ;;
+            flow_pkg) command= ;;
         esac
         install_editable_if_needed "${WORKSPACE_ROOT}/src/${name}" \
             "$name" "$command" "$name" "$name"
     done
+    # MPC is runtime-only and may not yet declare a console script.
+    if [[ -f "/opt/ros/${ROS_DISTRO}/setup.bash" ]]; then
+        install_editable_if_needed "${WORKSPACE_ROOT}/src/mpc_pkg" \
+            mpc_pkg '' mpc_pkg mpc_pkg
+        if [[ -f "${WORKSPACE_ROOT}/src/mpc_pkg/mpc_pkg/step2_tracking.py" ]]; then
+            python3 -c 'import mpc_pkg.step2_tracking' \
+                || die 'mpc_pkg.step2_tracking import failed'
+        fi
+    fi
 }
-
 verify_environment() {
     WORKSPACE_ROOT="$WORKSPACE_ROOT" REQUIRE_ALL_WORKSPACE_PACKAGES="$REQUIRE_ALL_WORKSPACE_PACKAGES" python3 - <<'PY'
 import importlib.util
@@ -153,10 +150,8 @@ PY
     if [[ -f "/opt/ros/${ROS_DISTRO}/setup.bash" ]]; then
         python3 -c 'import rclpy; from cv_bridge import CvBridge; import cairo' \
             || die 'ROS Python imports failed'
-    fi
-    # MPC_STEP1_SMOKE: core symbolic and geometric APIs, no solver generation.
-    if python3 -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec("casadi") and importlib.util.find_spec("mujoco") else 1)'; then
-    python3 - <<'PY_MPC'
+        # MPC_STEP1_SMOKE: core symbolic and geometric APIs, no solver generation.
+        python3 - <<'PY_MPC'
 import casadi as ca
 import mujoco
 x = ca.SX.sym('q', 6)
@@ -166,7 +161,6 @@ print('[imitation-entrypoint] MPC dependencies ready:', ca.__version__, mujoco._
 PY_MPC
     fi
 }
-
 main() {
     configure_environment
     if [[ -d "${WORKSPACE_ROOT}/external/lerobot" ]]; then

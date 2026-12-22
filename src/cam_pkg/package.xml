@@ -3,7 +3,7 @@
 	<name>cam_pkg</name>
 	<version>0.2.0</version>
 	<description>Selectable synchronized XIMEA stereo or RealSense RGB-depth collection.</description>
-	<maintainer email="kawawaki@g.ecc.u-tokyo.ac.jp">yuki</maintainer>
+	<maintainer email="kawawaki-yuki628@g.ecc.u-tokyo.ac.jp">yuki</maintainer>
 	<license>Apache-2.0</license>
 	
 	<buildtool_depend>ament_cmake</buildtool_depend>

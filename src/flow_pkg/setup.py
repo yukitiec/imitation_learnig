@@ -61,7 +61,7 @@ setup(
     zip_safe=False,
 
     maintainer="yuki",
-    maintainer_email="yuki@example.com",
+    maintainer_email="kawawaki-yuki628@g.ecc.u-tokyo.ac.jp",
 
     description=(
         "Unified Conditional Flow Matching pipeline "
