@@ -1,3 +1,4 @@
+from glob import glob
 """ROS 2 package setup for the MPC-based safe controller including Image-based Visual Servo."""
 
 from pathlib import Path
@@ -40,6 +41,8 @@ setup(
     ),
 
     data_files=[
+        ('share/mpc_pkg/launch', glob('launch/*.launch.py')),
+        ('share/mpc_pkg/config', glob('config/*.yaml')),
         (
             "share/ament_index/resource_index/packages",
             [f"resource/{PACKAGE_NAME}"],
@@ -76,6 +79,8 @@ setup(
 
     entry_points={
         "console_scripts": [
+            'ibvs_tracking_node = mpc_pkg.tracking_node:main',
+            'ibvs_display_node = mpc_pkg.display_node:main',
             #"flow_runner = mpc_pkg.runner:main",
             #"flow_infer = mpc_pkg.inference_node:main",
         ],

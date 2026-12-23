@@ -1,0 +1,37 @@
+# IBVS Step 3: image-space measurements; no robot motion commands.
+show_img: true
+runtime:
+  input_topic: /camera/synchronized_images
+  tracking_topic: /ibvs/tracking_json
+  preview_topic: /ibvs/preview_json
+  output_root: /workspace/outputs/ibvs_runtime
+  dashboard_fps: 30
+  max_queue: 2
+  max_pair_age_sec: 0.15
+  record_video: true
+  # XIMEA synchronized pair only; Realsense RGB/depth is not stereo.
+  require_ximea: true
+template_matching:
+  template_root: ../mpc_pkg/ibvs/template
+  use_cropped: true
+  theta_zncc: 0.75
+  mode_detection: ROI_BASED
+  scale_search: 3.0
+  greedy: true
+  verify_interval: 15
+aruco:
+  dictionary: DICT_4X4_50
+  top_id: 10        # CHANGE to actual printed marker ID
+  back_id: 11       # CHANGE to actual printed marker ID
+  top_size_m: 0.02
+  back_size_m: 0.10
+  min_marker_side_px: 8
+  camera_preference:
+    cam1: larger   # user-specified preference, not necessarily top
+    cam2: smaller  # user-specified preference, not necessarily back
+  # Marker center is NOT racket CoM/contact point. Calibrate both views
+  # and both markers; leave empty until measured. Invalid -> no racket point.
+  require_reference_calibration: true
+  reference_offset_px:
+    cam1: {}
+    cam2: {}

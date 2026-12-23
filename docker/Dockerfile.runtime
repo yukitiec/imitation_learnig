@@ -11,6 +11,7 @@ ARG TORCHAUDIO_VERSION=2.6.0
 ARG TORCHCODEC_VERSION=0.2.1
 ARG CMAKE_PY_VERSION=3.31.6
 ARG OPENCV_PY_VERSION=4.11.0.86
+ARG MATPLOTLIB_VERSION=3.9.4
 ARG SETUPTOOLS_VERSION=79.0.1
 ARG NUMPY_VERSION=1.26.4
 ARG PACKAGING_VERSION=25.0
@@ -162,21 +163,22 @@ RUN python3 -m pip install --no-cache-dir \
     --index-url https://download.pytorch.org/whl/cu118
 RUN python3 -m pip install --no-cache-dir \
     "cmake==${CMAKE_PY_VERSION}" \
-    "opencv-python==${OPENCV_PY_VERSION}" \
+    "opencv-contrib-python==${OPENCV_PY_VERSION}" \
     "torchcodec==${TORCHCODEC_VERSION}"
 
-# Keep compatibility exclusions identical to the original runtime image.
+# Keep compatibility exclusions from the original runtime image; exclude all competing OpenCV wheels and Matplotlib.
 COPY requirements.txt /tmp/requirements.in
 RUN set -eux; \
     sed -E \
         -e '/^[[:space:]]*(#|$)/d' \
-        -e '/^[[:space:]]*(cmake|numpy|setuptools|packaging|pandas|pyarrow|datasets|opencv-python|opencv-python-headless|rerun-sdk|torchcodec|cmeel-boost|pin|ur-rtde|zmq)([<>=!~ ].*)?$/Id' \
+        -e '/^[[:space:]]*(cmake|numpy|setuptools|packaging|pandas|pyarrow|datasets|opencv-python|opencv-python-headless|opencv-contrib-python|opencv-contrib-python-headless|matplotlib|rerun-sdk|torchcodec|cmeel-boost|pin|ur-rtde|zmq)([<>=!~ ].*)?$/Id' \
         /tmp/requirements.in > /tmp/requirements.runtime.txt; \
     python3 -m pip install --no-cache-dir -r /tmp/requirements.runtime.txt; \
     rm -f /tmp/requirements.in /tmp/requirements.runtime.txt
 
-# Replace LeRobot's OpenCV headless dependency with the same GUI wheel.
+# Replace LeRobot's OpenCV headless dependency with the GUI-enabled contrib wheel.
 # This preserves editable installation while preventing pip from selecting NumPy 2.x.
+# cv_bridge remains the ROS Humble apt package; it does not supply a GUI backend.
 COPY external/lerobot /opt/lerobot
 RUN touch /opt/lerobot/COLCON_IGNORE
 RUN set -eux; \
@@ -185,7 +187,7 @@ RUN set -eux; \
     cp /opt/lerobot/pyproject.toml /opt/lerobot/pyproject.toml.upstream; \
     sed -i -E '/^[[:space:]]*"rerun-sdk([^\"]*)",?[[:space:]]*$/d' /opt/lerobot/pyproject.toml; \
     ! grep -Eq '^[[:space:]]*"rerun-sdk' /opt/lerobot/pyproject.toml; \
-    sed -i -E 's/opencv-python-headless/opencv-python/g' /opt/lerobot/pyproject.toml; \
+    sed -i -E 's/opencv-python-headless/opencv-contrib-python/g' /opt/lerobot/pyproject.toml; \
     ! grep -q 'opencv-python-headless' /opt/lerobot/pyproject.toml; \
     python3 -m pip install --no-cache-dir \
         "accelerate>=1.2,<2" "av>=15,<16" "datasets==${DATASETS_VERSION}" \
@@ -197,20 +199,31 @@ RUN set -eux; \
         "pynput>=1.7.7,<1.9" "pyserial>=3.5,<4" \
         "safetensors>=0.4,<1" "wandb>=0.24,<0.25"; \
     python3 -m pip install --no-cache-dir --no-build-isolation --editable /opt/lerobot; \
-    python3 -m pip uninstall -y opencv-python-headless opencv-contrib-python-headless opencv-contrib-python; \
+    python3 -m pip uninstall -y opencv-python-headless opencv-contrib-python-headless opencv-python; \
     python3 -m pip install --no-cache-dir --force-reinstall --no-deps \
         "numpy==${NUMPY_VERSION}" "packaging==${PACKAGING_VERSION}" \
         "pandas==${PANDAS_VERSION}" "pyarrow==${PYARROW_VERSION}" \
-        "opencv-python==${OPENCV_PY_VERSION}"; \
+        "opencv-contrib-python==${OPENCV_PY_VERSION}"; \
     python3 -m pip check
 
-# IBVS Step 1: verify LeRobot did not leave a competing headless cv2 wheel.
-# Keep the GUI wheel and NumPy 1.26.4 pinned for ROS Humble compatibility.
+# IBVS Step 1/3: verify LeRobot did not leave a competing cv2 wheel.
+# Keep the GUI-enabled contrib wheel (ArUco + QT5) and NumPy 1.26.4 pinned for ROS Humble compatibility.
 RUN set -eux; \
-    python3 -m pip list --format=freeze | grep -E '^opencv-python==' ; \
-    if python3 -m pip list --format=freeze | grep -E '^(opencv-python-headless|opencv-contrib-python|opencv-contrib-python-headless)=='; then \
+    python3 -m pip list --format=freeze | grep -E '^opencv-contrib-python==' ; \
+    if python3 -m pip list --format=freeze | grep -E '^(opencv-python-headless|opencv-python|opencv-contrib-python-headless)=='; then \
         echo 'ERROR: conflicting OpenCV distribution remains installed' >&2; exit 1; \
     fi; \
+    python3 -m pip check
+
+
+# IBVS Step 2.1: pinned Matplotlib for offline tracking figures.
+# Resolve dependencies under the existing ROS-compatible NumPy 1.x ABI.
+# Matplotlib Agg saves PNG files without an X11 display.
+RUN set -eux; \
+    printf 'numpy==%s\npackaging==%s\n' "${NUMPY_VERSION}" "${PACKAGING_VERSION}" > /tmp/matplotlib-constraints.txt; \
+    python3 -m pip install --no-cache-dir --only-binary=:all: \
+        -c /tmp/matplotlib-constraints.txt "matplotlib==${MATPLOTLIB_VERSION}"; \
+    rm -f /tmp/matplotlib-constraints.txt; \
     python3 -m pip check
 
 
@@ -251,6 +264,25 @@ mujoco.mj_forward(model, data)
 print('MPC CasADi/MuJoCo smoke check OK')
 PY_CHECK_MPC
 
+# IBVS Step 2.1: verify headless Matplotlib PNG output and ABI pins.
+RUN python3 - <<'PY_CHECK_PLOTS'
+import io
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+assert matplotlib.__version__ == '3.9.4', matplotlib.__version__
+assert np.__version__ == '1.26.4', np.__version__
+fig, ax = plt.subplots()
+ax.plot([0, 1], [0, 1])
+buffer = io.BytesIO()
+fig.savefig(buffer, format='png')
+plt.close(fig)
+assert buffer.getvalue().startswith(bytes.fromhex('89504e470d0a1a0a'))
+print('IBVS Matplotlib Agg/NumPy PNG smoke check OK')
+PY_CHECK_PLOTS
+
+
 # acados requires a source build; do not silently substitute CasADi/IPOPT.
 RUN if [[ "${INSTALL_ACADOS}" == "1" ]]; then \
       test -n "${ACADOS_REF}"; \
@@ -267,6 +299,31 @@ RUN if [[ "${INSTALL_ACADOS}" == "1" ]]; then \
       test -f /opt/acados/lib/libacados.so; \
       python3 -c 'import acados_template'; \
     fi
+
+# IBVS Step 3: final OpenCV wheel enforcement after all dependency installs.
+# All four pip OpenCV wheels share cv2; uninstall competitors before restoring
+# the single GUI-enabled contrib wheel. This is NOT a cv_bridge GUI setting.
+RUN set -eux; \
+    python3 -m pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python-headless; \
+    python3 -m pip install --no-cache-dir --no-deps --force-reinstall \
+        "opencv-contrib-python==${OPENCV_PY_VERSION}"; \
+    python3 -m pip check; \
+    python3 - <<'PY_CHECK_HIGHGUI'
+import cv2
+import importlib.metadata as md
+import numpy as np
+assert np.__version__ == '1.26.4'
+assert md.version('opencv-contrib-python') == '4.11.0.86'
+for name in ('opencv-python','opencv-python-headless','opencv-contrib-python-headless'):
+    try:md.version(name)
+    except md.PackageNotFoundError:continue
+    raise AssertionError('Conflicting OpenCV wheel: '+name)
+gui = [x.strip() for x in cv2.getBuildInformation().splitlines() if x.strip().startswith('GUI:')]
+assert gui and all('NONE' not in x for x in gui), gui
+assert hasattr(cv2,'aruco') and hasattr(cv2.aruco,'ArucoDetector')
+print('Final GUI contrib OpenCV:',cv2.__file__,gui)
+PY_CHECK_HIGHGUI
+
 
 # Keep the original ABI and ROS checks; fail the build if they regress.
 RUN set -eux; \
@@ -300,6 +357,18 @@ assert pandas.__version__ == '2.2.3', pandas.__version__
 assert pyarrow.__version__ == '21.0.0', pyarrow.__version__
 assert datasets.__version__ == '4.1.1', datasets.__version__
 assert cv2.__version__ == '4.11.0', cv2.__version__
+assert hasattr(cv2, 'aruco') and hasattr(cv2.aruco, 'ArucoDetector'), 'Missing ArUco API'
+import importlib.metadata as metadata
+assert metadata.version('opencv-contrib-python') == '4.11.0.86'
+assert not any(metadata.packages_distributions().get('cv2', []).count(p) for p in
+               ('opencv-python', 'opencv-python-headless', 'opencv-contrib-python-headless'))
+aruco = cv2.aruco
+marker = aruco.generateImageMarker(aruco.getPredefinedDictionary(aruco.DICT_4X4_50), 10, 160)
+corners, ids, _ = aruco.ArucoDetector(aruco.getPredefinedDictionary(aruco.DICT_4X4_50),
+                                      aruco.DetectorParameters()).detectMarkers(
+    cv2.copyMakeBorder(marker, 30, 30, 30, 30, cv2.BORDER_CONSTANT, value=255))
+assert ids is not None and 10 in ids.flatten(), 'ArUco detection smoke test failed'
+
 gui_lines = [line.strip() for line in cv2.getBuildInformation().splitlines() if line.strip().startswith('GUI:')]
 assert gui_lines and all('NONE' not in line for line in gui_lines), gui_lines
 print('OpenCV HighGUI:', gui_lines, cv2.__file__)
@@ -311,7 +380,7 @@ source = np.zeros((4, 4, 3), dtype=np.uint8)
 message = bridge.cv2_to_imgmsg(source, encoding='bgr8')
 restored = bridge.imgmsg_to_cv2(message, desired_encoding='bgr8')
 assert np.array_equal(restored, source)
-print('ROS, cv_bridge, ACT, CUDA and NumPy ABI checks: OK')
+print('ROS, cv_bridge, GUI ArUco, ACT, CUDA and NumPy ABI checks: OK')
 PY
 
 # Shared entrypoint handles both runtime and training images.
