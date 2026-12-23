@@ -47,11 +47,13 @@ mpc:
   minimum_distance_m: 0.01
   activation_distance_m: 0.03
   trust_region_rad: 0.035
+  # weight for MPC cost function
   w_pos: 20.0
   w_ori: 2.0
   w_u: 0.01
   w_a: 0.0001
-  rectangle_x_m: [-0.2, 0.2]
+  # reference pose range
+  rectangle_x_m: [-0.3, 0.3]
   rectangle_y_m: 0.0
-  rectangle_z_m: [0.03, 0.2]
+  rectangle_z_m: [0.1, 0.4]
   orientation_offset_rad: 0.1
