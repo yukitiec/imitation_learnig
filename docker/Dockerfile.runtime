@@ -49,6 +49,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     udev unzip usbutils wget libcairo2-dev libboost-program-options-dev \
     libboost-system-dev libboost-thread-dev libeigen3-dev libgl1 libglib2.0-0 \
     libhidapi-dev libjpeg-dev libopencv-dev libpng-dev libsm6 libssl-dev \
+    libxkbcommon-x11-0 libxcb-xinerama0 libxcb-cursor0 \
     libtiff-dev libusb-1.0-0-dev libxext6 libxrender1 libavcodec-dev \
     libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev \
     libswresample-dev libswscale-dev python3 python3-cairo python3-dev \
@@ -161,7 +162,7 @@ RUN python3 -m pip install --no-cache-dir \
     --index-url https://download.pytorch.org/whl/cu118
 RUN python3 -m pip install --no-cache-dir \
     "cmake==${CMAKE_PY_VERSION}" \
-    "opencv-python-headless==${OPENCV_PY_VERSION}" \
+    "opencv-python==${OPENCV_PY_VERSION}" \
     "torchcodec==${TORCHCODEC_VERSION}"
 
 # Keep compatibility exclusions identical to the original runtime image.
@@ -174,6 +175,8 @@ RUN set -eux; \
     python3 -m pip install --no-cache-dir -r /tmp/requirements.runtime.txt; \
     rm -f /tmp/requirements.in /tmp/requirements.runtime.txt
 
+# Replace LeRobot's OpenCV headless dependency with the same GUI wheel.
+# This preserves editable installation while preventing pip from selecting NumPy 2.x.
 COPY external/lerobot /opt/lerobot
 RUN touch /opt/lerobot/COLCON_IGNORE
 RUN set -eux; \
@@ -182,6 +185,8 @@ RUN set -eux; \
     cp /opt/lerobot/pyproject.toml /opt/lerobot/pyproject.toml.upstream; \
     sed -i -E '/^[[:space:]]*"rerun-sdk([^\"]*)",?[[:space:]]*$/d' /opt/lerobot/pyproject.toml; \
     ! grep -Eq '^[[:space:]]*"rerun-sdk' /opt/lerobot/pyproject.toml; \
+    sed -i -E 's/opencv-python-headless/opencv-python/g' /opt/lerobot/pyproject.toml; \
+    ! grep -q 'opencv-python-headless' /opt/lerobot/pyproject.toml; \
     python3 -m pip install --no-cache-dir \
         "accelerate>=1.2,<2" "av>=15,<16" "datasets==${DATASETS_VERSION}" \
         "deepdiff>=7.0.1,<9" "diffusers>=0.27.2,<0.36" \
@@ -192,11 +197,22 @@ RUN set -eux; \
         "pynput>=1.7.7,<1.9" "pyserial>=3.5,<4" \
         "safetensors>=0.4,<1" "wandb>=0.24,<0.25"; \
     python3 -m pip install --no-cache-dir --no-build-isolation --editable /opt/lerobot; \
+    python3 -m pip uninstall -y opencv-python-headless opencv-contrib-python-headless opencv-contrib-python; \
     python3 -m pip install --no-cache-dir --force-reinstall --no-deps \
         "numpy==${NUMPY_VERSION}" "packaging==${PACKAGING_VERSION}" \
         "pandas==${PANDAS_VERSION}" "pyarrow==${PYARROW_VERSION}" \
-        "opencv-python-headless==${OPENCV_PY_VERSION}"; \
+        "opencv-python==${OPENCV_PY_VERSION}"; \
     python3 -m pip check
+
+# IBVS Step 1: verify LeRobot did not leave a competing headless cv2 wheel.
+# Keep the GUI wheel and NumPy 1.26.4 pinned for ROS Humble compatibility.
+RUN set -eux; \
+    python3 -m pip list --format=freeze | grep -E '^opencv-python==' ; \
+    if python3 -m pip list --format=freeze | grep -E '^(opencv-python-headless|opencv-contrib-python|opencv-contrib-python-headless)=='; then \
+        echo 'ERROR: conflicting OpenCV distribution remains installed' >&2; exit 1; \
+    fi; \
+    python3 -m pip check
+
 
 # MPC_STEP1_DEPENDENCIES: MuJoCo, CasADi and optional acados.
 # Install the four MuJoCo runtime Python dependencies explicitly. --no-deps
@@ -284,6 +300,9 @@ assert pandas.__version__ == '2.2.3', pandas.__version__
 assert pyarrow.__version__ == '21.0.0', pyarrow.__version__
 assert datasets.__version__ == '4.1.1', datasets.__version__
 assert cv2.__version__ == '4.11.0', cv2.__version__
+gui_lines = [line.strip() for line in cv2.getBuildInformation().splitlines() if line.strip().startswith('GUI:')]
+assert gui_lines and all('NONE' not in line for line in gui_lines), gui_lines
+print('OpenCV HighGUI:', gui_lines, cv2.__file__)
 assert torch.__version__.startswith('2.6.0'), torch.__version__
 assert torch.version.cuda == '11.8', torch.version.cuda
 assert Dataset is not None and ACTPolicy is not None

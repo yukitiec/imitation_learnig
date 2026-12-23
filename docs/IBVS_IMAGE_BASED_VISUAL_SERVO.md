@@ -2,8 +2,15 @@
 - Image-based visual servo as local high-speed robot controller to enable the robot to hit the ball.
 - Implementations are based on [this paper](https://ieeexplore.ieee.org/document/4650615)
 - The holisitc schedule can be decomposed into five steps.
-- Please first start with Step 1.
-
+- Please next implement offline video-based tracking test
+	- `mpc_pkg/mpc_pkg/ibvs/template_matching.py` 	: stand-alone template matching module.
+	- `mpc_pkg/mpc_pkg/test/test_tracking.py`		: test file by loading video and apply template matching.
+		- save tracked results by overlaying detected object using bounding box, object id, which is equivalent to matched object, and processing speed at FPS.
+		- after all the processing finishes, save tracked position, bounding box size in separate figures.
+			- x : time, y : x-/y-coordinate, width and height.
+	- video is saved in `mpc_pkg/video/*.mp4`
+		- Currently, `083_cam1.mp4`, `083_cam2.mp4`, `103_cam1.mp4`, `103_cam2.mp4`
+		 
 ## Quick Run
 ### Step 1 : Create template images
 - For each source image in `~/imitation_ws/src/mpc_pkg/mpc_pkg/ibvs/template`:
