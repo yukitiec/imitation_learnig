@@ -15,15 +15,24 @@ ur_driver_node:
       - 3.14
 
     start_enabled: false # false : start moving after obtaining valid flag.
-    synchronize_with_filter: true
+
+    # No learning-controller heartbeat required
+    # Remove dependency on the learning controller
+    synchronize_with_filter: false
+    # If imitation learning-based controller.
+    #synchronize_with_filter: true
+
+    # Preserve fresh-command protection
     require_fresh_command_before_enable: true
+
     filter_arm_timeout_sec: 0.50
 
     enable_singularity_protection: false
     singularity_slow_threshold: 0.020
     singularity_stop_threshold: 0.018
 
-    move_to_initial_on_start: true
+    # for learning-based control : true to adjust initial configuration
+    move_to_initial_on_start: false # true for learning-based control.
     initial_move_speed: 0.5
     initial_move_acceleration: 0.5
     initial_move_tolerance: 0.02
@@ -35,3 +44,18 @@ ur_driver_node:
       - 4.712
       - -4.722
       - -1.571
+
+    # for war-up
+    warmup_allowed: true
+    warmup_initial_joints: [-0.35, -0.175, -1.22, 4.71, -4.26, -1.571]
+    warmup_range_deg: 10.0
+    warmup_duration_sec: 35.0
+    warmup_random_seed: 42
+    warmup_movej_speed: 1.0
+    warmup_movej_acceleration: 1.0
+    warmup_tolerance_rad: 0.01
+    warmup_initial_timeout_sec: 120.0
+    warmup_random_leg_timeout_sec: 30.0
+    warmup_return_timeout_sec: 120.0
+    warmup_settle_sec: 0.5
+    warmup_stationary_velocity_rad_s: 0.02

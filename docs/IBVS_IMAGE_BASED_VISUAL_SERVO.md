@@ -123,6 +123,7 @@ Figure	Contents
 - Synchronization error	Camera synchronization error in milliseconds
 
 #### Dashboard
+
 - Ball	Green	Bounding box and center
 - ArUco boundary	Light blue	Detected marker outline
 - ArUco center	Cyan	Center dot and pixel coordinates
@@ -140,6 +141,141 @@ Figure	Contents
 - Intuitively, I need `mpc_pkg/mpc_pkg/ibvs/ibvs_controller.py` for main controller to reduce pixel error, `mpc_pkg/mpc_pkg/ibvs/online_jacobian_estimator.py` for jacobian estimatin, `mpc_pkg/mpc_pkg/ibvs_control_node.py`, `mpc_pkg/mpc_pkg/display_target_reach_node.py` for interactive manual target reaching test, updated `mpc_pkg/config/ibvs.yaml`, and `mpc_pkg/launch/manual_target_reach.launch.py` for joint launcher.
 - Please leave original and meaningful comments.
 - Please maintain human-readable format. 
+
+#### QUick run
+```bash
+# launch multi-panel docker image
+cd ~/imitation_ws && ./start_imitation_tmux.sh
+
+# source
+cd /workspace && source /opt/ros/humble/setup.bash && source install/setup.bash
+# build 
+colcon build \
+  --packages-select ur_pkg mpc_pkg cam_pkg \
+  --symlink-install
+# source
+source install/setup.bash
+```
+
+## 1. Terminal 1: UR driver
+
+```bash
+ros2 run ur_pkg ur_driver_node --ros-args --params-file /workspace/src/ur_pkg/config/ur_driver.yaml
+```
+
+## 2. Terminal 2: cameras, tracking, IBVS, display
+
+```bash
+ros2 launch mpc_pkg manual_target_reach.launch.py camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml config_path:=/workspace/src/mpc_pkg/config/ibvs.yaml
+```
+
+Ensure the launch file does not start a second UR driver.
+
+## 3. Terminal 3: preflight and telemetry
+
+```bash
+ros2 node list
+ros2 topic info /robot_qdot_cmd -v
+ros2 topic echo /ur_driver/motion_mode --once
+ros2 topic echo /ur_driver/enabled --once
+ros2 topic echo /q_robot --once
+ros2 topic hz /camera/synchronized_images
+ros2 topic echo /ibvs/tracking_json --once
+ros2 service list | grep -E '/ibvs/|/ur_driver/'
+```
+
+Expect `DISABLED`, `false`, valid joint state and both cameras tracking. Verify actual UR teach pendant is in the correct remote-control state and no competing program is active.
+
+## 4. Terminal 3: supervised warm-up
+
+```bash
+ros2 service call /ur_driver/start_ibvs_warmup std_srvs/srv/Trigger '{}'
+ros2 topic echo /ur_driver/status
+ros2 topic echo /ur_driver/motion_mode
+```
+
+Wait for `IBVS_WARMUP_COMPLETE_DISABLED` and `DISABLED`. Warm-up initial/return moves are outside the 20-second exploration interval. Do not enable IBVS while warm-up is active.
+
+Abort if needed:
+
+```bash
+ros2 service call /ur_driver/abort_ibvs_warmup std_srvs/srv/Trigger '{}'
+```
+
+After a latched stop, first resolve the cause and confirm physical stop; only then:
+
+```bash
+ros2 service call /ur_driver/reset_software_stop std_srvs/srv/Trigger '{}'
+```
+
+## 5. Save calibration
+
+```bash
+ros2 topic echo /ibvs/control_status --once
+ros2 service call /ibvs/save_jacobian std_srvs/srv/Trigger '{}'
+cat /workspace/outputs/ibvs_runtime/calibrated_jacobian.yaml
+```
+
+A successful save requires sufficient samples and excitation. Check residuals too. If the warm-up did not produce an adequate Jacobian, do not proceed.
+
+## 6. Select targets in GUI
+
+Press `s`, select target ROI in camera 1, Enter, select corresponding ROI in camera 2, Enter. Verify:
+
+```bash
+ros2 topic echo /ibvs/manual_target --once
+```
+
+## 7. Standalone IBVS activation
+
+```bash
+ros2 service call /ibvs/set_pre_enable std_srvs/srv/SetBool '{data: true}'
+ros2 topic echo /robot_qdot_cmd --once
+ros2 service call /ur_driver/set_enabled std_srvs/srv/SetBool '{data: true}'
+ros2 topic echo /ur_driver/enabled --once
+ros2 topic echo /ur_driver/motion_mode --once
+ros2 service call /ibvs/set_active std_srvs/srv/SetBool '{data: true}'
+ros2 topic echo /ibvs/control_status --once
+
+# reset the software stop
+ros2 service call \
+  /ur_driver/reset_software_stop \
+  std_srvs/srv/Trigger \
+  '{}'
+```
+
+Verify six zeros before driver enable; expect `true` and `VELOCITY` before activating IBVS. Never use `/ibvs/set_active` as a driver-arm command.
+
+## 8. Stop and shutdown
+
+```bash
+ros2 service call /ibvs/set_active std_srvs/srv/SetBool '{data: false}'
+ros2 service call /ur_driver/set_enabled std_srvs/srv/SetBool '{data: false}'
+ros2 topic echo /ur_driver/motion_mode --once
+ros2 topic echo /q_robot --once
+```
+
+Expect `DISABLED` and near-zero joint velocities. The IBVS node's zero-command tail is not a substitute for disabling the driver. On loss of fresh commands the driver latches a software stop and exits velocity mode.
+
+## Important limitations
+
+- A single ROS executor serializes RTDE control operations within this process, but cannot stop independent PolyScope/URCap/other RTDE clients from controlling the same robot.
+- The code does not implement an independent collision/safe-set filter. Range validation alone is insufficient for random transitions.
+
+## `ibvs_control_node.py` state definition
+- **IDLE**
+	- Default startup state
+	- No continuous velocity commands
+	- Robot control inactive
+- **PRE_ENABLE**
+	- Publishes six zero joint velocities
+	- Allows the UR driver to receive a fresh command
+	- Does not intentionally move the robot
+- **ACTIVE**
+	- Computes IBVS joint velocities
+	- Applies configured velocity and acceleration limits
+	- Monitors tracking and driver freshness
+	- Stops on target arrival or invalid observations
 
 #### 3.1 Estimate the jacobian $\hat{J}_{\mathrm{ibvs}}$ in real-time by comparing pairs of pixel robot motion and robot joint angular velocity.
 - Corresponds to Eq. (8) and (9).

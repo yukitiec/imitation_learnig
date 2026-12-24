@@ -14,66 +14,24 @@ runtime:
 template_matching:
   template_root: ../mpc_pkg/ibvs/template
   use_cropped: true
-  theta_zncc: 0.8 # threshold for template matching
-  mode_detection: HOLISTIC # ROI_BASED or HOLISTIC (always use whole image for searching)
+  theta_zncc: 0.85
+  mode_detection: ROI_BASED
   scale_search: 3.0
   greedy: true
   verify_interval: 15
 aruco:
   dictionary: DICT_4X4_50
-
+  # Physical marker IDs from the attached racket specification.
   marker_ids:
     back: 0
     front: 1
     top: 2
     right: 3
     left: 4
-
-  # Minimum accepted marker side length.
-  # Reject very small, unreliable detections
   min_marker_side_px: 5
-
-  # Minimum length for constructing a valid axis.
-  # Avoid unstable axis normalization
-  min_axis_norm_px: 3
-
-  # Disable temporal rejection during initial debugging.
+  min_axis_norm_px: 2
+  # Set >0 only after checking actual maximum inter-frame racket motion.
   max_reference_jump_px: 0
-
-  detector_parameters:
-
-    # Adaptive thresholding
-    adaptiveThreshWinSizeMin: 3
-    # Handle uneven illumination
-    adaptiveThreshWinSizeMax: 33
-    # Evaluate more threshold window sizes
-    adaptiveThreshWinSizeStep: 5
-    adaptiveThreshConstant: 7
-
-    # Marker candidate extraction
-    # Allow smaller marker candidates
-    minMarkerPerimeterRate: 0.015
-    maxMarkerPerimeterRate: 4.0
-
-    polygonalApproxAccuracyRate: 0.03
-    minCornerDistanceRate: 0.05
-    minDistanceToBorder: 3
-
-    # Corner refinement
-    # Improve corner localization
-    cornerRefinementMethod: SUBPIX
-    cornerRefinementWinSize: 5
-    cornerRefinementMaxIterations: 30
-    cornerRefinementMinAccuracy: 0.1
-
-    # Marker decoding
-    # Increase sampling resolution for decoding
-    perspectiveRemovePixelPerCell: 8
-    perspectiveRemoveIgnoredMarginPerCell: 0.13
-
-    # Retain the standard error-correction setting
-    errorCorrectionRate: 0.6
-
   # Camera1 sees back more directly; Camera2 sees front more directly.
   # Right+top and left+top use the projection formula in the specification.
   # Right+left uses the midpoint. A single side/top is insufficient.
@@ -99,11 +57,40 @@ aruco:
     cam1: {}
     cam2: {}
 
-# Debug overlay is drawn on both camera images and included in saved MP4.
-# OpenCV BGR colors: marker +X red, +Y green, hitting center magenta.
-debug_overlay:
-  enabled: true
-  marker_centers: true
-  marker_axes: true
-  hitting_center: true
-  axis_length_px: 25
+# Manual target reaching: start disabled. Values are conservative starting
+# limits, NOT a validated safety envelope for the physical UR5e/racket.
+ibvs_control:
+  control_hz: 60.0
+  joint_velocity_lowpass_hz: 10.0
+  max_data_age_sec: 0.5 # admissible data missing.
+  tracking_loss_grace_sec: 0.05
+  max_pair_gap_sec: 0.10
+  forgetting: 0.995
+  covariance: 100.0
+  min_joint_motion_rad: 0.002
+  min_samples: 40
+  min_excitation_rank: 4
+  gain: 0.8
+  damping: 10.0
+  max_joint_velocity_rad_s: 0.03
+  tolerance_px: 5.0
+
+# Supervised warm-up configuration. No motion is triggered by these settings.
+warmup:
+  enabled: true  # Explicit opt-in only after collision and ownership checks.
+  initial_joints_rad: [-0.35, -0.175, -1.22, 4.71, -4.26, -1.571]
+  random_range_deg: 10.0
+  duration_sec: 35.0  # Allowed range 10 to 30 seconds.
+  random_seed: 42
+  movej_speed_rad_s: 1.0
+  movej_acceleration_rad_s2: 1.0
+  return_tolerance_rad: 0.01
+  require_operator_approval: true
+  skip_if_calibrated: true
+  jacobian_file: /workspace/outputs/ibvs_runtime/calibrated_jacobian.yaml
+
+# Configurable requested upper bounds; actual hardware command limits must
+# also be configured in ur_driver.yaml and verified against UR5e safety limits.
+safety_filter:
+  maximum_joint_velocity: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
+  maximum_joint_acceleration: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
