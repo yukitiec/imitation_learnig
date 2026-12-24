@@ -71,7 +71,45 @@ class RacketArucoDetector:
         if not hasattr(aruco, dictionary_name):
             raise ValueError(f'Unknown ArUco dictionary: {dictionary_name}')
         self.dictionary = aruco.getPredefinedDictionary(getattr(aruco, dictionary_name))
-        self.detector = aruco.ArucoDetector(self.dictionary, aruco.DetectorParameters())
+        # Configure OpenCV's detector directly from YAML. No mounting rotations,
+        # temporal axis correction, or modifications to the hitting-plane formulas.
+        parameters = aruco.DetectorParameters()
+        configured = cfg.get('detector_parameters', {}) or {}
+        if not isinstance(configured, dict):
+            raise ValueError('aruco.detector_parameters must be a mapping')
+        refinement = {
+            'NONE': aruco.CORNER_REFINE_NONE,
+            'SUBPIX': aruco.CORNER_REFINE_SUBPIX,
+            'CONTOUR': aruco.CORNER_REFINE_CONTOUR,
+            'APRILTAG': aruco.CORNER_REFINE_APRILTAG,
+        }
+        for key, value in configured.items():
+            if not hasattr(parameters, key):
+                raise ValueError(f'Unsupported OpenCV ArUco parameter: {key}')
+            if key == 'cornerRefinementMethod':
+                if isinstance(value, str):
+                    if value.upper() not in refinement:
+                        raise ValueError(f'Unknown corner refinement method: {value}')
+                    value = refinement[value.upper()]
+            else:
+                current = getattr(parameters, key)
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError(f'ArUco parameter {key} must be numeric')
+                if not np.isfinite(value):
+                    raise ValueError(f'ArUco parameter {key} must be finite')
+                value = int(value) if isinstance(current, int) else float(value)
+            setattr(parameters, key, value)
+        if parameters.adaptiveThreshWinSizeMin < 3 or parameters.adaptiveThreshWinSizeMin % 2 == 0:
+            raise ValueError('adaptiveThreshWinSizeMin must be odd and >= 3')
+        if parameters.adaptiveThreshWinSizeMax < parameters.adaptiveThreshWinSizeMin or parameters.adaptiveThreshWinSizeMax % 2 == 0:
+            raise ValueError('adaptiveThreshWinSizeMax must be odd and >= minimum')
+        if parameters.adaptiveThreshWinSizeStep < 1:
+            raise ValueError('adaptiveThreshWinSizeStep must be positive')
+        if not 0 < parameters.minMarkerPerimeterRate < parameters.maxMarkerPerimeterRate:
+            raise ValueError('Invalid marker perimeter rates')
+        if parameters.perspectiveRemovePixelPerCell < 1:
+            raise ValueError('perspectiveRemovePixelPerCell must be >= 1')
+        self.detector = aruco.ArucoDetector(self.dictionary, parameters)
         self.ids = {side: int(cfg['marker_ids'][side]) for side in SIDES}
         if len(set(self.ids.values())) != len(SIDES):
             raise ValueError('The five marker IDs must be distinct')

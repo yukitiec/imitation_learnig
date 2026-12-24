@@ -1,5 +1,5 @@
 # IBVS Step 3: image-space measurements; no robot motion commands.
-show_img: true
+show_img: false
 runtime:
   input_topic: /camera/synchronized_images
   tracking_topic: /ibvs/tracking_json
@@ -15,7 +15,7 @@ template_matching:
   template_root: ../mpc_pkg/ibvs/template
   use_cropped: true
   theta_zncc: 0.8 # threshold for template matching
-  mode_detection: ROI_BASED
+  mode_detection: HOLISTIC # ROI_BASED or HOLISTIC (always use whole image for searching)
   scale_search: 3.0
   greedy: true
   verify_interval: 15
@@ -73,7 +73,7 @@ aruco:
 
     # Retain the standard error-correction setting
     errorCorrectionRate: 0.6
-    
+
   # Camera1 sees back more directly; Camera2 sees front more directly.
   # Right+top and left+top use the projection formula in the specification.
   # Right+left uses the midpoint. A single side/top is insufficient.

@@ -17,7 +17,7 @@ class CameraTracker:
         if not root.is_absolute():
             root = (Path(config_dir) / root).resolve()
         self.ball = TemplateMatcher(
-            root, threshold=float(tm.get('theta_zncc', 0.8)),
+            root, threshold=float(tm.get('theta_zncc', 0.75)),
             mode_detection=tm.get('mode_detection', 'ROI_BASED'),
             scale_search=float(tm.get('scale_search', 3)),
             use_cropped=bool(tm.get('use_cropped', True)),
@@ -25,6 +25,7 @@ class CameraTracker:
             verify_interval=int(tm.get('verify_interval', 15)),
             objects=('ball',),
         )
+        # DetectorParameters are applied inside RacketArucoDetector for each camera.
         self.racket = RacketArucoDetector(cfg['aruco'], camera)
 
     def process(self, image):

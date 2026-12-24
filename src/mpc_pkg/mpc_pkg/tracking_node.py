@@ -21,6 +21,7 @@ class TrackingNode(Node):
         super().__init__('ibvs_tracking_node')
         path=Path(self.declare_parameter('config_path','/workspace/src/mpc_pkg/config/ibvs.yaml').value)
         cfg=yaml.safe_load(path.read_text());self.rt=cfg['runtime'];self.bridge=CvBridge()
+        # Each camera has its own ArUcoDetector and ZNCC state; YAML is shared.
         self.trackers=[CameraTracker(cfg,'cam1',path.parent),CameraTracker(cfg,'cam2',path.parent)]
         self.pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix='ibvs_cam')
         self.cv=threading.Condition();self.pending=None;self.stopping=False;self.dropped=0

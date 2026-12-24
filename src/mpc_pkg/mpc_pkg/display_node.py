@@ -21,7 +21,8 @@ class DisplayNode(Node):
     def __init__(self):
         super().__init__('ibvs_display_node')
         path=Path(self.declare_parameter('config_path','/workspace/src/mpc_pkg/config/ibvs.yaml').value)
-        cfg=yaml.safe_load(path.read_text());self.rt=cfg['runtime'];self.show=bool(cfg.get('show_img',False))
+        cfg=yaml.safe_load(path.read_text())
+        self.rt=cfg['runtime'];self.show=bool(cfg.get('show_img',False))
         self.root=Path(self.rt['output_root']);self.root.mkdir(parents=True,exist_ok=True)
         self.file=(self.root/'tracking.csv').open('w',newline='');self.csv=csv.DictWriter(self.file,fieldnames=FIELDS);self.csv.writeheader()
         self.bridge=CvBridge();self.images={};self.writer=None;self.last_index=-1
