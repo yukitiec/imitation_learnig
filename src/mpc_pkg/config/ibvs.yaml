@@ -5,7 +5,7 @@ runtime:
   tracking_topic: /ibvs/tracking_json
   preview_topic: /ibvs/preview_json
   output_root: /workspace/outputs/ibvs_runtime
-  dashboard_fps: 30
+  dashboard_fps: 15
   max_queue: 2
   max_pair_age_sec: 0.15
   record_video: true
@@ -14,24 +14,96 @@ runtime:
 template_matching:
   template_root: ../mpc_pkg/ibvs/template
   use_cropped: true
-  theta_zncc: 0.75
+  theta_zncc: 0.8 # threshold for template matching
   mode_detection: ROI_BASED
   scale_search: 3.0
   greedy: true
   verify_interval: 15
 aruco:
   dictionary: DICT_4X4_50
-  top_id: 10        # CHANGE to actual printed marker ID
-  back_id: 11       # CHANGE to actual printed marker ID
-  top_size_m: 0.02
-  back_size_m: 0.10
-  min_marker_side_px: 8
-  camera_preference:
-    cam1: larger   # user-specified preference, not necessarily top
-    cam2: smaller  # user-specified preference, not necessarily back
-  # Marker center is NOT racket CoM/contact point. Calibrate both views
-  # and both markers; leave empty until measured. Invalid -> no racket point.
-  require_reference_calibration: true
+
+  marker_ids:
+    back: 0
+    front: 1
+    top: 2
+    right: 3
+    left: 4
+
+  # Minimum accepted marker side length.
+  # Reject very small, unreliable detections
+  min_marker_side_px: 5
+
+  # Minimum length for constructing a valid axis.
+  # Avoid unstable axis normalization
+  min_axis_norm_px: 3
+
+  # Disable temporal rejection during initial debugging.
+  max_reference_jump_px: 0
+
+  detector_parameters:
+
+    # Adaptive thresholding
+    adaptiveThreshWinSizeMin: 3
+    # Handle uneven illumination
+    adaptiveThreshWinSizeMax: 33
+    # Evaluate more threshold window sizes
+    adaptiveThreshWinSizeStep: 5
+    adaptiveThreshConstant: 7
+
+    # Marker candidate extraction
+    # Allow smaller marker candidates
+    minMarkerPerimeterRate: 0.015
+    maxMarkerPerimeterRate: 4.0
+
+    polygonalApproxAccuracyRate: 0.03
+    minCornerDistanceRate: 0.05
+    minDistanceToBorder: 3
+
+    # Corner refinement
+    # Improve corner localization
+    cornerRefinementMethod: SUBPIX
+    cornerRefinementWinSize: 5
+    cornerRefinementMaxIterations: 30
+    cornerRefinementMinAccuracy: 0.1
+
+    # Marker decoding
+    # Increase sampling resolution for decoding
+    perspectiveRemovePixelPerCell: 8
+    perspectiveRemoveIgnoredMarginPerCell: 0.13
+
+    # Retain the standard error-correction setting
+    errorCorrectionRate: 0.6
+    
+  # Camera1 sees back more directly; Camera2 sees front more directly.
+  # Right+top and left+top use the projection formula in the specification.
+  # Right+left uses the midpoint. A single side/top is insufficient.
+  camera_priority:
+    cam1:
+      - [back]
+      - [front]
+      - [right, top]
+      - [left, top]
+      - [right, left]
+    cam2:
+      - [front]
+      - [back]
+      - [right, top]
+      - [left, top]
+      - [right, left]
+  # Marker center is NOT necessarily the physical racket CoM/contact point.
+  # The PDF assumes front/back center equals the projected hitting center.
+  # Offsets are optional image-space corrections, keyed by estimation method.
+  # With calibration required, missing offsets invalidate the reference.
+  require_reference_calibration: false
   reference_offset_px:
     cam1: {}
     cam2: {}
+
+# Debug overlay is drawn on both camera images and included in saved MP4.
+# OpenCV BGR colors: marker +X red, +Y green, hitting center magenta.
+debug_overlay:
+  enabled: true
+  marker_centers: true
+  marker_axes: true
+  hitting_center: true
+  axis_length_px: 25

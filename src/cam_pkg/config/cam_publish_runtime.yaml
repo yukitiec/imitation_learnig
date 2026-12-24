@@ -6,7 +6,7 @@ cam_publish_node:
     ximea.width: 1024
     ximea.height: 1024
     ximea.exposure_us: 6000
-    ximea.gain: 20
+    ximea.gain: 16
     ximea.binning: false
     ximea.leader_serial: "30957651"
     ximea.follower_serial: "30958851"
