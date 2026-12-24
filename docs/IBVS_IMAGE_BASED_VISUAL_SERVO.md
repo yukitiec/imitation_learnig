@@ -166,7 +166,19 @@ ros2 run ur_pkg ur_driver_node --ros-args --params-file /workspace/src/ur_pkg/co
 ## 2. Terminal 2: cameras, tracking, IBVS, display
 
 ```bash
-ros2 launch mpc_pkg manual_target_reach.launch.py camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml config_path:=/workspace/src/mpc_pkg/config/ibvs.yaml
+# overwrite existing calibration results
+ros2 launch mpc_pkg manual_target_reach.launch.py \
+  camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml \
+  config_path:=/workspace/src/mpc_pkg/config/ibvs.yaml \
+  overwrite_calibration:=true \
+  tracking_loss_grace_sec:=1.0
+
+# adopt existing calibration results
+ros2 launch mpc_pkg manual_target_reach.launch.py \
+  camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml \
+  config_path:=/workspace/src/mpc_pkg/config/ibvs.yaml \
+  overwrite_calibration:=false \
+  tracking_loss_grace_sec:=1.0
 ```
 
 Ensure the launch file does not start a second UR driver.
@@ -209,6 +221,7 @@ ros2 service call /ur_driver/reset_software_stop std_srvs/srv/Trigger '{}'
 ```
 
 ## 5. Save calibration
+- If update the calibration result, remove the existing file, `/workspace/outputs/ibvs_runtime/calibrated_jacobian.yaml`
 
 ```bash
 ros2 topic echo /ibvs/control_status --once
@@ -250,12 +263,25 @@ Verify six zeros before driver enable; expect `true` and `VELOCITY` before activ
 
 ```bash
 ros2 service call /ibvs/set_active std_srvs/srv/SetBool '{data: false}'
-ros2 service call /ur_driver/set_enabled std_srvs/srv/SetBool '{data: false}'
+c
 ros2 topic echo /ur_driver/motion_mode --once
 ros2 topic echo /q_robot --once
 ```
 
 Expect `DISABLED` and near-zero joint velocities. The IBVS node's zero-command tail is not a substitute for disabling the driver. On loss of fresh commands the driver latches a software stop and exits velocity mode.
+
+## 9. plot result
+```bash
+# Positional CSV path
+python3 src/mpc_pkg/scripts/plot_ibvs_target_reach.py outputs/ibvs_runtime/target_reach_diagnostics.csv
+
+# Named flag CSV path
+python3 plot_ibvs_log.py --csv /path/to/ibvs_log.csv --out-dir ./plots
+
+# Optional flags: trim initial NaN rows, filter to active==True, or show interactively
+python3 plot_ibvs_log.py --csv /path/to/ibvs_log.csv --trim-leading-nan --format pdf
+python3 plot_ibvs_log.py /path/to/ibvs_log.csv --active-only --show
+```
 
 ## Important limitations
 

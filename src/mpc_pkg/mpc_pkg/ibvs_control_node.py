@@ -41,7 +41,7 @@ AXES = ('x', 'y')
 WARMUP_MODES = ('WARMUP', 'WARMUP_STOPPING')
 
 MAX_MOTION_AGE_SEC = 0.20
-TRACKING_LOSS_GRACE_SEC = 0.05
+DEFAULT_TRACKING_LOSS_GRACE_SEC = 0.15
 VALID_RECOVERY_FRAMES = 2
 DRIVER_HEARTBEAT_AGE_SEC = 1.0
 DISABLE_RETRY_INTERVAL_SEC = 0.5
@@ -64,6 +64,13 @@ class IBVSControlNode(Node):
     # Initialization
     # ------------------------------------------------------------------
 
+    def _create_estimator(self) -> OnlineJacobianEstimator:
+        return OnlineJacobianEstimator(
+            self.cfg['forgetting'],
+            self.cfg['covariance'],
+            self.cfg['min_joint_motion_rad'],
+        )
+
     def _load_config(self) -> dict[str, Any]:
         path = Path(
             self.declare_parameter(
@@ -71,6 +78,13 @@ class IBVSControlNode(Node):
                 '/workspace/src/mpc_pkg/config/ibvs.yaml',
             ).value
         )
+        self.overwrite_calibration = bool(
+            self.declare_parameter('overwrite_calibration', False).value
+        )
+        grace_override = float(
+            self.declare_parameter('tracking_loss_grace_sec', -1.0).value
+        )
+
         cfg = yaml.safe_load(path.read_text())
         if not isinstance(cfg, dict):
             raise ValueError('IBVS configuration must be a YAML mapping')
@@ -85,11 +99,7 @@ class IBVSControlNode(Node):
                 '/workspace/outputs/ibvs_runtime/calibrated_jacobian.yaml',
             )
         )
-        self.est = OnlineJacobianEstimator(
-            self.cfg['forgetting'],
-            self.cfg['covariance'],
-            self.cfg['min_joint_motion_rad'],
-        )
+        self.est = self._create_estimator()
         self.controller = IBVSController(
             self.cfg['gain'],
             self.cfg['damping'],
@@ -110,14 +120,31 @@ class IBVSControlNode(Node):
         # A long calibration data-age setting must never permit stale motion.
         self.motion_image_age = min(self.data_age, MAX_MOTION_AGE_SEC)
         self.motion_joint_age = min(self.data_age, MAX_MOTION_AGE_SEC)
-        self.tracking_loss_grace = TRACKING_LOSS_GRACE_SEC
-        self.valid_recovery_frames = VALID_RECOVERY_FRAMES
         self.max_gap = float(self.cfg['max_pair_gap_sec'])
         self.joint_filter_hz = float(self.cfg['joint_velocity_lowpass_hz'])
 
         timing_params = (self.hz, self.data_age, self.max_gap, self.joint_filter_hz)
         if any(not math.isfinite(x) or x <= 0 for x in timing_params):
             raise ValueError('Invalid positive control frequency or timing parameter')
+
+        default_grace = float(
+            self.cfg.get('tracking_loss_grace_sec', DEFAULT_TRACKING_LOSS_GRACE_SEC)
+        )
+        requested_grace = default_grace if grace_override < 0.0 else grace_override
+        if not math.isfinite(requested_grace) or requested_grace < 0.0:
+            raise ValueError('tracking_loss_grace_sec must be finite and non-negative')
+        if requested_grace > self.motion_image_age:
+            self.get_logger().warn(
+                f'Clamping tracking_loss_grace_sec from {requested_grace:.3f}s '
+                f'to motion_image_age {self.motion_image_age:.3f}s'
+            )
+        self.tracking_loss_grace = min(requested_grace, self.motion_image_age)
+
+        self.valid_recovery_frames = int(
+            self.cfg.get('valid_recovery_frames', VALID_RECOVERY_FRAMES)
+        )
+        if self.valid_recovery_frames < 1:
+            raise ValueError('valid_recovery_frames must be at least 1')
 
         return cfg
 
@@ -196,11 +223,20 @@ class IBVSControlNode(Node):
         self.save_srv = self.create_service(
             Trigger, '/ibvs/save_jacobian', self.save_calibration
         )
+        self.reset_srv = self.create_service(
+            Trigger, '/ibvs/reset_calibration', self.reset_calibration
+        )
 
         self.timer = self.create_timer(1.0 / self.hz, self.tick)
         self.diagnostic_timer = self.create_timer(DIAGNOSTIC_PERIOD_SEC, self.publish_status)
 
     def _load_initial_calibration(self) -> None:
+        if self.overwrite_calibration:
+            self.get_logger().info(
+                f'Overwrite calibration enabled; skipping load of {self.calibration_path} '
+                'for fresh online estimation'
+            )
+            return
         if not self.calibration_path.is_file():
             return
         try:
@@ -261,6 +297,11 @@ class IBVSControlNode(Node):
                 and int(self.est.rank) >= int(self.cfg['min_excitation_rank'])
             )
         )
+
+    def _tracking_loss_duration(self) -> Optional[float]:
+        if self.tracking_invalid_since is None:
+            return None
+        return monotonic() - self.tracking_invalid_since
 
     # ------------------------------------------------------------------
     # Topic callbacks
@@ -403,7 +444,7 @@ class IBVSControlNode(Node):
             return 'JACOBIAN_INVALID'
         return None
 
-    def _begin_stop(self, reason: str) -> None:
+    def _begin_stop(self, reason: str, detail: Optional[str] = None) -> None:
         if self.phase == Phase.STOPPING:
             return
         self.reason = reason
@@ -413,7 +454,8 @@ class IBVSControlNode(Node):
         self.stop_started = monotonic()
         self.disable_accepted = False
         self.disable_error = None
-        self.get_logger().warn(f'IBVS STOPPING: {reason}')
+        msg = f'IBVS STOPPING: {reason} ({detail})' if detail else f'IBVS STOPPING: {reason}'
+        self.get_logger().warn(msg)
         # Service call is nonblocking. Never spin_until_future_complete here.
         self._request_disable()
 
@@ -520,11 +562,38 @@ class IBVSControlNode(Node):
         )
         return response
 
+    def reset_calibration(
+        self, request: Trigger.Request, response: Trigger.Response
+    ) -> Trigger.Response:
+        if self.phase != Phase.IDLE:
+            response.success = False
+            response.message = 'IBVS must be IDLE before resetting calibration'
+            return response
+
+        self.est = self._create_estimator()
+        self.loaded_calibration = False
+        self.previous = None
+        self.last_residual_px = None
+        self.get_logger().info(
+            'Calibration reset; online Jacobian estimation enabled for overwrite'
+        )
+        response.success, response.message = True, 'Calibration reset; ready for warmup'
+        return response
+
     def save_calibration(
         self, request: Trigger.Request, response: Trigger.Response
     ) -> Trigger.Response:
         if self.phase != Phase.IDLE:
             response.success, response.message = False, 'IBVS must be IDLE before saving'
+            return response
+
+        if self.loaded_calibration:
+            response.success = False
+            response.message = (
+                'Calibration is frozen from loaded/saved YAML; launch with '
+                'overwrite_calibration:=true or call /ibvs/reset_calibration '
+                'before running warmup to overwrite'
+            )
             return response
 
         samples, rank = int(self.est.samples), int(self.est.rank)
@@ -538,12 +607,20 @@ class IBVSControlNode(Node):
             return response
 
         try:
+            overwriting = self.calibration_path.is_file()
             self.calibration_path.parent.mkdir(parents=True, exist_ok=True)
             self.est.save_yaml(
                 self.calibration_path,
                 {'initial_joints_rad': self.warmup_cfg.get('initial_joints_rad')},
             )
-            response.success, response.message = True, str(self.calibration_path)
+            # Freeze the newly saved Jacobian immediately for target reaching.
+            self.loaded_calibration = True
+            action = 'Overwrote' if overwriting else 'Saved'
+            self.get_logger().info(
+                f'{action} Jacobian ({samples} samples, rank={rank}): {self.calibration_path}'
+            )
+            response.success = True
+            response.message = f'{action}: {self.calibration_path}'
         except Exception as exc:
             response.success, response.message = False, str(exc)
         return response
@@ -574,10 +651,8 @@ class IBVSControlNode(Node):
         return cmd
 
     def _within_tracking_grace(self) -> bool:
-        return (
-            self.tracking_invalid_since is not None
-            and (monotonic() - self.tracking_invalid_since) < self.tracking_loss_grace
-        )
+        loss_sec = self._tracking_loss_duration()
+        return loss_sec is not None and loss_sec < self.tracking_loss_grace
 
     def _tick_active(self, now: int) -> None:
         failure = self._active_failure(now)
@@ -589,7 +664,16 @@ class IBVSControlNode(Node):
             if failure == 'STEREO_DETECTION_LOST' and self._within_tracking_grace():
                 self._hold_zero_active(now)
             else:
-                self._begin_stop(failure)
+                detail = None
+                if failure == 'STEREO_DETECTION_LOST':
+                    loss_sec = self._tracking_loss_duration()
+                    loss_ms = loss_sec * 1000.0 if loss_sec is not None else -1.0
+                    detail = (
+                        f'cam1_found={self.cam1_found}, cam2_found={self.cam2_found}, '
+                        f'loss_ms={loss_ms:.1f}, grace_ms={self.tracking_loss_grace * 1000.0:.1f}, '
+                        f'error={self.last_tracking_error}'
+                    )
+                self._begin_stop(failure, detail=detail)
             return
 
         if self.consecutive_valid < self.valid_recovery_frames:
@@ -641,6 +725,7 @@ class IBVSControlNode(Node):
 
     def publish_status(self) -> None:
         now = self._clock_ns()
+        loss_sec = self._tracking_loss_duration()
         report = {
             'phase': self.phase,
             'active': self.phase == Phase.ACTIVE,
@@ -661,6 +746,7 @@ class IBVSControlNode(Node):
             'target_pixels': self.target.tolist() if self.target is not None else None,
             'jacobian': np.asarray(self.est.J).tolist(),
             'loaded_calibration': self.loaded_calibration,
+            'overwrite_calibration': self.overwrite_calibration,
             'disable_accepted': self.disable_accepted,
             'disable_error': self.disable_error,
             'max_publish_gap_ms': self.max_publish_gap_ms,
@@ -668,6 +754,8 @@ class IBVSControlNode(Node):
             'cam1_found': self.cam1_found,
             'cam2_found': self.cam2_found,
             'tracking_error': self.last_tracking_error,
+            'tracking_loss_grace_ms': self.tracking_loss_grace * 1000.0,
+            'tracking_loss_duration_ms': loss_sec * 1000.0 if loss_sec is not None else None,
             'detection_failures': self.detection_failures,
             'interpolation_failures': self.interpolation_failures,
             'tracking_parse_failures': self.tracking_parse_failures,

@@ -61,8 +61,8 @@ aruco:
 # limits, NOT a validated safety envelope for the physical UR5e/racket.
 ibvs_control:
   control_hz: 60.0
-  joint_velocity_lowpass_hz: 10.0
-  max_data_age_sec: 0.5 # admissible data missing.
+  joint_velocity_lowpass_hz: 20.0
+  max_data_age_sec: 10.0 # admissible data missing.
   tracking_loss_grace_sec: 0.05
   max_pair_gap_sec: 0.10
   forgetting: 0.995
@@ -78,9 +78,9 @@ ibvs_control:
 # Supervised warm-up configuration. No motion is triggered by these settings.
 warmup:
   enabled: true  # Explicit opt-in only after collision and ownership checks.
-  initial_joints_rad: [-0.35, -0.175, -1.22, 4.71, -4.26, -1.571]
+  initial_joints_rad: [-0.13, -0.28, -0.94, 4.26, -4.71, -1.571]
   random_range_deg: 10.0
-  duration_sec: 50.0  # Allowed range 10 to 30 seconds.
+  duration_sec: 30.0  # Allowed range 10 to 30 seconds.
   random_seed: 42
   movej_speed_rad_s: 1.0
   movej_acceleration_rad_s2: 1.0
