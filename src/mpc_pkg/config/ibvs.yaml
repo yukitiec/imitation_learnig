@@ -22,14 +22,14 @@ template_matching:
 aruco:
   dictionary: DICT_4X4_50
   # Enable CLAHE only when uneven lighting makes detection unreliable.
-  high_contrast: false # true If markers sit in harsh shadows or low-contrast environments
+  high_contrast: true # true is recommended. true If markers sit in harsh shadows or low-contrast environments
   clahe_clip_limit: 2.0
   detector_parameters:
     adaptiveThreshWinSizeMin: 3
-    adaptiveThreshWinSizeMax: 29 # default : 23 ~ 53, Increase if large markers close to the camera or images with uneven shadows
+    adaptiveThreshWinSizeMax: 41 # default : 23 ~ 53, Increase if large markers close to the camera or images with uneven shadows
     # Higher `adaptiveThreshWinSizeMax` value can increase processing time because OpenCV evaluates additional threshold-window sizes.
     adaptiveThreshWinSizeStep: 10
-    minMarkerPerimeterRate: 0.03 # default : 0.03, If markers appear very small in the frame, reduce the value.
+    minMarkerPerimeterRate: 0.01 # default : 0.03, If markers appear very small in the frame, reduce the value.
     # Lower `minMarkerPerimeterRate` value can increase the number of small contours considered.
     cornerRefinementMethod: SUBPIX
   # Physical marker IDs: 11 cm x 11 cm front and back markers only.

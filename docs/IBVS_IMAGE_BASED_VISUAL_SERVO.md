@@ -68,17 +68,56 @@ outputs/ibvs_tracking/
 		- top-side aruco marker's size is 2cm-by-2cm, and backside aruco marker's size is 10cm-by-10cm, so to maintain the consistency, size-based selection would be better.
 
 ### Step 3 : Real-time tracking
+- I need to improve tracking performance of Aruco markers, and top and side aruco markers are too small to detect, so I removed them. Thus, I have two aruco markers on back and front side, whose width and height are 11 cm.
+- My software measures includes three things according to my survey.
+	- 1. reduce the target aruco markers to two, ID=0 (back), and ID=1 (front).
+	- 2. add optional cv2.createCLAHE() to enhance image constrast by setting `high_contrast : true` in `config/ibvs.yaml`
+	- 3. increase adaptiveThreshWinSizeMax from 23 to 53, and reduce minMarkerPerimeterRate from 0.03 to 0.01.
+```text
+need to improve detection performance of aruco marker
+→ side and top are too small to detect
+→ do not track and just focus on front and back sides.
+
+to improve detection performance
+→ fast shutter speed and largest gain
+→ exposure time = 6000 mus + img gain = 20
+→ need to find the outer block
+→ background should be white than green
+→ add white margin
+
+detection parameters
+= adaptiveThreshWinSizeMax from 23 to 53
+minMarkerPerimeterRate. If markers appear very small in the frame (far away), decrease minMarkerPerimeterRate(default 0.03) to 0.01 so the detector does not discard small contours.
+
+Apply CLAHE for uneven lighting. If markers sit in harsh shadows or low-contrast environments, convert the frame to grayscale and apply Contrast Limited Adaptive Histogram Equalization (cv2.createCLAHE()) before calling detectMarkers().
+
+todo
+1. aruco marker
+→ white background (todo tonight)
+
+2. reduce exposure time to 8000 mus or 6000 mus, and set gain to
+
+3. large markers close to the camera or images with uneven shadows, 
+- increase adaptiveThreshWinSizeMax (e.g., from the default 23 up to 53 or higher) and adaptiveThreshWinSizeStep.: adaptiveThreshWinSizeMax from 23 to 53
+- minMarkerPerimeterRate(default 0.03) to 0.01 
+
+4. increase contrast : Apply CLAHE for uneven lighting. If markers sit in harsh shadows or low-contrast environments, convert the frame to grayscale and apply Contrast Limited Adaptive Histogram Equalization (cv2.createCLAHE()) before calling detectMarkers().
+```
+- configuration file : `mpc_pkg/config/ibvs.yaml` : need to update while keeping original settings and comments.
+- runtime_core module : `mpc_pkg/mpc_pkg/ibvs/runtime_core.py` : maybe need to update
 - for ball tracking : `mpc_pkg/mpc_pkg/ibvs/template_matching.py`
-- for racket tracking : `mpc_pkg/mpc_pkg/ibvs/aruco_detection.py` : need to implement
-	- To enhance the robustness of hitting plane estimation, which is front side of the racket (horizontal coordinates of backside is same as the front, so I also use back side for hitting position adjustment), I have attached five aruco markers to back, front, top, right and left sides of the racket, and formulate how to compute the center of mass even when neighther front and back side is detected. Moreover, for camera 1 and camera 2, the point of view is different, so which aruco marker is prioritized is different, so I accordingly change the priority for each camera. Please fully refactor  `mpc_pkg/mpc_pkg/ibvs/aruco_detection.py`, `mpc_pkg/mpc_pkg/ibvs/runtime_core.py`, `mpc_pkg/tracking_node.py` and `mpc_pkg/config/ibvs.yaml` by referring to the attached specifications.
-	I assume that Aruco marker detected center position corresponds to the center of marker, and xy-axis is always same as in the attached figures.
-	- please leave original and meaningful comments, and maintain human-readable format
-- `mpc_pkg/tracking_node.py` : need to implement
+- for racket tracking : `mpc_pkg/mpc_pkg/ibvs/aruco_detection.py` : need to update
+		- track the designated markers, if the id is vacant, the system skip detecting the aruco markers.
+		- Therefore, you just need to add skip mechanism if aruco marker ID is not designated in yaml file. 
+		- please leave original and meaningful comments, and maintain human-readable format
+		- apply image equalization if `high_contrast : true`.
+		- set aruco detection parameters properly.
+- `mpc_pkg/tracking_node.py` : maybe need to update
 	- track ball and racket simultaneously.
 		- ball detection by template matching is about 100 Hz.
 		- aruco marker-based racket detection.
 		- two threads are necessary for cam 1 and cam 2.
-- `mpc_pkg/display_node.py` : need to implement
+- `mpc_pkg/display_node.py` : already implemented
 	- dashboard is displayed if `show_img : true` in `/mpc_pkg/config/ibvs.yaml`.
 	- real-time data is saved.
 		- tracked ball and racket pose transition in pixel.
@@ -86,7 +125,7 @@ outputs/ibvs_tracking/
 	- dashboard is saved with overlaid tracked bounding box and center position as .mp4 file.
 - `cam_pkg/src/cam_publish_node.cpp` : already implemented.
 	- synchronized images are published.
-- `mpc_pkg/launch/tracking.launch.py` : need to implement
+- `mpc_pkg/launch/tracking.launch.py` : not need to update because all yaml file and launching nodes are already mature.
 	- ros2 run three nodes.
 
 - Build
@@ -96,7 +135,7 @@ cd /workspace && colcon build \
   --symlink-install
 
 cd /workspace && colcon build \
-  --packages-select  mpc_pkg \
+  --packages-select  mpc_pkg ur_pkg cam_pkg \
   --symlink-install
 
 source install/setup.bash
