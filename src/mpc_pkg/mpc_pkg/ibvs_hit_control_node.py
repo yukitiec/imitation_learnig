@@ -34,8 +34,7 @@ ZERO = np.zeros(6, dtype=float)
 class IBVSControlNode(Node):
     def __init__(self):
         super().__init__('ibvs_hit_control_node')
-        path = Path(self.declare_parameter(
-            'config_path', '/workspace/src/mpc_pkg/config/ibvs.yaml').value)
+        path = Path(self.declare_parameter('config_path', '/workspace/src/mpc_pkg/config/ibvs.yaml').value)
         cfg = yaml.safe_load(path.read_text())
         if not isinstance(cfg, dict):
             raise ValueError('IBVS configuration must be a YAML mapping')
@@ -45,12 +44,10 @@ class IBVSControlNode(Node):
         safety = cfg.get('safety_filter', {})
         self.calibration_path = Path(self.warmup_cfg.get(
             'jacobian_file', '/workspace/outputs/ibvs_runtime/calibrated_jacobian.yaml'))
-        self.est = OnlineJacobianEstimator(self.cfg['forgetting'],
-                                           self.cfg['covariance'],
+        self.est = OnlineJacobianEstimator(self.cfg['forgetting'], self.cfg['covariance'],
                                            self.cfg['min_joint_motion_rad'])
         self.controller = IBVSController(self.cfg['gain'], self.cfg['damping'],
-                                         self.cfg['max_joint_velocity_rad_s'],
-                                         self.cfg['tolerance_px'])
+                                         self.cfg['max_joint_velocity_rad_s'], self.cfg['tolerance_px'])
         self.velocity_limit = self._limit(safety.get('maximum_joint_velocity', [0.1] * 6), 'velocity')
         self.acceleration_limit = self._limit(safety.get('maximum_joint_acceleration', [0.5] * 6), 'acceleration')
         self.hz = float(self.cfg['control_hz'])
@@ -61,12 +58,7 @@ class IBVSControlNode(Node):
         self.joint_filter_hz = float(self.cfg['joint_velocity_lowpass_hz'])
         self.tracking_loss_grace = 0.05
         self.valid_recovery_frames = 2
-
-        # A target is usable only while the prediction is fresh and accepted.
-        # Require at least two updates per second at this default 0.15 s age.
-        self.prediction_max_age = float(ac.get('max_tracking_age_sec', 0.15))
-        self.prediction_max_age = min(self.prediction_max_age, 0.20)
-        # Permit small cross-node delivery lag, never a different flight history.
+        self.prediction_max_age = min(float(ac.get('max_tracking_age_sec', 0.15)), 0.20)
         self.prediction_tracking_lag_sec = min(self.prediction_max_age, 0.10)
         self.time_min = float(ac.get('time_min_to_target', 0.05))
         self.time_max = float(ac.get('time_max_to_target', 2.0))
@@ -79,28 +71,21 @@ class IBVSControlNode(Node):
         self.phase = 'IDLE'
         self.reason = 'STARTUP'
         self.joints = deque(maxlen=3000)
-        self.previous = None
-        self.latest = None
-        self.target = None
-        self.manual_target = None
+        self.previous = self.latest = self.target = self.manual_target = None
         self.tracking_valid = False
         self.tracking_invalid_since = None
         self.consecutive_valid = 0
         self.cam1_found = self.cam2_found = False
-        self.detection_failures = 0
-        self.interpolation_failures = 0
-        self.tracking_parse_failures = 0
+        self.detection_failures = self.interpolation_failures = self.tracking_parse_failures = 0
         self.last_tracking_error = None
         self.driver_enabled = False
         self.driver_mode = None
         self.last_driver_time = self.last_mode_time = None
-        self.last_joint_time = self.last_image_time = None
-        self.last_tracking_stamp = None
+        self.last_joint_time = self.last_image_time = self.last_tracking_stamp = None
         self.velocity = ZERO.copy()
         self.last_command = ZERO.copy()
         self.last_command_ns = None
-        self.last_error_px = None
-        self.last_residual_px = self.last_processing_ms = None
+        self.last_error_px = self.last_residual_px = self.last_processing_ms = None
         self.last_control_processing_ms = None
         self.loaded_calibration = False
         self.stop_started = None
@@ -110,9 +95,7 @@ class IBVSControlNode(Node):
         self.disable_error = None
         self.last_publish_mono = None
         self.max_publish_gap_ms = 0.0
-
-        self.prediction_stamp = None
-        self.prediction_received_mono = None
+        self.prediction_stamp = self.prediction_received_mono = None
         self.prediction_accepted = False
         self.prediction_reason = 'NO_PREDICTION'
         self.prediction_times = {}
@@ -120,10 +103,10 @@ class IBVSControlNode(Node):
         self.prediction_enabled = False
 
         self.pub = self.create_publisher(Float64MultiArray, '/robot_qdot_cmd', 10)
-        # Separate status topic avoids confusing manual and hitting controllers.
         self.status_pub = self.create_publisher(String, '/ibvs_hit/control_status', 10)
         self.joint_sub = self.create_subscription(JointState, '/q_robot', self.on_joint, qos_profile_sensor_data)
-        self.track_sub = self.create_subscription(String, cfg['runtime']['tracking_topic'], self.on_tracking, qos_profile_sensor_data)
+        self.track_sub = self.create_subscription(String, cfg['runtime']['tracking_topic'],
+                                                   self.on_tracking, qos_profile_sensor_data)
         self.target_sub = self.create_subscription(String, '/ibvs/manual_target', self.on_target, 10)
         self.prediction_sub = self.create_subscription(String, '/ibvs/adaptive_prediction', self.on_prediction, 10)
         self.driver_sub = self.create_subscription(Bool, '/ur_driver/enabled', self.on_driver, 10)
@@ -134,7 +117,6 @@ class IBVSControlNode(Node):
         self.save_srv = self.create_service(Trigger, '/ibvs_hit/save_jacobian', self.save_calibration)
         self.timer = self.create_timer(1.0 / self.hz, self.tick)
         self.diagnostic_timer = self.create_timer(0.2, self.publish_status)
-
         # Hitting requires a previously validated calibration; never learn here.
         if self.calibration_path.is_file():
             try:
@@ -145,7 +127,7 @@ class IBVSControlNode(Node):
                 self.get_logger().info(f'Loaded Jacobian: {self.calibration_path}')
             except Exception as exc:
                 self.get_logger().error(f'Calibration rejected: {exc}')
-        self.get_logger().warning('Hitting IBVS IDLE; prediction gate and explicit PRE_ENABLE required')
+        self.get_logger().warning('Hitting IBVS IDLE; no warm-up; explicit PRE_ENABLE required')
 
     @staticmethod
     def _limit(value, name):
@@ -162,8 +144,7 @@ class IBVSControlNode(Node):
         return stamp is not None and 0 <= now - stamp < age * 1e9
 
     def _fresh(self, now):
-        return (self._recent(self.last_joint_time, now, self.data_age)
-                and self._recent(self.last_image_time, now, self.data_age))
+        return self._recent(self.last_joint_time, now, self.data_age) and self._recent(self.last_image_time, now, self.data_age)
 
     def _driver_fresh(self, now):
         return self._recent(self.last_driver_time, now, 1.0)
@@ -184,8 +165,9 @@ class IBVSControlNode(Node):
     def on_mode(self, msg):
         self.driver_mode = msg.data
         self.last_mode_time = self._clock_ns()
-        if msg.data in ('WARMUP', 'WARMUP_STOPPING') and self.phase in ('PRE_ENABLE', 'ACTIVE'):
-            self._begin_stop('DRIVER_WARMUP')
+        # Startup positioning is also an exclusive moveJ owner.
+        if msg.data in ('WARMUP', 'WARMUP_STOPPING', 'INITIALIZING', 'INITIAL_STOPPING') and self.phase in ('PRE_ENABLE', 'ACTIVE'):
+            self._begin_stop('DRIVER_POSITIONING')
 
     def on_joint(self, msg):
         if len(msg.position) != 6:
@@ -211,7 +193,7 @@ class IBVSControlNode(Node):
         return None
 
     def _invalidate_tracking(self, reason):
-        # Keep the last valid feature only for diagnostics, never for motion.
+        # Keep last valid features for diagnostics, but NEVER command from them.
         self.tracking_valid = False
         self.consecutive_valid = 0
         self.previous = None
@@ -251,8 +233,7 @@ class IBVSControlNode(Node):
                 old_t, old_q, old_s = self.previous
                 dt = (stamp - old_t) * 1e-9
                 if 0 < dt <= self.max_gap:
-                    dq, ds = q - old_q, s - old_s
-                    self.last_residual_px = float(np.linalg.norm(ds - self.est.J @ dq))
+                    self.last_residual_px = float(np.linalg.norm((s - old_s) - self.est.J @ (q - old_q)))
                     # The loaded calibration is frozen during hitting.
             self.previous = (stamp, q, s)
         except (ValueError, KeyError, TypeError, IndexError) as exc:
@@ -270,24 +251,16 @@ class IBVSControlNode(Node):
             pass
 
     def on_prediction(self, msg):
-        """Validate each synchronized prediction, rejecting both cameras together.
-
-        The producer publishes diagnostics on every frame, even when it does
-        not publish a manual target. That negative evidence must invalidate
-        any previously accepted target immediately.
-        """
-        received = monotonic()
+        """Invalidate previously accepted targets on new negative prediction evidence."""
         try:
             data = json.loads(msg.data)
             stamp = int(data['stamp_ns'])
-            # Ignore duplicate or reordered packets without invalidating a newer fit.
             if stamp <= 0 or (self.prediction_stamp is not None and stamp <= self.prediction_stamp):
                 return
             self.prediction_stamp = stamp
-            self.prediction_received_mono = received
+            self.prediction_received_mono = monotonic()
             self.prediction_accepted = False
-            self.prediction_target = None
-            self.target = None
+            self.prediction_target = self.target = None
             self.prediction_times = {}
             self.prediction_enabled = bool(data.get('enabled', False))
             if not self.prediction_enabled:
@@ -313,6 +286,8 @@ class IBVSControlNode(Node):
             self.prediction_accepted = True
             self.prediction_reason = 'ACCEPTED'
         except (ValueError, TypeError, KeyError, IndexError) as exc:
+            self.prediction_accepted = False
+            self.prediction_target = self.target = None
             self.prediction_reason = str(exc)
             if self.phase == 'ACTIVE':
                 self._begin_stop(f'PREDICTION_INVALID: {exc}')
@@ -326,13 +301,25 @@ class IBVSControlNode(Node):
             return f'PREDICTION_REJECTED: {self.prediction_reason}'
         if (self.last_tracking_stamp is None or self.prediction_stamp is None or
                 self.prediction_stamp > self.last_tracking_stamp or
-                (self.last_tracking_stamp - self.prediction_stamp) * 1e-9 >
-                self.prediction_tracking_lag_sec):
+                (self.last_tracking_stamp - self.prediction_stamp) * 1e-9 > self.prediction_tracking_lag_sec):
             return 'PREDICTION_NOT_CURRENT_TRACKING_FRAME'
         return None
 
+    def _pre_enable_failure(self, now):
+        # PRE_ENABLE is a zero-only heartbeat. A flying ball is NOT required.
+        if self.phase != 'IDLE':
+            return f'PHASE_{self.phase}'
+        if self.driver_enabled or self.driver_mode != 'DISABLED':
+            return 'DRIVER_NOT_DISABLED'
+        if not self._driver_fresh(now) or not self._recent(self.last_mode_time, now, 1.0):
+            return 'DRIVER_STATUS_STALE'
+        if not self._jacobian_ready():
+            return 'CALIBRATION_NOT_LOADED'
+        if not self._recent(self.last_joint_time, now, self.motion_joint_age):
+            return 'JOINT_STATE_STALE'
+        return None
+
     def _active_failure(self, now):
-        # Prediction validity is independent of the generic tracking freshness.
         if not self.driver_enabled:
             return 'DRIVER_DISABLED'
         if not self._driver_fresh(now):
@@ -402,20 +389,14 @@ class IBVSControlNode(Node):
                 self._begin_stop('PRE_ENABLE_CANCELED')
             response.success, response.message = True, self.phase
             return response
-        now = self._clock_ns()
-        ready = (self.phase == 'IDLE' and not self.driver_enabled and
-                 self.driver_mode == 'DISABLED' and self._driver_fresh(now) and
-                 self._recent(self.last_mode_time, now, 1.0) and self._fresh(now) and
-                 self.tracking_valid and self.consecutive_valid >= self.valid_recovery_frames and
-                 self._jacobian_ready() and self._prediction_failure() is None)
-        response.success = bool(ready)
-        if ready:
+        failure = self._pre_enable_failure(self._clock_ns())
+        response.success = failure is None
+        if response.success:
             self.phase = 'PRE_ENABLE'
             self.reason = 'PRE_ENABLE_REQUESTED'
             self.last_command[:] = 0
             self.last_command_ns = None
-        response.message = ('PRE_ENABLE: zero heartbeat' if ready else
-                            'Not ready: disabled driver, stereo tracking, loaded Jacobian or fresh accepted prediction')
+        response.message = 'PRE_ENABLE: zero heartbeat' if response.success else f'PRE_ENABLE rejected: {failure}'
         return response
 
     def set_active(self, request, response):
@@ -424,20 +405,20 @@ class IBVSControlNode(Node):
                 self._begin_stop('MANUAL_DEACTIVATION')
             response.success, response.message = True, self.phase
             return response
-        now = self._clock_ns()
-        failure = self._active_failure(now)
+        failure = self._active_failure(self._clock_ns())
         if failure is None and not self.tracking_valid:
             failure = 'STEREO_DETECTION_LOST'
         if failure is None and self.consecutive_valid < self.valid_recovery_frames:
             failure = 'TRACKING_RECOVERY_PENDING'
-        ready = self.phase == 'PRE_ENABLE' and failure is None
-        response.success = bool(ready)
-        if ready:
+        if failure is None and self.phase != 'PRE_ENABLE':
+            failure = f'PHASE_{self.phase}'
+        response.success = failure is None
+        if response.success:
             self.phase = 'ACTIVE'
             self.reason = 'ACTIVATED'
             self.last_command[:] = 0
-            self.last_command_ns = now
-        response.message = 'ACTIVE' if ready else f'Activation rejected: phase={self.phase}, reason={failure}'
+            self.last_command_ns = self._clock_ns()
+        response.message = 'ACTIVE' if response.success else f'Activation rejected: {failure}'
         return response
 
     def save_calibration(self, request, response):
@@ -450,8 +431,7 @@ class IBVSControlNode(Node):
         self.pub.publish(Float64MultiArray(data=np.asarray(cmd, dtype=float).tolist()))
         now = monotonic()
         if self.last_publish_mono is not None:
-            self.max_publish_gap_ms = max(self.max_publish_gap_ms,
-                                          (now - self.last_publish_mono) * 1000)
+            self.max_publish_gap_ms = max(self.max_publish_gap_ms, (now - self.last_publish_mono) * 1000)
         self.last_publish_mono = now
 
     def tick(self):
@@ -495,10 +475,10 @@ class IBVSControlNode(Node):
                 except Exception as exc:
                     self._begin_stop(f'CONTROL_ERROR: {exc}')
         elif self.phase == 'PRE_ENABLE':
-            if self.driver_mode in ('WARMUP', 'WARMUP_STOPPING'):
-                self._begin_stop('DRIVER_WARMUP')
+            if self.driver_mode in ('WARMUP', 'WARMUP_STOPPING', 'INITIALIZING', 'INITIAL_STOPPING'):
+                self._begin_stop('DRIVER_POSITIONING')
             else:
-                # Keep driver fresh with zero commands; never move before ACTIVE.
+                # No motion before explicit activation, even without a valid ball prediction.
                 self._publish_command(ZERO)
         if self.phase == 'STOPPING':
             self._stop_tick(now)
@@ -510,6 +490,7 @@ class IBVSControlNode(Node):
                   if self.prediction_received_mono is not None else None)
         report = {
             'phase': self.phase, 'active': self.phase == 'ACTIVE', 'reason': self.reason,
+            'pre_enable_failure': self._pre_enable_failure(now) if self.phase == 'IDLE' else None,
             'fresh': self._fresh(now), 'driver_enabled': self.driver_enabled,
             'driver_mode': self.driver_mode, 'driver_fresh': self._driver_fresh(now),
             'jacobian_ready': self._jacobian_ready(), 'samples': int(self.est.samples),
@@ -520,8 +501,7 @@ class IBVSControlNode(Node):
             'control_processing_ms': self.last_control_processing_ms,
             'racket_pixels': self.latest.tolist() if self.latest is not None else None,
             'target_pixels': self.target.tolist() if self.target is not None else None,
-            'jacobian': np.asarray(self.est.J).tolist(),
-            'loaded_calibration': self.loaded_calibration,
+            'jacobian': np.asarray(self.est.J).tolist(), 'loaded_calibration': self.loaded_calibration,
             'disable_accepted': self.disable_accepted, 'disable_error': self.disable_error,
             'max_publish_gap_ms': self.max_publish_gap_ms,
             'tracking_valid': self.tracking_valid, 'cam1_found': self.cam1_found,
@@ -530,8 +510,7 @@ class IBVSControlNode(Node):
             'interpolation_failures': self.interpolation_failures,
             'tracking_parse_failures': self.tracking_parse_failures,
             'consecutive_valid': self.consecutive_valid,
-            'image_age_ms': ((now - self.last_image_time) / 1e6
-                             if self.last_image_time is not None else None),
+            'image_age_ms': ((now - self.last_image_time) / 1e6 if self.last_image_time is not None else None),
             'motion_image_age_limit_ms': self.motion_image_age * 1000,
             'prediction_accepted': self.prediction_accepted,
             'prediction_reason': self.prediction_reason,

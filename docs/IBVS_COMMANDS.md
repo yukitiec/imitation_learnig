@@ -47,6 +47,29 @@ cd /workspace && python3 src/mpc_pkg/scripts/plot_ibvs_tracking.py \
 ## Holistic launch: motion-disabled preflight
 
 Terminal 1:
+- Make sure that this is `true` in `ur_pkg/config/ur_driver.yaml`
+	- `move_to_initial_on_start: false # true for learning-based control.`
+	- set initial configuration properly
+```yaml
+ur_driver_node:
+	# Remove dependency on the learning controller
+	synchronize_with_filter: false
+
+	move_to_initial_on_start: true # true for learning-based control.
+
+	# for ibvs_control_node. manual target reaching.
+	warmup_allowed: true
+	start_enabled: false
+	
+	init_joints:
+      - 0.0
+      - 0.0
+      - 0.0
+      - 4.712
+      - -4.722
+      - -1.571
+```
+
 ```bash
 ros2 run ur_pkg ur_driver_node --ros-args --params-file /workspace/src/ur_pkg/config/ur_driver.yaml
 ```

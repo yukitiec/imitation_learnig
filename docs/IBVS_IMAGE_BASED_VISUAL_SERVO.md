@@ -197,7 +197,17 @@ source install/setup.bash
 ```
 
 ## 1. Terminal 1: UR driver
+- update `ur_pkg/config/ur_driver.yaml`
+```yaml
+ur_driver_node:
+	# Remove dependency on the learning controller
+    synchronize_with_filter: false
+	
+	move_to_initial_on_start: false # true for learning-based control.
 
+    # for ibvs_control_node. manual target reaching.
+    warmup_allowed: true
+```
 ```bash
 ros2 run ur_pkg ur_driver_node --ros-args --params-file /workspace/src/ur_pkg/config/ur_driver.yaml
 ```
@@ -302,7 +312,6 @@ Verify six zeros before driver enable; expect `true` and `VELOCITY` before activ
 
 ```bash
 ros2 service call /ibvs/set_active std_srvs/srv/SetBool '{data: false}'
-c
 ros2 topic echo /ur_driver/motion_mode --once
 ros2 topic echo /q_robot --once
 ```

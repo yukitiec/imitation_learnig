@@ -32,21 +32,20 @@ ur_driver_node:
     singularity_stop_threshold: 0.018
 
     # for learning-based control : true to adjust initial configuration
-    move_to_initial_on_start: false # true for learning-based control.
+    move_to_initial_on_start: true # true for learning-based control.
     initial_move_speed: 0.5
     initial_move_acceleration: 0.5
     initial_move_tolerance: 0.02
 
-    init_joints:
-      - 0.0
-      - 0.0
-      - 0.0
-      - 4.712
-      - -4.722
-      - -1.571
+    # learning-based control
+    #init_joints: [0.0, 0.0, 0.0, 4.712, -4.722, -1.571]
+    # IBVS-based control
+    init_joints: [-0.52, 0.0, -0.99, 4.31, -4.19, -1.571]
 
     # for war-up
-    warmup_allowed: true
+    warmup_allowed: false
+    # for ibvs_control_node. manual target reaching.
+    #warmup_allowed: true
     warmup_initial_joints: [-0.52, 0.0, -0.99, 4.31, -4.19, -1.571]
     warmup_range_deg: 10.0
     warmup_duration_sec: 30.0
