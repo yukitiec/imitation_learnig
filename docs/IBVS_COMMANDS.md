@@ -47,7 +47,7 @@ cd /workspace && python3 src/mpc_pkg/scripts/plot_ibvs_tracking.py \
 ## Holistic launch: motion-disabled preflight
 
 Terminal 1:
-- Make sure that this is `true` in `ur_pkg/config/ur_driver.yaml`
+- Make sure that this is `true` in `ur_pkg/config/ur_driver.yaml` and `mpc_pkg/config/ibvs.yaml`
 	- `move_to_initial_on_start: false # true for learning-based control.`
 	- set initial configuration properly
 ```yaml

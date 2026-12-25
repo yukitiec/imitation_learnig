@@ -1,4 +1,4 @@
-"""Per-camera ball ZNCC+BGS and ArUco tracker; no robot commands.
+"""Per-camera selectable ball and ArUco tracker; no robot commands.
 
 A valid, explicitly selected ball search ROI is mandatory. ArUco racket
 tracking continues on the complete camera image independently of ball ROI.
@@ -9,6 +9,7 @@ from time import perf_counter
 import numpy as np
 
 from .template_matching import TemplateMatcher
+from .circle_detection import CircleDetector
 from .aruco_detection import RacketArucoDetector
 from .ball_refinement import BallRefiner
 from .search_roi import load_roi
@@ -17,6 +18,9 @@ from .search_roi import load_roi
 class CameraTracker:
     def __init__(self, cfg, camera, config_dir):
         tm = cfg['template_matching']
+        self.detection_ball = str(cfg.get('detection_ball', 'template_matching')).lower()
+        if self.detection_ball not in ('template_matching', 'circle'):
+            raise ValueError('detection_ball must be template_matching or circle')
         root = Path(tm['template_root'])
         if not root.is_absolute():
             root = (Path(config_dir) / root).resolve()
@@ -29,18 +33,27 @@ class CameraTracker:
             self.roi_path = (Path(config_dir) / self.roi_path).resolve()
         self.roi = load_roi(self.roi_path, camera)
 
-        self.ball = TemplateMatcher(
-            root,
-            threshold=float(tm.get('theta_zncc', 0.75)),
-            mode_detection=tm.get('mode_detection', 'ROI_BASED'),
-            scale_search=float(tm.get('scale_search', 3)),
-            use_cropped=bool(tm.get('use_cropped', True)),
-            greedy=bool(tm.get('greedy', True)),
-            verify_interval=int(tm.get('verify_interval', 15)),
-            objects=('ball',),
-            search_roi=self.roi,
-            frame_lost=int(tm.get('frame_lost', 3)),
-        )
+        if self.detection_ball == 'circle':
+            circle_cfg = cfg.get('circle_detection', {})
+            self.ball = CircleDetector(
+                brightness_circle=circle_cfg.get('brightness_circle', 100),
+                minimum_size_circle=circle_cfg.get('minimum_size_circle', 10),
+                circularity_circle=circle_cfg.get('circularity_circle', 0.25),
+                search_roi=self.roi,
+            )
+        else:
+            self.ball = TemplateMatcher(
+                root,
+                threshold=float(tm.get('theta_zncc', 0.75)),
+                mode_detection=tm.get('mode_detection', 'ROI_BASED'),
+                scale_search=float(tm.get('scale_search', 3)),
+                use_cropped=bool(tm.get('use_cropped', True)),
+                greedy=bool(tm.get('greedy', True)),
+                verify_interval=int(tm.get('verify_interval', 15)),
+                objects=('ball',),
+                search_roi=self.roi,
+                frame_lost=int(tm.get('frame_lost', 3)),
+            )
         # DetectorParameters are applied inside RacketArucoDetector.
         self.racket = RacketArucoDetector(cfg['aruco'], camera)
         self.refiner = (
@@ -48,10 +61,8 @@ class CameraTracker:
                 tm.get('scale_refine_bgs', 3),
                 tm.get('iou_regine_bgs', 0.25),
                 tm.get('replace_refine_bgs', False),
-                tm.get('scale_refine_template_min', 0.5),
-                tm.get('scale_refine_template_max', 2.0),
             )
-            if tm.get('refine_bgs', False) else None
+            if self.detection_ball == 'template_matching' and tm.get('refine_bgs', False) else None
         )
 
     def set_roi(self, roi):
@@ -98,6 +109,8 @@ class CameraTracker:
                 'score': float(ball.score) if np.isfinite(ball.score) else None,
                 'template': ball.template,
                 'bgs_refined': refined,
+                'detection_method': self.detection_ball,
+                'circularity': float(ball.circularity) if self.detection_ball == 'circle' and ball.found else None,
             },
             'racket': {
                 'found': racket.found,

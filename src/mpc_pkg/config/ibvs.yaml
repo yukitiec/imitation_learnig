@@ -1,5 +1,5 @@
 # IBVS Step 3: image-space measurements; no robot motion commands.
-show_img: false
+show_img: true
 runtime:
   input_topic: /camera/synchronized_images
   tracking_topic: /ibvs/tracking_json
@@ -11,6 +11,12 @@ runtime:
   record_video: true
   # XIMEA synchronized pair only; Realsense RGB/depth is not stereo.
   require_ximea: true
+
+detection_ball: template_matching  # template_matching | circle
+circle_detection:
+  brightness_circle: 100
+  minimum_size_circle: 10  # require bbox width AND height > 10 px
+  circularity_circle: 0.5
 template_matching:
   template_root: ../mpc_pkg/ibvs/template
   use_cropped: true
@@ -25,8 +31,8 @@ template_matching:
   # search region for ball detection.
   search_roi_file: /workspace/src/mpc_pkg/config/search_roi.csv
   refine_bgs: true # refine template matching results according to background subtractin.
-  scale_refine_bgs: 3.0 # scale around the template matching region.
-  iou_regine_bgs: 0.25 # minimum IOU threshold to adopt the image.
+  scale_refine_bgs: 2.0 # scale around the template matching region.
+  iou_regine_bgs: 0.5 # minimum IOU threshold to adopt the image.
   # Relative to the original cropped template
   replace_refine_bgs: false #false is recommended. true leads to local minimum. update the template image.
   scale_refine_template_min: 0.5 # minimum scale for the updated template
@@ -103,7 +109,7 @@ ibvs_control:
 
 # Supervised warm-up configuration. No motion is triggered by these settings.
 warmup:
-  enabled: true # Explicit opt-in only after collision and ownership checks.
+  enabled: false # Explicit opt-in only after collision and ownership checks.
   initial_joints_rad: [-0.52, 0.0, -0.99, 4.31, -4.19, -1.571]
   random_range_deg: 10.0
   duration_sec: 30.0 # Allowed range 10 to 30 seconds.
@@ -129,3 +135,5 @@ adaptive_target:
   min_downward_velocity_px_s: 0.0 # a_i threshold.
   time_min_to_target: 0.05 # seconds
   time_max_to_target: 1.0 # seconds 
+  hit_arm_valid_frames: 2
+  hit_arm_timeout_sec: 100.0 # wait for up to 100s
