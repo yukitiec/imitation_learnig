@@ -1,14 +1,10 @@
-"""Dual-camera hitting IBVS with prediction-gated motion and UR-driver stop handoff.
+"""Dual-camera hitting IBVS with prediction gating and explicit UR-driver handoff.
 
-IDLE sends no commands. PRE_ENABLE sends zero velocity until explicitly
-activated. ACTIVE sends bounded IBVS commands only with a fresh, accepted,
-matching stereo flight prediction. STOPPING sends zeros and asynchronously
-requests driver disable, then waits for DISABLED.
-Never bypass the UR driver's own command watchdog or safety stop.
-
-Prediction is authoritative: /ibvs/manual_target remains subscribed for
-compatibility/diagnostics, but cannot authorize motion or replace a validated
-prediction. This avoids a stale target surviving prediction rejection.
+IDLE publishes nothing; PRE_ENABLE publishes zero qdot; ARMED publishes zero
+qdot while waiting for a valid flight; ACTIVE publishes bounded IBVS commands
+only with valid stereo tracking and an accepted fresh prediction.
+STOPPING publishes zeros, asynchronously disables the driver, and waits for
+DISABLED. Hitting uses a previously calibrated Jacobian; it never runs warm-up.
 """
 import json
 import math
@@ -31,10 +27,35 @@ CAMERAS = ('cam1', 'cam2')
 ZERO = np.zeros(6, dtype=float)
 
 
+def json_safe(value):
+    """Convert NumPy diagnostic values to strict JSON without crashing timers.
+
+    Non-finite diagnostic numbers become null. Never apply this conversion to
+    motion commands or to prediction validity checks.
+    """
+    if isinstance(value, np.ndarray):
+        return json_safe(value.tolist())
+    if isinstance(value, (np.bool_, bool)):
+        return bool(value)
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.floating, float)):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, dict):
+        return {str(key): json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(item) for item in value]
+    if value is None or isinstance(value, (str, int)):
+        return value
+    raise TypeError(f'Unsupported diagnostic value: {type(value).__name__}')
+
+
 class IBVSControlNode(Node):
     def __init__(self):
         super().__init__('ibvs_hit_control_node')
-        path = Path(self.declare_parameter('config_path', '/workspace/src/mpc_pkg/config/ibvs.yaml').value)
+        path = Path(self.declare_parameter(
+            'config_path', '/workspace/src/mpc_pkg/config/ibvs.yaml').value)
         cfg = yaml.safe_load(path.read_text())
         if not isinstance(cfg, dict):
             raise ValueError('IBVS configuration must be a YAML mapping')
@@ -101,6 +122,13 @@ class IBVSControlNode(Node):
         self.prediction_times = {}
         self.prediction_target = None
         self.prediction_enabled = False
+        self.valid_prediction_frames = 0
+        self.required_prediction_frames = max(2, int(ac.get('hit_arm_valid_frames', 2)))
+        self.accepted_target_updates = 0
+        self.armed_since = None
+        self.armed_timeout_sec = float(ac.get('hit_arm_timeout_sec', 15.0))
+        if not math.isfinite(self.armed_timeout_sec) or self.armed_timeout_sec <= 0:
+            raise ValueError('hit_arm_timeout_sec must be positive')
 
         self.pub = self.create_publisher(Float64MultiArray, '/robot_qdot_cmd', 10)
         self.status_pub = self.create_publisher(String, '/ibvs_hit/control_status', 10)
@@ -151,22 +179,22 @@ class IBVSControlNode(Node):
 
     def _valid_jacobian(self):
         j = np.asarray(self.est.J, dtype=float)
-        return j.shape == (4, 6) and np.isfinite(j).all()
+        return j.shape == (4, 6) and bool(np.isfinite(j).all())
 
     def _jacobian_ready(self):
-        return self.loaded_calibration and self._valid_jacobian()
+        return bool(self.loaded_calibration and self._valid_jacobian())
 
     def on_driver(self, msg):
         self.driver_enabled = bool(msg.data)
         self.last_driver_time = self._clock_ns()
-        if not self.driver_enabled and self.phase == 'ACTIVE':
+        if not self.driver_enabled and self.phase in ('ARMED', 'ACTIVE'):
             self._begin_stop('DRIVER_DISABLED')
 
     def on_mode(self, msg):
         self.driver_mode = msg.data
         self.last_mode_time = self._clock_ns()
         # Startup positioning is also an exclusive moveJ owner.
-        if msg.data in ('WARMUP', 'WARMUP_STOPPING', 'INITIALIZING', 'INITIAL_STOPPING') and self.phase in ('PRE_ENABLE', 'ACTIVE'):
+        if msg.data in ('WARMUP', 'WARMUP_STOPPING', 'INITIALIZING', 'INITIAL_STOPPING') and self.phase in ('PRE_ENABLE', 'ARMED', 'ACTIVE'):
             self._begin_stop('DRIVER_POSITIONING')
 
     def on_joint(self, msg):
@@ -260,8 +288,9 @@ class IBVSControlNode(Node):
             self.prediction_stamp = stamp
             self.prediction_received_mono = monotonic()
             self.prediction_accepted = False
-            self.prediction_target = self.target = None
             self.prediction_times = {}
+            # Keep the last accepted target for diagnostics, but never command
+            # from it after the prediction gate rejects or expires.
             self.prediction_enabled = bool(data.get('enabled', False))
             if not self.prediction_enabled:
                 raise ValueError('ADAPTIVE_PUBLICATION_DISABLED')
@@ -282,12 +311,15 @@ class IBVSControlNode(Node):
                 self.prediction_times[cam] = arrival
                 coords.extend(target.tolist())
             self.prediction_target = np.asarray(coords, dtype=float)
+            # Update the target ONLY on a fully validated stereo prediction.
             self.target = self.prediction_target.copy()
+            self.accepted_target_updates += 1
+            self.valid_prediction_frames += 1
             self.prediction_accepted = True
             self.prediction_reason = 'ACCEPTED'
         except (ValueError, TypeError, KeyError, IndexError) as exc:
             self.prediction_accepted = False
-            self.prediction_target = self.target = None
+            self.valid_prediction_frames = 0
             self.prediction_reason = str(exc)
             if self.phase == 'ACTIVE':
                 self._begin_stop(f'PREDICTION_INVALID: {exc}')
@@ -319,7 +351,8 @@ class IBVSControlNode(Node):
             return 'JOINT_STATE_STALE'
         return None
 
-    def _active_failure(self, now):
+    def _driver_motion_failure(self, now):
+        # These gates apply even while ARMED and publishing only zeros.
         if not self.driver_enabled:
             return 'DRIVER_DISABLED'
         if not self._driver_fresh(now):
@@ -328,12 +361,20 @@ class IBVSControlNode(Node):
             return 'DRIVER_NOT_IN_VELOCITY_MODE'
         if not self._recent(self.last_joint_time, now, self.motion_joint_age):
             return 'JOINT_STATE_STALE'
-        if not self._recent(self.last_image_time, now, self.motion_image_age):
-            return 'STEREO_TRACKING_AGE_EXCEEDED'
-        if self.latest is None:
-            return 'STEREO_TRACKING_MISSING'
         if not self._jacobian_ready():
             return 'JACOBIAN_INVALID'
+        return None
+
+    def _active_failure(self, now):
+        failure = self._driver_motion_failure(now)
+        if failure:
+            return failure
+        if not self._recent(self.last_image_time, now, self.motion_image_age):
+            return 'STEREO_TRACKING_AGE_EXCEEDED'
+        if not self.tracking_valid or self.latest is None:
+            return 'STEREO_TRACKING_MISSING'
+        if self.consecutive_valid < self.valid_recovery_frames:
+            return 'TRACKING_RECOVERY_PENDING'
         return self._prediction_failure()
 
     def _begin_stop(self, reason):
@@ -400,25 +441,30 @@ class IBVSControlNode(Node):
         return response
 
     def set_active(self, request, response):
+        """Arm an enabled driver without requiring a ball at service-call time.
+
+        Motion begins only after subsequent accepted stereo predictions. The
+        service response means ARMED, not that a trajectory is safe or moving.
+        """
         if not request.data:
             if self.phase != 'IDLE':
                 self._begin_stop('MANUAL_DEACTIVATION')
             response.success, response.message = True, self.phase
             return response
-        failure = self._active_failure(self._clock_ns())
-        if failure is None and not self.tracking_valid:
-            failure = 'STEREO_DETECTION_LOST'
-        if failure is None and self.consecutive_valid < self.valid_recovery_frames:
-            failure = 'TRACKING_RECOVERY_PENDING'
-        if failure is None and self.phase != 'PRE_ENABLE':
+        failure = self._driver_motion_failure(self._clock_ns())
+        if self.phase != 'PRE_ENABLE':
             failure = f'PHASE_{self.phase}'
         response.success = failure is None
         if response.success:
-            self.phase = 'ACTIVE'
-            self.reason = 'ACTIVATED'
+            self.phase = 'ARMED'
+            self.reason = 'WAITING_FOR_VALID_FLIGHT'
+            self.armed_since = monotonic()
+            self.valid_prediction_frames = 0
+            self.prediction_accepted = False
             self.last_command[:] = 0
-            self.last_command_ns = self._clock_ns()
-        response.message = 'ACTIVE' if response.success else f'Activation rejected: {failure}'
+            self.last_command_ns = None
+        response.message = ('ARMED: zero qdot until accepted stereo flight' if response.success
+                            else f'Arming rejected: {failure}')
         return response
 
     def save_calibration(self, request, response):
@@ -438,7 +484,24 @@ class IBVSControlNode(Node):
         start = perf_counter()
         now = self._clock_ns()
         self.last_error_px = None
-        if self.phase == 'ACTIVE':
+        if self.phase == 'ARMED':
+            # Never move on the act of arming. Require fresh predictions received
+            # AFTER arming and consecutive valid observations before moving.
+            failure = self._driver_motion_failure(now)
+            if failure:
+                self._begin_stop(failure)
+            elif monotonic() - self.armed_since > self.armed_timeout_sec:
+                self._begin_stop('ARMED_TIMEOUT')
+            elif (self._active_failure(now) is None and
+                  self.valid_prediction_frames >= self.required_prediction_frames):
+                self.phase = 'ACTIVE'
+                self.reason = 'VALID_FLIGHT_CONFIRMED'
+                self.last_command[:] = 0
+                self.last_command_ns = now
+                self._publish_command(ZERO)
+            else:
+                self._publish_command(ZERO)
+        elif self.phase == 'ACTIVE':
             failure = self._active_failure(now)
             if failure is None and not self.tracking_valid:
                 failure = 'STEREO_DETECTION_LOST'
@@ -485,6 +548,7 @@ class IBVSControlNode(Node):
         self.last_control_processing_ms = (perf_counter() - start) * 1000
 
     def publish_status(self):
+        """Publish diagnostics without allowing NumPy types to kill the executor."""
         now = self._clock_ns()
         age_ms = ((monotonic() - self.prediction_received_mono) * 1000
                   if self.prediction_received_mono is not None else None)
@@ -519,8 +583,18 @@ class IBVSControlNode(Node):
             'prediction_stamp_ns': self.prediction_stamp,
             'prediction_time_to_target_sec': self.prediction_times,
             'prediction_gate_failure': self._prediction_failure(),
+            'armed': self.phase == 'ARMED',
+            'armed_waiting_reason': self._active_failure(now) if self.phase == 'ARMED' else None,
+            'valid_prediction_frames': self.valid_prediction_frames,
+            'required_prediction_frames': self.required_prediction_frames,
+            'accepted_target_updates': self.accepted_target_updates,
+            'armed_timeout_sec': self.armed_timeout_sec,
         }
-        self.status_pub.publish(String(data=json.dumps(report, allow_nan=False)))
+        try:
+            self.status_pub.publish(String(data=json.dumps(json_safe(report), allow_nan=False)))
+        except (TypeError, ValueError, OverflowError) as exc:
+            # Diagnostics must never terminate the command-heartbeat executor.
+            self.get_logger().error(f'Diagnostic serialization failed: {exc}')
 
 
 def main():

@@ -200,6 +200,7 @@ source install/setup.bash
 - update `ur_pkg/config/ur_driver.yaml`
 ```yaml
 ur_driver_node:
+  ros__parameters:
 	# Remove dependency on the learning controller
     synchronize_with_filter: false
 	

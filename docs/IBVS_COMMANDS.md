@@ -52,6 +52,7 @@ Terminal 1:
 	- set initial configuration properly
 ```yaml
 ur_driver_node:
+  ros__parameters:
 	# Remove dependency on the learning controller
 	synchronize_with_filter: false
 
