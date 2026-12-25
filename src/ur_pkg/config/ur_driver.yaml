@@ -47,7 +47,7 @@ ur_driver_node:
 
     # for war-up
     warmup_allowed: true
-    warmup_initial_joints: [-0.13, -0.28, -0.94, 4.26, -4.71, -1.571]
+    warmup_initial_joints: [-0.52, 0.0, -0.99, 4.31, -4.19, -1.571]
     warmup_range_deg: 10.0
     warmup_duration_sec: 30.0
     warmup_random_seed: 42

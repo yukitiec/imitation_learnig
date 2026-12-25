@@ -1,11 +1,11 @@
 # IBVS Step 3: image-space measurements; no robot motion commands.
-show_img: true
+show_img: false
 runtime:
   input_topic: /camera/synchronized_images
   tracking_topic: /ibvs/tracking_json
   preview_topic: /ibvs/preview_json
   output_root: /workspace/outputs/ibvs_runtime
-  dashboard_fps: 15
+  dashboard_fps: 10
   max_queue: 2
   max_pair_age_sec: 0.15
   record_video: true
@@ -14,7 +14,7 @@ runtime:
 template_matching:
   template_root: ../mpc_pkg/ibvs/template
   use_cropped: true
-  theta_zncc: 0.8
+  theta_zncc: 0.7
   mode_detection: HOLISTIC # HOLISTIC for using holistic image as search region. ROI_BASED uses the limited search region around the preceding detection ROI.
   scale_search: 3.0
   greedy: true
@@ -26,11 +26,11 @@ template_matching:
   search_roi_file: /workspace/src/mpc_pkg/config/search_roi.csv
   refine_bgs: true # refine template matching results according to background subtractin.
   scale_refine_bgs: 3.0 # scale around the template matching region.
+  iou_regine_bgs: 0.25 # minimum IOU threshold to adopt the image.
   # Relative to the original cropped template
+  replace_refine_bgs: false #false is recommended. true leads to local minimum. update the template image.
   scale_refine_template_min: 0.5 # minimum scale for the updated template
   scale_refine_template_max: 2.0 # maximum scale for the updated template
-  iou_regine_bgs: 0.25 # minimum IOU threshold to adopt the image.
-  replace_refine_bgs: true # update the template image.
   frame_lost : 3 # if consecutive frame_lost forcibly change the template to original one.
 
 aruco:
@@ -40,7 +40,7 @@ aruco:
   clahe_clip_limit: 2.0
   detector_parameters:
     adaptiveThreshWinSizeMin: 3
-    adaptiveThreshWinSizeMax: 41 # default : 23 ~ 53, Increase if large markers close to the camera or images with uneven shadows
+    adaptiveThreshWinSizeMax: 47 # default : 23 ~ 53, Increase if large markers close to the camera or images with uneven shadows
     # Higher `adaptiveThreshWinSizeMax` value can increase processing time because OpenCV evaluates additional threshold-window sizes.
     adaptiveThreshWinSizeStep: 10
     minMarkerPerimeterRate: 0.01 # default : 0.03, If markers appear very small in the frame, reduce the value.
@@ -104,7 +104,7 @@ ibvs_control:
 # Supervised warm-up configuration. No motion is triggered by these settings.
 warmup:
   enabled: true # Explicit opt-in only after collision and ownership checks.
-  initial_joints_rad: [-0.13, -0.28, -0.94, 4.26, -4.71, -1.571]
+  initial_joints_rad: [-0.52, 0.0, -0.99, 4.31, -4.19, -1.571]
   random_range_deg: 10.0
   duration_sec: 30.0 # Allowed range 10 to 30 seconds.
   random_seed: 42
@@ -124,8 +124,8 @@ safety_filter:
 # Flight prediction is image-space only, not a certified interception plan.
 adaptive_target:
   trajectory_prediction: parabolic # or conic 
-  num_parabolic: 10 # how many samples to use.
+  num_parabolic: 6 # how many samples to use.
   max_tracking_age_sec: 0.15 
   min_downward_velocity_px_s: 0.0 # a_i threshold.
   time_min_to_target: 0.05 # seconds
-  time_max_to_target: 2.0 # seconds 
+  time_max_to_target: 1.0 # seconds 

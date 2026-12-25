@@ -37,6 +37,13 @@ The `tracking.launch.py` supplied in the Step 4 prototype includes the adaptive 
 
 The adaptive node publishes predictions for observation even when target publishing is disabled. Do not enable `/ibvs/adaptive_target_enabled` until targets have been independently checked in both cameras.
 
+### Plot results
+```bash
+cd /workspace && python3 src/mpc_pkg/scripts/plot_ibvs_tracking.py \
+  --csv outputs/ibvs_runtime/tracking.csv \
+  --output outputs/ibvs_runtime/plots
+```
+
 ## Holistic launch: motion-disabled preflight
 
 Terminal 1:
@@ -63,18 +70,69 @@ ros2 topic info /robot_qdot_cmd -v
 
 Expect DISABLED, enabled=false, a single command publisher, and a loaded Jacobian. This is a **non-motion** verification only. Do not enable automatic targets or activate speedJ until target reachability, timing, and collision safeguards are validated separately.
 
-## Supervised motion procedure (only after separate safety validation)
-
-The Step 4 prototype uses **/ibvs_hit/** services, not the manual `/ibvs/` control services. Its driver is NOT automatically enabled. First verify `PRE_ENABLE` is publishing six zeros at the configured control frequency, then enable the driver using the established supervised procedure, then activate the hit controller. Do not treat a successful service response as proof of a safe trajectory.
-
-Stop request:
+Terminal 4: 
 ```bash
-ros2 service call /ibvs_hit/set_active std_srvs/srv/SetBool '{data: false}'
-ros2 topic echo /ur_driver/motion_mode --once
-ros2 topic echo /ur_driver/enabled --once
+#Enable adaptive target publication
+ros2 service call \
+  /ibvs/adaptive_target_enabled \
+  std_srvs/srv/SetBool \
+  '{data: true}'
+
+# enable pre_enable
+ros2 service call \
+  /ibvs_hit/set_pre_enable \
+  std_srvs/srv/SetBool \
+  '{data: true}'
+
+# enable UR driver
+ros2 service call \
+  /ur_driver/set_enabled \
+  std_srvs/srv/SetBool \
+  '{data: true}'
+
+# Activate IBVS hitting control
+ros2 service call \
+  /ibvs_hit/set_active \
+  std_srvs/srv/SetBool \
+  '{data: true}'
+
+# monitor command hz
+ros2 topic hz /robot_qdot_cmd
+```
+If the software stop occurs
+- reset
+- Then repeat the PRE_ENABLE and driver-enable checks before requesting ACTIVE again.
+```bash
+ros2 service call \
+  /ur_driver/reset_software_stop \
+  std_srvs/srv/Trigger \
+  '{}'
 ```
 
-The driver must report DISABLED and the robot must be stationary. If a software stop latched, investigate the cause before using `/ur_driver/reset_software_stop`.
+Terminal 5: Stop the experiment
+```bash
+# Deactivate hitting control
+ros2 service call \
+  /ibvs_hit/set_active \
+  std_srvs/srv/SetBool \
+  '{data: false}'
+
+# Disable UR driver
+ros2 service call \
+  /ur_driver/set_enabled \
+  std_srvs/srv/SetBool \
+  '{data: false}'
+
+# Disable adaptive targets
+ros2 service call \
+  /ibvs/adaptive_target_enabled \
+  std_srvs/srv/SetBool \
+  '{data: false}'
+
+# confirm stopping
+ros2 topic echo /ur_driver/motion_mode --once
+# expected : data: false
+```
 
 ## Result inspection
 
@@ -85,3 +143,10 @@ ros2 topic echo /ibvs/adaptive_prediction --once
 ```
 
 Trajectory overlay/CSV integration was not completed in the Step 4 prototype. Do not interpret an existing dashboard video as proof that trajectory overlays are present.
+
+
+## plot result
+```bash
+# Positional CSV path
+python3 src/mpc_pkg/scripts/plot_ibvs_target_reach.py outputs/ibvs_runtime/target_reach_diagnostics.csv
+```
