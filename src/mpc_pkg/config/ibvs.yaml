@@ -1,5 +1,5 @@
 # IBVS Step 3: image-space measurements; no robot motion commands.
-show_img: false
+show_img: true
 runtime:
   input_topic: /camera/synchronized_images
   tracking_topic: /ibvs/tracking_json

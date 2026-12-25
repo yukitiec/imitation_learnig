@@ -79,10 +79,12 @@ setup(
 
     entry_points={
         "console_scripts": [
+            'adaptive_target_node = mpc_pkg.adaptive_target_node:main',
             'ibvs_tracking_node = mpc_pkg.tracking_node:main',
             'ibvs_display_node = mpc_pkg.display_node:main',
-			'ibvs_control_node = mpc_pkg.ibvs_control_node:main',
-			'display_target_reach_node = mpc_pkg.display_target_reach_node:main',
+            'ibvs_control_node = mpc_pkg.ibvs_control_node:main',
+            'ibvs_hit_control_node = mpc_pkg.ibvs_hit_control_node:main',
+            'display_target_reach_node = mpc_pkg.display_target_reach_node:main',
             #"flow_runner = mpc_pkg.runner:main",
             #"flow_infer = mpc_pkg.inference_node:main",
         ],
