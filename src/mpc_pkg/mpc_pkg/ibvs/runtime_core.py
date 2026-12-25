@@ -48,6 +48,8 @@ class CameraTracker:
                 tm.get('scale_refine_bgs', 3),
                 tm.get('iou_regine_bgs', 0.25),
                 tm.get('replace_refine_bgs', False),
+                tm.get('scale_refine_template_min', 0.5),
+                tm.get('scale_refine_template_max', 2.0),
             )
             if tm.get('refine_bgs', False) else None
         )

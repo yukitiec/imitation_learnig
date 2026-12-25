@@ -26,6 +26,9 @@ template_matching:
   search_roi_file: /workspace/src/mpc_pkg/config/search_roi.csv
   refine_bgs: true # refine template matching results according to background subtractin.
   scale_refine_bgs: 3.0 # scale around the template matching region.
+  # Relative to the original cropped template
+  scale_refine_template_min: 0.5 # minimum scale for the updated template
+  scale_refine_template_max: 2.0 # maximum scale for the updated template
   iou_regine_bgs: 0.25 # minimum IOU threshold to adopt the image.
   replace_refine_bgs: true # update the template image.
   frame_lost : 3 # if consecutive frame_lost forcibly change the template to original one.
@@ -124,3 +127,5 @@ adaptive_target:
   num_parabolic: 10 # how many samples to use.
   max_tracking_age_sec: 0.15 
   min_downward_velocity_px_s: 0.0 # a_i threshold.
+  time_min_to_target: 0.05 # seconds
+  time_max_to_target: 2.0 # seconds 
