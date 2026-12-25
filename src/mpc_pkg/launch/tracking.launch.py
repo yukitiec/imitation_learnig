@@ -116,6 +116,9 @@ def launch_setup(context: LaunchContext):
             emulate_tty=True,
             parameters=[{"config_path": str(ibvs_config_path)}],
         ),
+        Node(package="mpc_pkg", executable="adaptive_target_node",
+             name="adaptive_target_node", output="screen", emulate_tty=True,
+             parameters=[{"config_path": str(ibvs_config_path)}]),
     ])
     return actions
 

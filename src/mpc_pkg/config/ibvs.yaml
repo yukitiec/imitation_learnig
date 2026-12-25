@@ -15,10 +15,21 @@ template_matching:
   template_root: ../mpc_pkg/ibvs/template
   use_cropped: true
   theta_zncc: 0.8
-  mode_detection: ROI_BASED
+  mode_detection: HOLISTIC # HOLISTIC for using holistic image as search region. ROI_BASED uses the limited search region around the preceding detection ROI.
   scale_search: 3.0
   greedy: true
   verify_interval: 15
+  frame_lost: 3 # Consecutive missing frames before restoring original cropped PNG templates.
+
+  # One ROI per camera; columns: camera,top,left,width,height.
+  # search region for ball detection.
+  search_roi_file: /workspace/src/mpc_pkg/config/search_roi.csv
+  refine_bgs: true # refine template matching results according to background subtractin.
+  scale_refine_bgs: 3.0 # scale around the template matching region.
+  iou_regine_bgs: 0.25 # minimum IOU threshold to adopt the image.
+  replace_refine_bgs: true # update the template image.
+  frame_lost : 3 # if consecutive frame_lost forcibly change the template to original one.
+
 aruco:
   dictionary: DICT_4X4_50
   # Enable CLAHE only when uneven lighting makes detection unreliable.
@@ -32,6 +43,7 @@ aruco:
     minMarkerPerimeterRate: 0.01 # default : 0.03, If markers appear very small in the frame, reduce the value.
     # Lower `minMarkerPerimeterRate` value can increase the number of small contours considered.
     cornerRefinementMethod: SUBPIX
+
   # Physical marker IDs: 11 cm x 11 cm front and back markers only.
   # Empty YAML values are null and intentionally DISABLE these sides.
   marker_ids:
@@ -55,8 +67,8 @@ aruco:
       # - [left, top]
       # - [right, left]
     cam2:
-      - [front]
       - [back]
+      - [front]
       # - [right, top]
       # - [left, top]
       # - [right, left]
@@ -105,3 +117,10 @@ warmup:
 safety_filter:
   maximum_joint_velocity: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
   maximum_joint_acceleration: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
+
+# Flight prediction is image-space only, not a certified interception plan.
+adaptive_target:
+  trajectory_prediction: parabolic # or conic 
+  num_parabolic: 10 # how many samples to use.
+  max_tracking_age_sec: 0.15 
+  min_downward_velocity_px_s: 0.0 # a_i threshold.
