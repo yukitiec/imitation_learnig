@@ -1,210 +1,135 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-
-# Unified offline evaluation launcher for six model families.
-# Run from the host:
-#   ./scripts/eval_all_models.sh
-# If Docker requires sudo:
-#   sudo --preserve-env=WANDB_API_KEY,HF_TOKEN ./scripts/eval_all_models.sh
-#
-# Optional environment variables:
-#   MODELS=act,force_act,force_dream_act,diffusion,force_diffusion,force_dream_diffusion
-#   KEEP_CONTAINER=0
-#   CONTINUE_ON_ERROR=0
-#   CONTAINER_NAME=imitation_training_eval_all_models
-
+# Host launcher: run selected evaluations concurrently in one training container.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LAUNCHER="${ROOT}/scripts/launch.py"
-MODELS="${MODELS:-act,force_act,force_dream_act,diffusion,force_diffusion,force_dream_diffusion}"
+LAUNCHER="$ROOT/scripts/launch.py"
+ALL='act,force_act,force_dream_act,diffusion,force_diffusion,force_dream_diffusion,baseline_cfm,force_cfm,force_dream_cfm'
+MODELS="${MODELS:-$ALL}"
+MAX_PARALLEL="${MAX_PARALLEL:-3}"
 KEEP_CONTAINER="${KEEP_CONTAINER:-0}"
-CONTINUE_ON_ERROR="${CONTINUE_ON_ERROR:-0}"
 CONTAINER_NAME="${CONTAINER_NAME:-imitation_training_eval_all_models}"
-
-if [[ ! -f "${LAUNCHER}" ]]; then
-  printf 'ERROR: launcher not found: %s\n' "${LAUNCHER}" >&2
-  exit 2
-fi
-if [[ "${KEEP_CONTAINER}" != "0" && "${KEEP_CONTAINER}" != "1" ]]; then
-  printf 'ERROR: KEEP_CONTAINER must be 0 or 1\n' >&2
-  exit 2
-fi
-if [[ "${CONTINUE_ON_ERROR}" != "0" && "${CONTINUE_ON_ERROR}" != "1" ]]; then
-  printf 'ERROR: CONTINUE_ON_ERROR must be 0 or 1\n' >&2
-  exit 2
-fi
-
-run_name="evaluation_$(date +%Y%m%d_%H%M%S)"
-log_dir="${ROOT}/outputs/evaluation_logs/${run_name}"
-mkdir -p "${log_dir}"
-summary="${log_dir}/summary.tsv"
-printf 'model\tstatus\tduration_sec\tlog\n' > "${summary}"
-
-inner_script="${log_dir}/run_inside_container.sh"
-cat > "${inner_script}" <<'INNER'
+[[ -f "$LAUNCHER" ]] || { echo "Missing launcher: $LAUNCHER" >&2; exit 2; }
+[[ "$MAX_PARALLEL" =~ ^[1-9][0-9]*$ ]] || { echo 'MAX_PARALLEL must be positive integer' >&2; exit 2; }
+[[ "$KEEP_CONTAINER" == 0 || "$KEEP_CONTAINER" == 1 ]] || { echo 'KEEP_CONTAINER must be 0 or 1' >&2; exit 2; }
+# Avoid arbitrary model strings and ensure exact names, no duplicates.
+IFS=',' read -r -a requested <<< "$MODELS"
+((${#requested[@]} > 0)) || { echo 'No models selected' >&2; exit 2; }
+declare -A seen=()
+for model in "${requested[@]}"; do
+  case "$model" in
+    act|force_act|force_dream_act|diffusion|force_diffusion|force_dream_diffusion|baseline_cfm|force_cfm|force_dream_cfm|force_dream_diffusion_wrench) ;;
+    *) echo "Unknown model: $model" >&2; exit 2 ;;
+  esac
+  [[ ! -v seen[$model] ]] || { echo "Duplicate model: $model" >&2; exit 2; }
+  seen[$model]=1
+done
+run_name="evaluation_$(date +%Y%m%d_%H%M%S)_$$"
+log_dir="$ROOT/outputs/evaluation_logs/$run_name"
+mkdir -p "$log_dir"
+inner="$log_dir/run_inside_container.sh"
+cat > "$inner" <<'INNER'
 #!/usr/bin/env bash
 set -Eeuo pipefail
+LOG_DIR="$1"; MODELS="$2"; MAX_PARALLEL="$3"
+mkdir -p "$LOG_DIR"
+summary="$LOG_DIR/summary.tsv"
+printf 'model\tstatus\tduration_sec\tlog\n' > "$summary"
+IFS=',' read -r -a models <<< "$MODELS"
+declare -A pids=()
 
-MODELS="__MODELS__"
-CONTINUE_ON_ERROR="__CONTINUE_ON_ERROR__"
-LOG_DIR="__LOG_DIR__"
-SUMMARY="${LOG_DIR}/summary.tsv"
-FAILURES=0
-
-selected() {
-  local name="$1"
-  [[ ",${MODELS}," == *",${name},"* ]]
-}
-
-require_file() {
-  local path="$1"
-  if [[ ! -f "${path}" ]]; then
-    printf 'ERROR: required config not found: %s\n' "${path}" >&2
-    return 2
-  fi
-}
-
-run_logged() {
+command_for() {
   local model="$1"
-  shift
-  local log="${LOG_DIR}/${model}.log"
-  local started ended duration status
-  started="$(date +%s)"
-  printf '\n===== START EVALUATION %s =====\n' "${model}" | tee -a "${log}"
-  if "$@" 2>&1 | tee -a "${log}"; then
-    status="PASS"
+  case "$model" in
+    act) CMD=(act_runner evaluate --config /workspace/src/act_pkg/config/evaluate_act_two_protocols.yaml) ;;
+    force_act) CMD=(touch_runner evaluate --config /workspace/src/touch_pkg/config/evaluate_force_act.yaml --step7-config /workspace/src/touch_pkg/config/step7_force_act.yaml) ;;
+    force_dream_act) CMD=(touch_runner dream-evaluate --config /workspace/src/touch_pkg/config/evaluate_force_dreaming.yaml --dataset-config /workspace/src/touch_pkg/config/dataset_force_act.yaml --step7-config /workspace/src/touch_pkg/config/step7_force_act.yaml) ;;
+    diffusion) CMD=(diffusion_runner evaluate --config /workspace/src/diffusion_pkg/config/evaluate_diffusion.yaml) ;;
+    force_diffusion) CMD=(diffusion_runner evaluate --config /workspace/src/diffusion_pkg/config/evaluate_force_conditioned_diffusion.yaml) ;;
+    force_dream_diffusion) CMD=(diffusion_runner evaluate --config /workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml) ;;
+    force_dream_diffusion_wrench) CMD=(diffusion_runner wrench-evaluate --config /workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml) ;;
+    baseline_cfm) CMD=(flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_baseline.yaml) ;;
+    force_cfm) CMD=(flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_force.yaml) ;;
+    force_dream_cfm) CMD=(flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_force_dreaming.yaml) ;;
+    *) return 2 ;;
+  esac
+}
+# Validate every selected command and config before launching any work.
+for model in "${models[@]}"; do
+  command_for "$model"
+  command -v "${CMD[0]}" >/dev/null || { echo "Missing executable ${CMD[0]}" >&2; exit 2; }
+  for ((i=0; i<${#CMD[@]}; i++)); do
+    if [[ "${CMD[$i]}" == --config || "${CMD[$i]}" == --dataset-config || "${CMD[$i]}" == --step7-config ]]; then
+      ((i+=1)); [[ -f "${CMD[$i]}" ]] || { echo "Missing config ${CMD[$i]}" >&2; exit 2; }
+    fi
+  done
+done
+
+run_one() {
+  local model="$1" start end rc=0
+  command_for "$model"
+  start=$(date +%s)
+  printf 'START %s %s\n' "$model" "$(date -Is)" > "$LOG_DIR/$model.log"
+  printf 'Command:' >> "$LOG_DIR/$model.log"
+  printf ' %q' "${CMD[@]}" >> "$LOG_DIR/$model.log"
+  printf '\n' >> "$LOG_DIR/$model.log"
+  "${CMD[@]}" >> "$LOG_DIR/$model.log" 2>&1 || rc=$?
+  end=$(date +%s)
+  printf 'END %s rc=%s\n' "$model" "$rc" >> "$LOG_DIR/$model.log"
+  printf '%s\t%s\t%s\t%s\n' "$model" "$([[ $rc == 0 ]] && echo PASS || echo "FAIL($rc)")" "$((end-start))" "$LOG_DIR/$model.log" > "$LOG_DIR/$model.result"
+  return "$rc"
+}
+
+cleanup() {
+  trap - INT TERM
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+}
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+# Spawn at most MAX_PARALLEL jobs. Each model writes its own log and result.
+active=0
+for model in "${models[@]}"; do
+  while ((active >= MAX_PARALLEL)); do
+    # Reap oldest submitted job; all others keep running concurrently.
+    oldest="${models[0]}"
+    for candidate in "${models[@]}"; do
+      if [[ -v pids[$candidate] ]]; then oldest="$candidate"; break; fi
+    done
+    wait "${pids[$oldest]}" || true
+    unset 'pids[$oldest]'
+    ((active-=1))
+  done
+  printf 'Launching %-30s log=%s\n' "$model" "$LOG_DIR/$model.log"
+  run_one "$model" &
+  pids[$model]=$!
+  ((active+=1))
+done
+for model in "${models[@]}"; do
+  if [[ -v pids[$model] ]]; then wait "${pids[$model]}" || true; fi
+done
+failures=0
+for model in "${models[@]}"; do
+  if [[ -f "$LOG_DIR/$model.result" ]]; then
+    cat "$LOG_DIR/$model.result" >> "$summary"
+    if ! grep -q $'\tPASS\t' "$LOG_DIR/$model.result"; then ((failures+=1)); fi
   else
-    local command_status=${PIPESTATUS[0]}
-    status="FAIL(${command_status})"
-    FAILURES=$((FAILURES + 1))
+    printf '%s\tFAIL(no_result)\t0\t%s\n' "$model" "$LOG_DIR/$model.log" >> "$summary"
+    ((failures+=1))
   fi
-  ended="$(date +%s)"
-  duration=$((ended - started))
-  printf '%s\t%s\t%s\t%s\n' "${model}" "${status}" "${duration}" "${log}" >> "${SUMMARY}"
-  printf '===== END EVALUATION %s: %s (%ss) =====\n' "${model}" "${status}" "${duration}" | tee -a "${log}"
-  if [[ "${status}" != "PASS" && "${CONTINUE_ON_ERROR}" != "1" ]]; then
-    return 1
-  fi
-}
-
-printf 'Python package and command preflight\n'
-python3 - <<'PY'
-import importlib.util
-import shutil
-
-requirements = {
-    "act_pkg": "act_runner",
-    "touch_pkg": "touch_runner",
-    "diffusion_pkg": "diffusion_runner",
-}
-for package, command in requirements.items():
-    spec = importlib.util.find_spec(package)
-    if spec is None:
-        raise SystemExit(f"Missing Python package: {package}")
-    executable = shutil.which(command)
-    if executable is None:
-        raise SystemExit(f"Missing command: {command}")
-    print(package, "locations:", list(spec.submodule_search_locations or []))
-    print(command, "executable:", executable)
-PY
-
-if selected act; then
-  config=/workspace/src/act_pkg/config/evaluate_act.yaml
-  require_file "${config}"
-  run_logged act \
-    act_runner evaluate \
-    --config "${config}"
-fi
-
-if selected force_act; then
-  config=/workspace/src/touch_pkg/config/evaluate_force_act.yaml
-  dataset_config=/workspace/src/touch_pkg/config/dataset_force_act.yaml
-  step7_config=/workspace/src/touch_pkg/config/step7_force_act.yaml
-  require_file "${config}"; require_file "${dataset_config}"; require_file "${step7_config}"
-  run_logged force_act \
-    touch_runner evaluate \
-    --config "${config}" \
-    --dataset-config "${dataset_config}" \
-    --step7-config "${step7_config}"
-fi
-
-if selected force_dream_act; then
-  config=/workspace/src/touch_pkg/config/evaluate_force_dreaming.yaml
-  dataset_config=/workspace/src/touch_pkg/config/dataset_force_act.yaml
-  step7_config=/workspace/src/touch_pkg/config/step7_force_act.yaml
-  require_file "${config}"; require_file "${dataset_config}"; require_file "${step7_config}"
-  run_logged force_dream_act \
-    touch_runner evaluate \
-    --config "${config}" \
-    --dataset-config "${dataset_config}" \
-    --step7-config "${step7_config}"
-fi
-
-if selected diffusion; then
-  config=/workspace/src/diffusion_pkg/config/evaluate_diffusion.yaml
-  require_file "${config}"
-  run_logged diffusion \
-    diffusion_runner evaluate \
-    --config "${config}"
-fi
-
-if selected force_diffusion; then
-  config=/workspace/src/diffusion_pkg/config/evaluate_force_conditioned_diffusion.yaml
-  require_file "${config}"
-  run_logged force_diffusion \
-    diffusion_runner evaluate \
-    --config "${config}"
-fi
-
-if selected force_dream_diffusion; then
-  config=/workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml
-  require_file "${config}"
-  run_logged force_dream_diffusion \
-    diffusion_runner evaluate \
-    --config "${config}"
-fi
-
-printf '\nEvaluation summary\n'
-column -t -s $'\t' "${SUMMARY}" 2>/dev/null || cat "${SUMMARY}"
-if (( FAILURES > 0 )); then
-  printf 'ERROR: %s evaluation(s) failed.\n' "${FAILURES}" >&2
-  exit 1
-fi
+done
+cat "$summary"
+((failures == 0))
 INNER
-
-python3 - "${inner_script}" "${MODELS}" "${CONTINUE_ON_ERROR}" "/workspace/outputs/evaluation_logs/${run_name}" <<'PY'
-from pathlib import Path
-import sys
-
-path = Path(sys.argv[1])
-text = path.read_text(encoding="utf-8")
-for key, value in zip(
-    ("MODELS", "CONTINUE_ON_ERROR", "LOG_DIR"),
-    sys.argv[2:],
-    strict=True,
-):
-    if "\n" in value:
-        raise ValueError(f"Invalid newline in {key}")
-    text = text.replace(f"__{key}__", value)
-path.write_text(text, encoding="utf-8")
-PY
-chmod +x "${inner_script}"
-
-launch_args=(training --name "${CONTAINER_NAME}" --replace)
-if [[ "${KEEP_CONTAINER}" == "1" ]]; then
-  launch_args+=(--keep)
-fi
-
-printf 'Evaluation log directory: %s\n' "${log_dir}"
-printf 'Selected models: %s\n' "${MODELS}"
-printf 'Continue on error: %s\n' "${CONTINUE_ON_ERROR}"
-
-cd "${ROOT}"
+chmod +x "$inner"
+printf 'Logs: %s\nModels: %s\nParallel workers: %s\n' "$log_dir" "$MODELS" "$MAX_PARALLEL"
+args=(training --name "$CONTAINER_NAME" --replace)
+[[ "$KEEP_CONTAINER" == 1 ]] && args+=(--keep)
+cd "$ROOT"
 set +e
-python3 "${LAUNCHER}" "${launch_args[@]}" -- \
-  bash "/workspace/outputs/evaluation_logs/${run_name}/run_inside_container.sh"
-status=$?
+python3 "$LAUNCHER" "${args[@]}" -- bash "/workspace/outputs/evaluation_logs/$run_name/run_inside_container.sh" "/workspace/outputs/evaluation_logs/$run_name" "$MODELS" "$MAX_PARALLEL"
+rc=$?
 set -e
-
-printf '\nFinal summary: %s\n' "${summary}"
-column -t -s $'\t' "${summary}" 2>/dev/null || cat "${summary}"
-exit "${status}"
+printf '\nSummary: %s\n' "$log_dir/summary.tsv"
+[[ -f "$log_dir/summary.tsv" ]] && cat "$log_dir/summary.tsv"
+exit "$rc"

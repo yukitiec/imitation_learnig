@@ -6,7 +6,7 @@ dataset:
 
 evaluation:
   checkpoints:
-    - /workspace/outputs/act/batting_v1/seed_0/checkpoints/last/pretrained_model
+    - /workspace/outputs/act/batting_v1/seed_0/checkpoints/best
   device: cuda
   execution_steps: 8
   

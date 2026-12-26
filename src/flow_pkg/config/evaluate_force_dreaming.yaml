@@ -13,7 +13,7 @@ dataset:
 
 evaluation:
   checkpoints:
-    - /workspace/outputs/flow/force_dreaming/lambda_0.001/seed_0/checkpoints/best/pretrained_model
+    - /workspace/outputs/flow/force_dreaming/lambda_0.1/seed_0/checkpoints/best/pretrained_model
   device: cuda
   batch_size: 1
   # Same GELLO supervision and robot reconstruction conventions as ACT/DP.

@@ -151,6 +151,21 @@ cd /workspace && python3 src/mpc_pkg/scripts/plot_ibvs_tracking.py \
   --output outputs/ibvs_runtime/plots
 ```
 
+#### Step 3.2 : Refinement of ball tracking
+- template matching is too noisy.
+- Alternative tracking implementation would be within the designated region,
+- apply hough circle detection and `brightness` thresholding with `minimum size` is greater than 10 for width and height.
+- circularity index is also required.
+- add `detection_ball: ` `template_matching` (current version) or `circle` (new version)
+- Please implement new `circle` detection method. 
+	- parameters in `ibvs.yaml` : `brightness_circle=100`, `minimum_size_circle=10`, `circularity_circle=0.25`
+	- ball refinement is not necessary for `circle` mode.
+- need to implement : 
+	- `ibvs/circle_detection.py`
+- need to update:
+	- `ibvs/runtime_core.py`
+	- `config/ibvs.yaml` for `circle`
+	- `tracking_node.py` not necessary to update I guess, but just for reference.
 
 #### Figures
 Figure	Contents
@@ -197,7 +212,7 @@ source install/setup.bash
 ```
 
 ## 1. Terminal 1: UR driver
-- update `ur_pkg/config/ur_driver.yaml`
+- update `ur_pkg/config/ur_driver.yaml` and `mpc_pkg/config/ibvs.yaml`
 ```yaml
 ur_driver_node:
   ros__parameters:

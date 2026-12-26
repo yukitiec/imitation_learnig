@@ -10,7 +10,7 @@ dataset:
 
 evaluation:
   checkpoints:
-    - /workspace/outputs/diffusion/force_dreaming/lambda_0.001/seed_0/checkpoints/best/pretrained_model
+    - /workspace/outputs/diffusion/force_dreaming/lambda_0.1/seed_0/checkpoints/last/pretrained_model
   device: cuda
   batch_size: 1
   num_workers: 4

@@ -1,5 +1,11 @@
 # Shell script to run training in a unified shell script
 
+## FLOW MATCHING
+- [Baseline](https://wandb.ai/kawawaki-yuki628-the-university-of-tokyo/ur5e_flow_baseline_batting)
+- [Force conditioned](https://wandb.ai/kawawaki-yuki628-the-university-of-tokyo/ur5e_flow_force_batting)
+- [Force-dreaming (0.1)](https://wandb.ai/kawawaki-yuki628-the-university-of-tokyo/ur5e_flow_force_dreaming_batting)
+- [Force-dreaming (0.5)](https://wandb.ai/kawawaki-yuki628-the-university-of-tokyo/ur5e_flow_force_dreaming_batting/runs/k196kshc)
+
 - **Run training of all models** 
 ```bash
 chmod +x ~/imitation_ws/scripts/train_all_models.sh
@@ -8,8 +14,14 @@ cd ~/imitation_ws && sudo \
   --preserve-env=WANDB_API_KEY,HF_TOKEN \
   ./scripts/train_all_models.sh
 ```
-- **Run training all except act_pkg**
+- **Run training of the designated models**
 ```bash
+# run only act
+cd ~/imitation_ws && sudo --preserve-env=WANDB_API_KEY,HF_TOKEN \
+  env MODELS=act \
+  ./scripts/train_all_models.sh
+
+# Run training all except act_pkg
 cd ~/imitation_ws && sudo --preserve-env=WANDB_API_KEY,HF_TOKEN \
   env MODELS=force_act,force_dream_act,diffusion,force_diffusion,force_dream_diffusion,flow,force_flow,force_dream_flow \
   ./scripts/train_all_models.sh
@@ -48,10 +60,19 @@ python3 scripts/launch.py \
 ```bash
 # inside docker image
 # all the model is seed = 0
+# not overwrite
 act_runner train \
   --config \
   /workspace/src/act_pkg/config/train_act.yaml \
-  --seed 0
+  --seed 0 \
+  --overwrite
+
+# if overwrite the preceding results
+act_runner train \
+  --config \
+  /workspace/src/act_pkg/config/train_act.yaml \
+  --seed 0 \
+  --overwrite
 ```
 - Force-conditioned ACT
 ```bash
