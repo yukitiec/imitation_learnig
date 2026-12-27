@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-# Host launcher: run selected evaluations concurrently in one training container.
+# Host launcher for memory-safe, sequential offline evaluations.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LAUNCHER="$ROOT/scripts/launch.py"
 ALL='act,force_act,force_dream_act,diffusion,force_diffusion,force_dream_diffusion,baseline_cfm,force_cfm,force_dream_cfm'
 MODELS="${MODELS:-$ALL}"
-MAX_PARALLEL="${MAX_PARALLEL:-3}"
+MAX_PARALLEL="${MAX_PARALLEL:-1}"
 KEEP_CONTAINER="${KEEP_CONTAINER:-0}"
 CONTAINER_NAME="${CONTAINER_NAME:-imitation_training_eval_all_models}"
 [[ -f "$LAUNCHER" ]] || { echo "Missing launcher: $LAUNCHER" >&2; exit 2; }
-[[ "$MAX_PARALLEL" =~ ^[1-9][0-9]*$ ]] || { echo 'MAX_PARALLEL must be positive integer' >&2; exit 2; }
-[[ "$KEEP_CONTAINER" == 0 || "$KEEP_CONTAINER" == 1 ]] || { echo 'KEEP_CONTAINER must be 0 or 1' >&2; exit 2; }
-# Avoid arbitrary model strings and ensure exact names, no duplicates.
+[[ "$MAX_PARALLEL" =~ ^[1-9][0-9]*$ ]] || { echo 'MAX_PARALLEL must be a positive integer' >&2; exit 2; }
+[[ "$KEEP_CONTAINER" =~ ^[01]$ ]] || { echo 'KEEP_CONTAINER must be 0 or 1' >&2; exit 2; }
+# Shared GPU with multiple large vision policies is not OOM safe.
+if (( MAX_PARALLEL != 1 )); then
+  echo 'Refusing MAX_PARALLEL > 1: run one GPU evaluation at a time to reduce OOM risk.' >&2
+  exit 2
+fi
 IFS=',' read -r -a requested <<< "$MODELS"
 ((${#requested[@]} > 0)) || { echo 'No models selected' >&2; exit 2; }
 declare -A seen=()
@@ -30,19 +34,18 @@ inner="$log_dir/run_inside_container.sh"
 cat > "$inner" <<'INNER'
 #!/usr/bin/env bash
 set -Eeuo pipefail
-LOG_DIR="$1"; MODELS="$2"; MAX_PARALLEL="$3"
+LOG_DIR="$1"; MODELS="$2"
 mkdir -p "$LOG_DIR"
 summary="$LOG_DIR/summary.tsv"
 printf 'model\tstatus\tduration_sec\tlog\n' > "$summary"
 IFS=',' read -r -a models <<< "$MODELS"
-declare -A pids=()
-
+export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
+export TOKENIZERS_PARALLELISM=false
 command_for() {
-  local model="$1"
-  case "$model" in
-    act) CMD=(act_runner evaluate --config /workspace/src/act_pkg/config/evaluate_act_two_protocols.yaml) ;;
+  case "$1" in
+    act) CMD=(bash /workspace/scripts/run_act_safe.sh /workspace/src/act_pkg/config/evaluate_act_two_protocols.yaml) ;;
     force_act) CMD=(touch_runner evaluate --config /workspace/src/touch_pkg/config/evaluate_force_act.yaml --step7-config /workspace/src/touch_pkg/config/step7_force_act.yaml) ;;
-    force_dream_act) CMD=(touch_runner dream-evaluate --config /workspace/src/touch_pkg/config/evaluate_force_dreaming.yaml --dataset-config /workspace/src/touch_pkg/config/dataset_force_act.yaml --step7-config /workspace/src/touch_pkg/config/step7_force_act.yaml) ;;
+    force_dream_act) CMD=(touch_runner dream-evaluate --config /workspace/src/touch_pkg/config/evaluate_force_dreaming.yaml --dataset-config /workspace/src/touch_pkg/config/dataset_force_act.yaml) ;;
     diffusion) CMD=(diffusion_runner evaluate --config /workspace/src/diffusion_pkg/config/evaluate_diffusion.yaml) ;;
     force_diffusion) CMD=(diffusion_runner evaluate --config /workspace/src/diffusion_pkg/config/evaluate_force_conditioned_diffusion.yaml) ;;
     force_dream_diffusion) CMD=(diffusion_runner evaluate --config /workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml) ;;
@@ -53,83 +56,54 @@ command_for() {
     *) return 2 ;;
   esac
 }
-# Validate every selected command and config before launching any work.
 for model in "${models[@]}"; do
   command_for "$model"
-  command -v "${CMD[0]}" >/dev/null || { echo "Missing executable ${CMD[0]}" >&2; exit 2; }
+  command -v "${CMD[0]}" >/dev/null || { echo "Missing executable: ${CMD[0]}" >&2; exit 2; }
   for ((i=0; i<${#CMD[@]}; i++)); do
-    if [[ "${CMD[$i]}" == --config || "${CMD[$i]}" == --dataset-config || "${CMD[$i]}" == --step7-config ]]; then
-      ((i+=1)); [[ -f "${CMD[$i]}" ]] || { echo "Missing config ${CMD[$i]}" >&2; exit 2; }
+    if [[ "${CMD[i]}" == --config || "${CMD[i]}" == --dataset-config || "${CMD[i]}" == --step7-config ]]; then
+      ((i+=1))
+      [[ -f "${CMD[i]:-}" ]] || { echo "Missing config for $model: ${CMD[i]:-}" >&2; exit 2; }
     fi
   done
+  if [[ "$model" == act && ! -f /workspace/scripts/run_act_safe.sh ]]; then
+    echo 'Missing /workspace/scripts/run_act_safe.sh' >&2; exit 2
+  fi
 done
-
-run_one() {
-  local model="$1" start end rc=0
-  command_for "$model"
-  start=$(date +%s)
-  printf 'START %s %s\n' "$model" "$(date -Is)" > "$LOG_DIR/$model.log"
-  printf 'Command:' >> "$LOG_DIR/$model.log"
-  printf ' %q' "${CMD[@]}" >> "$LOG_DIR/$model.log"
-  printf '\n' >> "$LOG_DIR/$model.log"
-  "${CMD[@]}" >> "$LOG_DIR/$model.log" 2>&1 || rc=$?
-  end=$(date +%s)
-  printf 'END %s rc=%s\n' "$model" "$rc" >> "$LOG_DIR/$model.log"
-  printf '%s\t%s\t%s\t%s\n' "$model" "$([[ $rc == 0 ]] && echo PASS || echo "FAIL($rc)")" "$((end-start))" "$LOG_DIR/$model.log" > "$LOG_DIR/$model.result"
-  return "$rc"
-}
-
+child=''
 cleanup() {
   trap - INT TERM
-  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
-  wait 2>/dev/null || true
+  if [[ -n "$child" ]]; then kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi
 }
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
-
-# Spawn at most MAX_PARALLEL jobs. Each model writes its own log and result.
-active=0
-for model in "${models[@]}"; do
-  while ((active >= MAX_PARALLEL)); do
-    # Reap oldest submitted job; all others keep running concurrently.
-    oldest="${models[0]}"
-    for candidate in "${models[@]}"; do
-      if [[ -v pids[$candidate] ]]; then oldest="$candidate"; break; fi
-    done
-    wait "${pids[$oldest]}" || true
-    unset 'pids[$oldest]'
-    ((active-=1))
-  done
-  printf 'Launching %-30s log=%s\n' "$model" "$LOG_DIR/$model.log"
-  run_one "$model" &
-  pids[$model]=$!
-  ((active+=1))
-done
-for model in "${models[@]}"; do
-  if [[ -v pids[$model] ]]; then wait "${pids[$model]}" || true; fi
-done
 failures=0
 for model in "${models[@]}"; do
-  if [[ -f "$LOG_DIR/$model.result" ]]; then
-    cat "$LOG_DIR/$model.result" >> "$summary"
-    if ! grep -q $'\tPASS\t' "$LOG_DIR/$model.result"; then ((failures+=1)); fi
-  else
-    printf '%s\tFAIL(no_result)\t0\t%s\n' "$model" "$LOG_DIR/$model.log" >> "$summary"
-    ((failures+=1))
-  fi
+  command_for "$model"
+  log="$LOG_DIR/$model.log"
+  start=$(date +%s)
+  printf 'START %s %s\n' "$model" "$(date -Is)" > "$log"
+  printf 'Command:' >> "$log"; printf ' %q' "${CMD[@]}" >> "$log"; printf '\n' >> "$log"
+  printf 'Running %s -> %s\n' "$model" "$log"
+  rc=0
+  "${CMD[@]}" >> "$log" 2>&1 & child=$!
+  wait "$child" || rc=$?
+  child=''
+  end=$(date +%s)
+  printf 'END %s rc=%s\n' "$model" "$rc" >> "$log"
+  if ((rc==0)); then status=PASS; else status="FAIL($rc)"; failures=$((failures+1)); fi
+  printf '%s\t%s\t%s\t%s\n' "$model" "$status" "$((end-start))" "$log" >> "$summary"
+  printf '%s: %s\n' "$model" "$status"
 done
 cat "$summary"
-((failures == 0))
+((failures==0))
 INNER
 chmod +x "$inner"
-printf 'Logs: %s\nModels: %s\nParallel workers: %s\n' "$log_dir" "$MODELS" "$MAX_PARALLEL"
+printf 'Logs: %s\nModels: %s\nGPU parallel workers: 1\n' "$log_dir" "$MODELS"
 args=(training --name "$CONTAINER_NAME" --replace)
 [[ "$KEEP_CONTAINER" == 1 ]] && args+=(--keep)
 cd "$ROOT"
-set +e
-python3 "$LAUNCHER" "${args[@]}" -- bash "/workspace/outputs/evaluation_logs/$run_name/run_inside_container.sh" "/workspace/outputs/evaluation_logs/$run_name" "$MODELS" "$MAX_PARALLEL"
-rc=$?
-set -e
+rc=0
+python3 "$LAUNCHER" "${args[@]}" -- bash "/workspace/outputs/evaluation_logs/$run_name/run_inside_container.sh" "/workspace/outputs/evaluation_logs/$run_name" "$MODELS" || rc=$?
 printf '\nSummary: %s\n' "$log_dir/summary.tsv"
 [[ -f "$log_dir/summary.tsv" ]] && cat "$log_dir/summary.tsv"
 exit "$rc"

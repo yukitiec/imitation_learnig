@@ -10,11 +10,19 @@ cd ~/imitation_ws && sudo --preserve-env=WANDB_API_KEY,HF_TOKEN \
   env MODELS=force_dream_act \
   ./scripts/eval_all_models.sh
 
+# evaluate diffusion policy and flow matching.
+cd ~/imitation_ws && sudo --preserve-env=WANDB_API_KEY,HF_TOKEN \
+  env \
+  MODELS=diffusion,force_diffusion,force_dream_diffusion,baseline_cfm,force_cfm,force_dream_cfm \
+  MAX_PARALLEL=1 \
+  ./scripts/eval_all_models.sh
+
 # evaluate three models concurrently
 sudo --preserve-env=WANDB_API_KEY,HF_TOKEN \
   env MODELS=force_act,force_dream_act,diffusion,force_diffusion,force_dream_diffusion,baseline_cfm,force_cfm,force_dream_cfm \
-  MAX_PARALLEL=3 \
+  MAX_PARALLEL=1 \
   ./scripts/eval_all_models.sh
+
 ```
 - model list
 ```text
@@ -87,33 +95,99 @@ touch_runner dream-evaluate \
 - Baseline Diffusion
 ```bash
 # Baseline
-diffusion_runner evaluate --config /workspace/src/diffusion_pkg/config/evaluate_diffusion.yaml
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+diffusion_runner evaluate \
+  --config /workspace/src/diffusion_pkg/config/evaluate_diffusion.yaml
 ```
 - Force-conditioned Diffusion
 ```bash
 # Force-conditioned Diffusion
-diffusion_runner evaluate --config /workspace/src/diffusion_pkg/config/evaluate_force_conditioned_diffusion.yaml
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+diffusion_runner evaluate \
+  --config /workspace/src/diffusion_pkg/config/evaluate_force_conditioned_diffusion.yaml
 ```
 - Force-dreaming Diffusion
 ```bash
 # force-dreaming Diffusion policy
-diffusion_runner evaluate --config /workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+diffusion_runner evaluate \
+  --config /workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml
 
-## Wrench evaluation
-diffusion_runner wrench-evaluate --config /workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml
+## Wrench evaluation only
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+diffusion_runner wrench-evaluate \
+  --config /workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml
+```
+- output
+```text
+evaluation_two_protocols/
+└── two_protocols/
+    ├── summary.json
+    ├── teacher_forced_actions.csv
+    ├── chunked_replay_actions.csv
+    ├── teacher_forced/
+    │   ├── episode_000101_joint_reconstruction.png
+    │   └── ...
+    └── chunked_replay/
+        ├── episode_000101_joint_reconstruction.png
+        └── ...
 ```
 
 - Baseline Conditional Flow Matching (CFM)
 ```bash
-flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_baseline.yaml
+OMP_NUM_THREADS=2 \
+MKL_NUM_THREADS=2 \
+OPENBLAS_NUM_THREADS=2 \
+flow_runner evaluate \
+  --config /workspace/src/flow_pkg/config/evaluate_baseline.yaml
 ```
 
 - Force-conditioned CFM
 ```bash
-flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_force.yaml
+OMP_NUM_THREADS=2 \
+MKL_NUM_THREADS=2 \
+OPENBLAS_NUM_THREADS=2 \
+flow_runner evaluate \
+  --config /workspace/src/flow_pkg/config/evaluate_force.yaml
 ```
 
 - Force-dreaming CFM
 ```bash
-flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_force_dreaming.yaml
+OMP_NUM_THREADS=2 \
+MKL_NUM_THREADS=2 \
+OPENBLAS_NUM_THREADS=2 \
+flow_runner evaluate \
+  --config /workspace/src/flow_pkg/config/evaluate_force_dreaming.yaml
 ```
+
+```
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+diffusion_runner evaluate \
+  --config /workspace/src/diffusion_pkg/config/evaluate_diffusion.yaml \
+&& \
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+diffusion_runner evaluate \
+  --config /workspace/src/diffusion_pkg/config/evaluate_force_conditioned_diffusion.yaml \
+&& \
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+diffusion_runner evaluate \
+  --config /workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml \
+&& \
+OMP_NUM_THREADS=2 \
+MKL_NUM_THREADS=2 \
+OPENBLAS_NUM_THREADS=2 \
+flow_runner evaluate \
+  --config /workspace/src/flow_pkg/config/evaluate_baseline.yaml \
+&& \
+OMP_NUM_THREADS=2 \
+MKL_NUM_THREADS=2 \
+OPENBLAS_NUM_THREADS=2 \
+flow_runner evaluate \
+  --config /workspace/src/flow_pkg/config/evaluate_force.yaml \
+&& \
+OMP_NUM_THREADS=2 \
+MKL_NUM_THREADS=2 \
+OPENBLAS_NUM_THREADS=2 \
+flow_runner evaluate \
+  --config /workspace/src/flow_pkg/config/evaluate_force_dreaming.yaml
+'''

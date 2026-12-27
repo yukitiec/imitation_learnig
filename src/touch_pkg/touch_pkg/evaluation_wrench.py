@@ -10,6 +10,7 @@ from pathlib import Path
 from collections import defaultdict
 import numpy as np
 import torch
+from torch import nn
 from .evaluation_wrench_metrics import evaluate_wrench, summarize
 
 
@@ -42,6 +43,25 @@ def _write_csv(path, rows):
         writer.writeheader();writer.writerows(rows)
 
 
+def _enable_teacher_conditioned_vae(policy: nn.Module) -> None:
+    """Enable ACT's VAE training branch, without dropout or BN updates.
+
+    The upstream ACT loss forward requires VAE statistics; eval() bypasses
+    those statistics and can produce None in the KL expression. No gradients
+    are enabled here; this diagnostic uses torch.inference_mode().
+    """
+    policy.train()
+    for module in policy.modules():
+        if isinstance(module, (nn.modules.batchnorm._BatchNorm,
+                               nn.modules.dropout._DropoutNd,
+                               nn.AlphaDropout, nn.FeatureAlphaDropout)):
+            module.eval()
+    if not policy.training:
+        raise RuntimeError('ACT VAE training branch was not enabled')
+    if getattr(policy.config, 'use_vae', True) is False:
+        raise ValueError('Teacher-conditioned wrench diagnostic requires ACT VAE')
+
+
 def run_wrench_diagnostic(evaluation: dict, dataset: dict) -> Path:
     """Compute time-aligned one-step force forecasts under teacher conditioning.
 
@@ -65,11 +85,18 @@ def run_wrench_diagnostic(evaluation: dict, dataset: dict) -> Path:
     if device.type=='cuda' and not torch.cuda.is_available():
         raise RuntimeError('CUDA unavailable')
     torch.set_num_threads(max(1,int(cfg.get('torch_num_threads',2))))
+    torch.manual_seed(int(cfg.get('wrench_seed',0)))
+    if device.type=='cuda':
+        torch.cuda.manual_seed_all(int(cfg.get('wrench_seed',0)))
     print('[touch wrench] loading ACT checkpoint',flush=True)
     policy = ACTPolicy.from_pretrained(ckpt/'pretrained_model').to(device).eval()
     model = ForceDreamingACT(policy).to(device).eval()
     state_dict = torch.load(ckpt/'force_dream_head.pt',map_location='cpu',weights_only=True)
     model.force_head.load_state_dict(state_dict,strict=True)
+    _enable_teacher_conditioned_vae(policy)
+    if model.force_head.training:
+        raise RuntimeError('Force head must remain in eval mode')
+    print('[touch wrench] teacher-conditioned ACT VAE enabled; gradients disabled',flush=True)
     stats = _stats(root)
     fps = float(ds.get('fps',60))
     horizon = int(policy.config.chunk_size)
@@ -146,12 +173,14 @@ def run_wrench_diagnostic(evaluation: dict, dataset: dict) -> Path:
                     frame_writer=csv.DictWriter(frame_stream,fieldnames=list(row))
                     frame_writer.writeheader()
                 frame_writer.writerow(row)
+                model._decoder_tokens = None
                 del sample, data, action, state, tokens, predicted
             result=evaluate_wrench(times,np.asarray(predictions),np.asarray(targets),hit_time)
             reports.append({'episode':raw_id,'condition':condition(raw_id),
                             'position':positions[raw_id],**result})
             print(f'[wrench teacher-conditioned] episode={raw_id}',flush=True)
     finally:
+        model._decoder_tokens = None
         model.close()
         frame_stream.close()
     (out/'episode_metrics.json').write_text(json.dumps(reports,indent=2)+'\n',encoding='utf-8')
@@ -169,5 +198,7 @@ def run_wrench_diagnostic(evaluation: dict, dataset: dict) -> Path:
         'warning':'Ground-truth future action chunks are provided to ACT VAE; NOT an inference-time wrench forecast.',
         'head':'force_dream_head.pt','force_normalization':'observation.state[-6:] mean/std',
         'temporal_alignment':'decoder token 0 compared with converted state wrench at same frame',
-        'checkpoint':str(ckpt),'episodes':24,'impact_window_s':0.5},indent=2)+'\n')
+        'checkpoint':str(ckpt),'episodes':24,'impact_window_s':0.5,
+        'vae_forward_mode':'training branch with dropout/BatchNorm disabled and no gradients',
+        'wrench_seed':int(cfg.get('wrench_seed',0))},indent=2)+'\n')
     return out

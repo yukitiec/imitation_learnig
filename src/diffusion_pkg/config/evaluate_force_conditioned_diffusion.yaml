@@ -6,8 +6,12 @@ dataset:
   episode_ranges: [[101, 124]]
 evaluation:
   checkpoints:
-    - /workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/best/pretrained_model
+    - /workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/best
   device: cuda
+  batch_size: 1
+  num_workers: 0
+  torch_num_threads: 2
+  plot_samples: 2000
   execution_steps: 8 # match the train settings.
 
   # Evaluation	Default reference	Alternative
@@ -25,3 +29,4 @@ evaluation:
   positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
   output_directory: /workspace/outputs/diffusion/force_conditioned/evaluation_two_protocols
   overwrite: false
+  evaluate_force_head: false

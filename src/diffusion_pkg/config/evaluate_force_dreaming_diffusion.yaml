@@ -2,18 +2,20 @@ dataset:
   repo_id: local/ur5e_batting_force_validation
   root: /workspace/datasets/lerobot/ur5e_batting_force_validation
   raw_root: /workspace/datasets/raw
+  fps: 60
   # Requires prepared validation episode_000101.npz ... episode_000124.npz
   prepared_root: /workspace/datasets/touch_step7
   training_stats_root: /workspace/datasets/lerobot/ur5e_batting_force_train
-  fps: 60
   episode_ranges: [[101, 124]]
 
 evaluation:
   checkpoints:
-    - /workspace/outputs/diffusion/force_dreaming/lambda_0.1/seed_0/checkpoints/last/pretrained_model
+    - /workspace/outputs/diffusion/force_dreaming/lambda_0.1/seed_0/checkpoints/last
   device: cuda
   batch_size: 1
-  num_workers: 4
+  num_workers: 0
+  torch_num_threads: 2
+  plot_samples: 2000
   horizon: 32
   execution_steps: 8
 
@@ -30,7 +32,8 @@ evaluation:
   target_velocity_lowpass_hz: 5.0
   action_abs_limits: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
   # hitting timing.
-  hit_csv: /workspace/datasets/lerobots/image_frame_index.csv
+  hit_csv: /workspace/datasets/raw/image_frame_index.csv
   positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
-  output_directory: /workspace/outputs/diffusion/force_dreaming/lambda_0.001/evaluation_two_protocols
+  output_directory: /workspace/outputs/diffusion/force_dreaming/lambda_0.1/evaluation_two_protocols
   overwrite: false
+  evaluate_force_head: true

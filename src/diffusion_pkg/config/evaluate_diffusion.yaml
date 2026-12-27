@@ -7,8 +7,11 @@ dataset:
   
 evaluation:
   checkpoints:
-    - /workspace/outputs/diffusion/baseline/seed_0/checkpoints/best/pretrained_model
+    - /workspace/outputs/diffusion/baseline/seed_0/checkpoints/best
   device: cuda
+  num_workers: 0
+  torch_num_threads: 2
+  plot_samples: 2000
   execution_steps: 8
 
   # Evaluation	Default reference	Alternative
@@ -28,3 +31,4 @@ evaluation:
   positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
   output_directory: /workspace/outputs/diffusion/baseline/evaluation_two_protocols
   overwrite: false
+  evaluate_force_head: false

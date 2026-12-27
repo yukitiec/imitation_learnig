@@ -13,7 +13,7 @@ dataset:
 
 evaluation:
   checkpoints:
-    - /workspace/outputs/flow/baseline/seed_0/checkpoints/best/pretrained_model
+    - /workspace/outputs/flow/baseline/seed_0/checkpoints/best
   device: cuda
   batch_size: 1
   # Same GELLO supervision and robot reconstruction conventions as ACT/DP.
@@ -35,3 +35,4 @@ evaluation:
   hit_csv: /workspace/datasets/lerobots/image_frame_index.csv
   output: /workspace/outputs/flow/baseline/evaluation/evaluation.json
   overwrite: false
+  torch_num_threads: 2
