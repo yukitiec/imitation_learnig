@@ -50,6 +50,7 @@ third_party/i2rt/
 *.stamp
 *.json
 *.csv
+evaluation_*.sh
 
 external/
 .cache/

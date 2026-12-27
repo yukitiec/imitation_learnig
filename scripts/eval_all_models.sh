@@ -28,9 +28,15 @@ for model in "${requested[@]}"; do
   seen[$model]=1
 done
 run_name="evaluation_$(date +%Y%m%d_%H%M%S)_$$"
-log_dir="$ROOT/outputs/evaluation_logs/$run_name"
+# Match the physical outputs mount used by scripts/launch.py.
+OUTPUTS_HOST="${OUTPUTS_HOST:-/mnt/toshiba/yuki/imitation_ws/outputs}"
+[[ -d "$OUTPUTS_HOST" ]] || { echo "Output mount missing: $OUTPUTS_HOST" >&2; exit 2; }
+log_dir="$OUTPUTS_HOST/evaluation_logs/$run_name"
 mkdir -p "$log_dir"
-inner="$log_dir/run_inside_container.sh"
+# Executable is in the workspace bind mount, never the outputs bind mount.
+inner_dir="$ROOT/scripts/.evaluation_launchers"
+mkdir -p "$inner_dir"
+inner="$inner_dir/${run_name}.sh"
 cat > "$inner" <<'INNER'
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -61,7 +67,7 @@ for model in "${models[@]}"; do
   command -v "${CMD[0]}" >/dev/null || { echo "Missing executable: ${CMD[0]}" >&2; exit 2; }
   for ((i=0; i<${#CMD[@]}; i++)); do
     if [[ "${CMD[i]}" == --config || "${CMD[i]}" == --dataset-config || "${CMD[i]}" == --step7-config ]]; then
-      ((i+=1))
+      i=$((i+1))
       [[ -f "${CMD[i]:-}" ]] || { echo "Missing config for $model: ${CMD[i]:-}" >&2; exit 2; }
     fi
   done
@@ -100,10 +106,10 @@ INNER
 chmod +x "$inner"
 printf 'Logs: %s\nModels: %s\nGPU parallel workers: 1\n' "$log_dir" "$MODELS"
 args=(training --name "$CONTAINER_NAME" --replace)
-[[ "$KEEP_CONTAINER" == 1 ]] && args+=(--keep)
+if [[ "$KEEP_CONTAINER" == 1 ]]; then args+=(--keep); fi
 cd "$ROOT"
 rc=0
-python3 "$LAUNCHER" "${args[@]}" -- bash "/workspace/outputs/evaluation_logs/$run_name/run_inside_container.sh" "/workspace/outputs/evaluation_logs/$run_name" "$MODELS" || rc=$?
+python3 "$LAUNCHER" "${args[@]}" -- bash "/workspace/scripts/.evaluation_launchers/${run_name}.sh" "/workspace/outputs/evaluation_logs/$run_name" "$MODELS" || rc=$?
 printf '\nSummary: %s\n' "$log_dir/summary.tsv"
-[[ -f "$log_dir/summary.tsv" ]] && cat "$log_dir/summary.tsv"
+if [[ -f "$log_dir/summary.tsv" ]]; then cat "$log_dir/summary.tsv"; fi
 exit "$rc"
