@@ -5,10 +5,13 @@ dataset:
   fps: 60
 evaluation:
   checkpoints:
-    - /workspace/outputs/touch/step7_force_act/seed_0/checkpoints/best
+    - /workspace/outputs/touch/step7_force_act/seed_0/checkpoints/best/pretrained_model
   training_stats_root: /workspace/datasets/lerobot/ur5e_batting_force_train
   device: cuda
   execution_steps: 8
+  torch_num_threads: 2
+  plot_samples_per_group: 10000
+
   # Evaluation	Default reference	Alternative
   # Action velocity prediction	q_gello	q_robot
   # Joint-angle reconstruction	q_robot	q_gello

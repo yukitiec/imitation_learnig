@@ -5,6 +5,8 @@ This evaluates the saved ACT policy, NOT the auxiliary force prediction head.
 from __future__ import annotations
 import argparse
 import tempfile
+import subprocess
+import sys
 from pathlib import Path
 import yaml
 from .step7_config import load_yaml
@@ -29,9 +31,15 @@ def main(argv: list[str] | None = None) -> None:
     if args.wrench_only and args.skip_wrench:
         parser.error('--wrench-only and --skip-wrench are mutually exclusive')
     if not args.skip_wrench:
-        from .evaluation_wrench import run_wrench_diagnostic
-        path = run_wrench_diagnostic(resolved, dataset)
-        print(f'[touch_pkg] Teacher-conditioned wrench diagnostics: {path}')
+        if not args.wrench_only:
+            # Independent process releases all wrench model tensors before action replay.
+            command=[sys.executable,'-m','touch_pkg.runner','dream-evaluate',
+                     '--config',args.config,'--dataset-config',args.dataset_config,'--wrench-only']
+            subprocess.run(command,check=True)
+        else:
+            from .evaluation_wrench import run_wrench_diagnostic
+            path = run_wrench_diagnostic(resolved, dataset)
+            print(f'[touch_pkg] Teacher-conditioned wrench diagnostics: {path}')
     if args.wrench_only:
         return
     with tempfile.TemporaryDirectory(prefix='touch_dream_evaluation_') as directory:
