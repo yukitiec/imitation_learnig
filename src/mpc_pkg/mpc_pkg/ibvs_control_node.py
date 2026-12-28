@@ -10,7 +10,6 @@ import math
 from collections import deque
 from pathlib import Path
 from time import perf_counter, monotonic
-
 import numpy as np
 import rclpy
 import yaml
@@ -22,9 +21,27 @@ from std_srvs.srv import SetBool, Trigger
 from mpc_pkg.ibvs.ibvs_controller import IBVSController
 from mpc_pkg.ibvs.online_jacobian_estimator import OnlineJacobianEstimator
 from mpc_pkg.ibvs.adaptive_camera import required_cameras, rows, parse_points, parse_targets, vector
+CAMERAS = ('cam1', 'cam2')
 
+def json_safe(value):
+    """Convert diagnostic NumPy scalars and nonfinite values to strict JSON."""
+    if isinstance(value, np.ndarray):
+        return json_safe(value.tolist())
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, dict):
+        return {str(key): json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(item) for item in value]
+    return value
 
 class IBVSControlNode(Node):
+
     def __init__(self):
         super().__init__('ibvs_control_node')
         path = Path(self.declare_parameter('config_path', '/workspace/src/mpc_pkg/config/ibvs.yaml').value)
@@ -32,8 +49,8 @@ class IBVSControlNode(Node):
         if not isinstance(cfg, dict):
             raise ValueError('IBVS configuration must be a YAML mapping')
         self.cfg = cfg['ibvs_control']
-        self.required_cam_ibvs = self.cfg.get('required_cam_ibvs','both')
-        required_cameras(self.required_cam_ibvs, ('cam1','cam2'))
+        self.required_cam_ibvs = self.cfg.get('required_cam_ibvs', 'both')
+        required_cameras(self.required_cam_ibvs, ('cam1', 'cam2'))
         self.warmup_cfg = cfg.get('warmup', {})
         safety = cfg.get('safety_filter', {})
         self.calibration_path = Path(self.warmup_cfg.get('jacobian_file', '/workspace/outputs/ibvs_runtime/calibrated_jacobian.yaml'))
@@ -43,18 +60,23 @@ class IBVSControlNode(Node):
         self.acceleration_limit = self._limit(safety.get('maximum_joint_acceleration', [0.5] * 6), 'acceleration')
         self.hz = float(self.cfg['control_hz'])
         self.data_age = float(self.cfg['max_data_age_sec'])
-        # A long calibration data-age setting must never permit stale motion.
-        self.motion_image_age = min(self.data_age, 0.20)
-        self.motion_joint_age = min(self.data_age, 0.20)
+        self.motion_image_age = min(self.data_age, 0.2)
+        self.motion_joint_age = min(self.data_age, 0.2)
         self.tracking_loss_grace = 0.05
         self.valid_recovery_frames = 2
         self.max_gap = float(self.cfg['max_pair_gap_sec'])
         self.joint_filter_hz = float(self.cfg['joint_velocity_lowpass_hz'])
-        if any(not math.isfinite(x) or x <= 0 for x in (self.hz, self.data_age, self.max_gap, self.joint_filter_hz)):
+        if any((not math.isfinite(x) or x <= 0 for x in (self.hz, self.data_age, self.max_gap, self.joint_filter_hz))):
             raise ValueError('Invalid positive control frequency or timing parameter')
         self.phase = 'IDLE'
         self.reason = 'STARTUP'
         self.joints = deque(maxlen=3000)
+        self.camera_previous = {}
+        self.valid_cameras = ()
+        self.target_cameras = ()
+        self.last_tracking_stamp = None
+        self.last_error_px = None
+        self.last_control_processing_ms = None
         self.previous = None
         self.latest = None
         self.target = None
@@ -81,7 +103,7 @@ class IBVSControlNode(Node):
         self.loaded_calibration = False
         self.stop_started = None
         self.disable_future = None
-        self.disable_last_request = -1e9
+        self.disable_last_request = -1000000000.0
         self.disable_accepted = False
         self.disable_error = None
         self.last_publish_mono = None
@@ -107,6 +129,7 @@ class IBVSControlNode(Node):
                 self.loaded_calibration = True
                 self.get_logger().info(f'Loaded Jacobian: {self.calibration_path}')
             except Exception as exc:
+                self.loaded_calibration = False
                 self.get_logger().error(f'Calibration rejected: {exc}')
         self.get_logger().warn('IBVS IDLE; no velocity commands until PRE_ENABLE')
 
@@ -121,7 +144,7 @@ class IBVSControlNode(Node):
         return self.get_clock().now().nanoseconds
 
     def _recent(self, stamp, now, max_age):
-        return stamp is not None and 0 <= now - stamp < max_age * 1e9
+        return stamp is not None and 0 <= now - stamp < max_age * 1000000000.0
 
     def _fresh(self, now):
         return self._recent(self.last_joint_time, now, self.data_age) and self._recent(self.last_image_time, now, self.data_age)
@@ -133,9 +156,30 @@ class IBVSControlNode(Node):
         j = np.asarray(self.est.J, dtype=float)
         return j.shape == (4, 6) and np.isfinite(j).all()
 
+    def _calibration_ready(self):
+        minimum_samples = int(self.cfg['min_samples'])
+        minimum_rank = int(self.cfg['min_excitation_rank'])
+        if self.required_cam_ibvs == 'either':
+            return any(self.est.ready((cam,), minimum_samples, minimum_rank, False)
+                       for cam in CAMERAS)
+        cameras = CAMERAS if self.required_cam_ibvs == 'both' else (self.required_cam_ibvs,)
+        return self.est.ready(cameras, minimum_samples, minimum_rank, False)
+
+
     def _jacobian_ready(self):
-        cameras=required_cameras(self.required_cam_ibvs,self.valid_cameras)
-        return bool(cameras) and self._valid_jacobian() and self.est.ready(cameras,int(self.cfg['min_samples']),int(self.cfg['min_excitation_rank']),self.loaded_calibration)
+        if not self._valid_jacobian():
+            return False
+        available = tuple(cam for cam in CAMERAS if cam in self.valid_cameras)
+        cameras = required_cameras(self.required_cam_ibvs, available)
+        if not cameras:
+            return False
+        count = int(self.cfg['min_samples'])
+        rank = int(self.cfg['min_excitation_rank'])
+        if self.required_cam_ibvs == 'either':
+            return any(self.est.ready((cam,), count, rank, self.loaded_calibration)
+                       for cam in cameras)
+        return self.est.ready(cameras, count, rank, self.loaded_calibration)
+
 
     def on_driver(self, msg):
         self.driver_enabled = bool(msg.data)
@@ -152,12 +196,12 @@ class IBVSControlNode(Node):
     def on_joint(self, msg):
         if len(msg.position) != 6:
             return
-        stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        stamp = msg.header.stamp.sec * 1000000000 + msg.header.stamp.nanosec
         q = np.asarray(msg.position, dtype=float)
         if stamp <= 0 or not np.isfinite(q).all() or (self.joints and stamp <= self.joints[-1][0]):
             return
         if self.joints:
-            dt = (stamp - self.joints[-1][0]) * 1e-9
+            dt = (stamp - self.joints[-1][0]) * 1e-09
             if 0 < dt < 0.1:
                 alpha = 1 - math.exp(-2 * math.pi * self.joint_filter_hz * dt)
                 self.velocity += alpha * ((q - self.joints[-1][1]) / dt - self.velocity)
@@ -173,7 +217,6 @@ class IBVSControlNode(Node):
         return None
 
     def _invalidate_tracking(self, reason):
-        # Keep last valid features for diagnostics, but NEVER command from them.
         self.tracking_valid = False
         self.consecutive_valid = 0
         self.previous = None
@@ -181,56 +224,71 @@ class IBVSControlNode(Node):
         if self.tracking_invalid_since is None:
             self.tracking_invalid_since = monotonic()
 
-    def _update_jacobian_online(self,stamp,points):
-        q=self.joint_at(stamp)
+    def _update_jacobian_online(self, stamp, points):
+        q = self.joint_at(stamp)
         if q is None:
-            self.interpolation_failures+=1
+            self.interpolation_failures += 1
             self.camera_previous.clear()
             return
-        for cam,point in points.items():
-            old=self.camera_previous.get(cam)
+        for cam, point in points.items():
+            old = self.camera_previous.get(cam)
             if old is not None:
-                old_t,old_q,old_p=old
-                dt=(stamp-old_t)*1e-9
-                if 0<dt<=self.max_gap:
-                    dq=q-old_q;ds=np.full(4,np.nan);ds[rows((cam,))]=point-old_p
-                    i=CAMERAS.index(cam)
-                    self.last_residual_px=float(np.linalg.norm((point-old_p)-self.est.J[2*i:2*i+2]@dq))
-                    if not self.loaded_calibration and self.phase==Phase.IDLE:
-                        self.est.update(dq,ds,[c==cam for c in CAMERAS])
-            self.camera_previous[cam]=(stamp,q.copy(),point.copy())
+                old_t, old_q, old_p = old
+                dt = (stamp - old_t) * 1e-09
+                if 0 < dt <= self.max_gap:
+                    dq = q - old_q
+                    ds = np.full(4, np.nan)
+                    ds[rows((cam,))] = point - old_p
+                    i = CAMERAS.index(cam)
+                    self.last_residual_px = float(np.linalg.norm(point - old_p - self.est.J[2 * i:2 * i + 2] @ dq))
+                    if not self.loaded_calibration and self.phase == 'IDLE':
+                        self.est.update(dq, ds, [c == cam for c in CAMERAS])
+            self.camera_previous[cam] = (stamp, q.copy(), point.copy())
         for cam in CAMERAS:
-            if cam not in points:self.camera_previous.pop(cam,None)
+            if cam not in points:
+                self.camera_previous.pop(cam, None)
 
-    def on_tracking(self,msg):
+    def on_tracking(self, msg):
         try:
-            data=json.loads(msg.data);stamp=int(data['stamp_ns'])
-            if stamp<=0:return
-            points=parse_points(data,'racket')
-            self.cam1_found='cam1' in points;self.cam2_found='cam2' in points
-            self.valid_cameras=tuple(points)
-            selected=required_cameras(self.required_cam_ibvs,self.valid_cameras)
-            self.last_processing_ms=max(float(data[c].get('processing_ms',0)) for c in CAMERAS)
-            self._update_jacobian_online(stamp,points)
+            data = json.loads(msg.data)
+            stamp = int(data['stamp_ns'])
+            if stamp <= 0 or (self.last_tracking_stamp is not None and stamp <= self.last_tracking_stamp):
+                return
+            self.last_tracking_stamp = stamp
+            points = parse_points(data, 'racket')
+            self.cam1_found = 'cam1' in points
+            self.cam2_found = 'cam2' in points
+            self.valid_cameras = tuple(points)
+            selected = required_cameras(self.required_cam_ibvs, self.valid_cameras)
+            self.last_processing_ms = max((float(data[c].get('processing_ms', 0)) for c in CAMERAS))
+            self._update_jacobian_online(stamp, points)
             if not selected:
-                self.detection_failures+=1;self._invalidate_tracking('REQUIRED_CAMERA_MISSING');return
-            self.latest=vector(points)
-            self.last_image_time=self._clock_ns();self.tracking_valid=True
-            self.tracking_invalid_since=None;self.consecutive_valid+=1;self.last_tracking_error=None
-        except (ValueError,KeyError,TypeError,IndexError) as exc:
-            self.tracking_parse_failures+=1;self._invalidate_tracking(f'INVALID_TRACKING: {exc}')
+                self.detection_failures += 1
+                self._invalidate_tracking('REQUIRED_CAMERA_MISSING')
+                return
+            self.latest = vector(points)
+            self.last_image_time = self._clock_ns()
+            self.tracking_valid = True
+            self.tracking_invalid_since = None
+            self.consecutive_valid += 1
+            self.last_tracking_error = None
+        except (ValueError, KeyError, TypeError, IndexError) as exc:
+            self.tracking_parse_failures += 1
+            self._invalidate_tracking(f'INVALID_TRACKING: {exc}')
 
-    def on_target(self,msg):
+    def on_target(self, msg):
         try:
-            targets=parse_targets(json.loads(msg.data))
-            if not required_cameras(self.required_cam_ibvs,targets):raise ValueError('Required target camera missing')
-            if self.phase in (Phase.PRE_ENABLE,Phase.ACTIVE):self._begin_stop('TARGET_CHANGED')
-            self.target=vector(targets);self.target_cameras=tuple(targets)
-        except (ValueError,KeyError,TypeError) as exc:self.get_logger().error(f'Target rejected: {exc}')
+            targets = parse_targets(json.loads(msg.data))
+            if not required_cameras(self.required_cam_ibvs, targets):
+                raise ValueError('Required target camera missing')
+            if self.phase in ('PRE_ENABLE', 'ACTIVE'):
+                self._begin_stop('TARGET_CHANGED')
+            self.target = vector(targets)
+            self.target_cameras = tuple(targets)
+        except (ValueError, KeyError, TypeError) as exc:
+            self.get_logger().error(f'Target rejected: {exc}')
 
     def _active_failure(self, now):
-        # A precise reason is essential for distinguishing the first failure
-        # from a subsequent UR-driver watchdog shutdown.
         if not self.driver_enabled:
             return 'DRIVER_DISABLED'
         if not self._driver_fresh(now):
@@ -247,7 +305,7 @@ class IBVSControlNode(Node):
             return 'TARGET_MISSING'
         if not self._jacobian_ready():
             return 'JACOBIAN_INVALID'
-        if not required_cameras(self.required_cam_ibvs,set(self.valid_cameras)&set(self.target_cameras)):
+        if not required_cameras(self.required_cam_ibvs, set(self.valid_cameras) & set(self.target_cameras)):
             return 'CAMERA_TARGET_UNAVAILABLE'
         return None
 
@@ -262,13 +320,12 @@ class IBVSControlNode(Node):
         self.disable_accepted = False
         self.disable_error = None
         self.get_logger().warn(f'IBVS STOPPING: {reason}')
-        # Service call is nonblocking. Never spin_until_future_complete here.
         self._request_disable()
 
     def _request_disable(self):
         if self.phase != 'STOPPING' or not self.disable_client.service_is_ready():
             return
-        if self.disable_future is not None and not self.disable_future.done():
+        if self.disable_future is not None and (not self.disable_future.done()):
             return
         if monotonic() - self.disable_last_request < 0.5:
             return
@@ -284,20 +341,15 @@ class IBVSControlNode(Node):
                 self.disable_error = response.message
         except Exception as exc:
             self.disable_error = str(exc)
-        # Acceptance is not physical confirmation. Wait for the mode topic.
 
     def _stop_tick(self, now):
-        # Publish zeros while the driver may still own velocity mode. The UR
-        # driver must independently execute speedStop() on disable.
         self._publish_command(np.zeros(6))
-        if self.driver_mode == 'DISABLED' and not self.driver_enabled and (
-                self._recent(self.last_mode_time, now, 1.0) and self._driver_fresh(now)):
+        if self.driver_mode == 'DISABLED' and (not self.driver_enabled) and (self._recent(self.last_mode_time, now, 1.0) and self._driver_fresh(now)):
             self.phase = 'IDLE'
             self.get_logger().info(f'IBVS stopped; driver DISABLED: {self.reason}')
             return
         self._request_disable()
         if self.stop_started is not None and monotonic() - self.stop_started > 2.0:
-            # Remain STOPPING; do not falsely claim driver is disabled.
             self.get_logger().error('Driver disable unconfirmed; check UR driver and emergency stop')
             self.stop_started = monotonic()
 
@@ -305,13 +357,10 @@ class IBVSControlNode(Node):
         if not request.data:
             if self.phase != 'IDLE':
                 self._begin_stop('PRE_ENABLE_CANCELED')
-            response.success, response.message = True, self.phase
+            response.success, response.message = (True, self.phase)
             return response
         now = self._clock_ns()
-        ready = (self.phase == 'IDLE' and not self.driver_enabled and
-                 self.driver_mode == 'DISABLED' and self._driver_fresh(now) and
-                 self._recent(self.last_mode_time, now, 1.0) and self._fresh(now) and
-                 self.target is not None and self.latest is not None and self._jacobian_ready())
+        ready = self.phase == 'IDLE' and (not self.driver_enabled) and (self.driver_mode == 'DISABLED') and self._driver_fresh(now) and self._recent(self.last_mode_time, now, 1.0) and self._fresh(now) and (self.target is not None) and (self.latest is not None) and self._jacobian_ready()
         response.success = bool(ready)
         if ready:
             self.phase = 'PRE_ENABLE'
@@ -325,12 +374,11 @@ class IBVSControlNode(Node):
         if not request.data:
             if self.phase != 'IDLE':
                 self._begin_stop('MANUAL_DEACTIVATION')
-            response.success, response.message = True, self.phase
+            response.success, response.message = (True, self.phase)
             return response
         now = self._clock_ns()
         failure = self._active_failure(now)
-        ready = (self.phase == 'PRE_ENABLE' and failure is None and
-                 self.tracking_valid and self.consecutive_valid >= self.valid_recovery_frames)
+        ready = self.phase == 'PRE_ENABLE' and failure is None and self.tracking_valid and (self.consecutive_valid >= self.valid_recovery_frames)
         response.success = bool(ready)
         if ready:
             self.phase = 'ACTIVE'
@@ -342,19 +390,31 @@ class IBVSControlNode(Node):
 
     def save_calibration(self, request, response):
         if self.phase != 'IDLE':
-            response.success, response.message = False, 'IBVS must be IDLE before saving'
+            response.success = False
+            response.message = 'IBVS must be IDLE before saving'
             return response
-        samples, rank = int(self.est.samples), int(self.est.rank)
-        if samples < int(self.cfg['min_samples']) or rank < int(self.cfg['min_excitation_rank']) or not self._valid_jacobian():
-            response.success, response.message = False, f'Insufficient calibration: samples={samples}, rank={rank}'
+        counts = self.est.camera_samples.tolist()
+        ranks = self.est.camera_ranks
+        if not self._calibration_ready():
+            response.success = False
+            response.message = (f'Insufficient calibration: camera_samples={counts}, '
+                                f'camera_ranks={ranks}, required={self.required_cam_ibvs}')
             return response
         try:
-            self.calibration_path.parent.mkdir(parents=True, exist_ok=True)
-            self.est.save_yaml(self.calibration_path, {'initial_joints_rad': self.warmup_cfg.get('initial_joints_rad')})
-            response.success, response.message = True, str(self.calibration_path)
+            self.est.save_yaml(self.calibration_path, {
+                'initial_joints_rad': self.warmup_cfg.get('initial_joints_rad'),
+                'required_cam_ibvs': self.required_cam_ibvs,
+            })
+            self.est.load_yaml(self.calibration_path)
+            self.loaded_calibration = True
+            response.success = True
+            response.message = str(self.calibration_path)
         except Exception as exc:
-            response.success, response.message = False, str(exc)
+            self.loaded_calibration = False
+            response.success = False
+            response.message = str(exc)
         return response
+
 
     def _publish_command(self, cmd):
         self.pub.publish(Float64MultiArray(data=np.asarray(cmd, dtype=float).tolist()))
@@ -366,15 +426,13 @@ class IBVSControlNode(Node):
     def tick(self):
         start = perf_counter()
         now = self._clock_ns()
-        error = None
+        self.last_error_px = None
         if self.phase == 'ACTIVE':
             failure = self._active_failure(now)
-            if failure is None and not self.tracking_valid:
+            if failure is None and (not self.tracking_valid):
                 failure = 'STEREO_DETECTION_LOST'
             if failure:
-                # Zero immediately on loss. A brief dropout cannot move the arm.
-                if failure == 'STEREO_DETECTION_LOST' and self.tracking_invalid_since is not None and (
-                        monotonic() - self.tracking_invalid_since < self.tracking_loss_grace):
+                if failure == 'STEREO_DETECTION_LOST' and self.tracking_invalid_since is not None and (monotonic() - self.tracking_invalid_since < self.tracking_loss_grace):
                     self._publish_command(np.zeros(6))
                     self.last_command[:] = 0
                     self.last_command_ns = now
@@ -386,10 +444,12 @@ class IBVSControlNode(Node):
                 self.last_command_ns = now
             else:
                 try:
-                    cameras=required_cameras(self.required_cam_ibvs,set(self.valid_cameras)&set(self.target_cameras))
-                    if not cameras:raise ValueError("No common valid camera/target")
-                    selected_rows=rows(cameras)
-                    cmd, error, reached = self.controller.compute(self.latest[selected_rows], self.target[selected_rows], self.est.J[selected_rows,:])
+                    cameras = required_cameras(self.required_cam_ibvs, set(self.valid_cameras) & set(self.target_cameras))
+                    if not cameras:
+                        raise ValueError('No common valid camera/target')
+                    selected_rows = rows(cameras)
+                    cmd, error, reached = self.controller.compute(self.latest[selected_rows], self.target[selected_rows], self.est.J[selected_rows, :])
+                    self.last_error_px = float(error) if error is not None else None
                     cmd = np.asarray(cmd, dtype=float)
                     if cmd.shape != (6,) or not np.isfinite(cmd).all():
                         raise ValueError('Invalid IBVS command')
@@ -398,7 +458,7 @@ class IBVSControlNode(Node):
                     else:
                         cmd = np.clip(cmd, -self.velocity_limit, self.velocity_limit)
                         if self.last_command_ns is not None:
-                            dt = min(max((now - self.last_command_ns) * 1e-9, 0.0), 0.1)
+                            dt = min(max((now - self.last_command_ns) * 1e-09, 0.0), 0.1)
                             delta = self.acceleration_limit * dt
                             cmd = np.clip(cmd, self.last_command - delta, self.last_command + delta)
                         self.last_command = cmd.copy()
@@ -407,7 +467,6 @@ class IBVSControlNode(Node):
                 except Exception as exc:
                     self._begin_stop(f'CONTROL_ERROR: {exc}')
         if self.phase == 'PRE_ENABLE':
-            # No motion before explicit activation, even if UR driver enabled.
             if self.driver_mode in ('WARMUP', 'WARMUP_STOPPING'):
                 self._begin_stop('DRIVER_WARMUP')
             else:
@@ -418,31 +477,8 @@ class IBVSControlNode(Node):
 
     def publish_status(self):
         now = self._clock_ns()
-        report = {
-            'phase': self.phase, 'active': self.phase == 'ACTIVE', 'reason': self.reason,
-            'fresh': self._fresh(now), 'driver_enabled': self.driver_enabled,
-            'driver_mode': self.driver_mode, 'driver_fresh': self._driver_fresh(now),
-            'jacobian_ready': self._jacobian_ready(),
-            'required_cam_ibvs':self.required_cam_ibvs,'valid_cameras':list(self.valid_cameras),'camera_samples':self.est.camera_samples.tolist(), 'samples': int(self.est.samples),
-            'excitation_rank': int(self.est.rank), 'error_px': float(error) if error is not None else None,
-            'joint_velocity_filtered': self.velocity.tolist(), 'jacobian_residual_px': self.last_residual_px,
-            'processing_ms': self.last_processing_ms, 'control_processing_ms': getattr(self, 'last_control_processing_ms', None),
-            'racket_pixels': [float(x) if np.isfinite(x) else None for x in self.latest] if self.latest is not None else None,
-            'target_pixels': [float(x) if np.isfinite(x) else None for x in self.target] if self.target is not None else None,
-            'jacobian': np.asarray(self.est.J).tolist(), 'loaded_calibration': self.loaded_calibration,
-            'disable_accepted': self.disable_accepted, 'disable_error': self.disable_error,
-            'max_publish_gap_ms': self.max_publish_gap_ms,
-            'tracking_valid': self.tracking_valid, 'cam1_found': self.cam1_found,
-            'cam2_found': self.cam2_found, 'tracking_error': self.last_tracking_error,
-            'detection_failures': self.detection_failures,
-            'interpolation_failures': self.interpolation_failures,
-            'tracking_parse_failures': self.tracking_parse_failures,
-            'consecutive_valid': self.consecutive_valid,
-            'image_age_ms': (now - self.last_image_time) / 1e6 if self.last_image_time else None,
-            'motion_image_age_limit_ms': self.motion_image_age * 1000,
-        }
-        self.status_pub.publish(String(data=json.dumps(report,default=lambda x:None,allow_nan=False)))
-
+        report = {'phase': self.phase, 'active': self.phase == 'ACTIVE', 'reason': self.reason, 'fresh': self._fresh(now), 'driver_enabled': self.driver_enabled, 'driver_mode': self.driver_mode, 'driver_fresh': self._driver_fresh(now), 'jacobian_ready': self._jacobian_ready(), 'required_cam_ibvs': self.required_cam_ibvs, 'valid_cameras': list(self.valid_cameras), 'camera_samples': self.est.camera_samples.tolist(), 'camera_ranks': self.est.camera_ranks, 'samples': int(self.est.samples), 'excitation_rank': int(self.est.rank), 'error_px': self.last_error_px, 'joint_velocity_filtered': self.velocity.tolist(), 'jacobian_residual_px': self.last_residual_px, 'processing_ms': self.last_processing_ms, 'control_processing_ms': getattr(self, 'last_control_processing_ms', None), 'racket_pixels': [float(x) if np.isfinite(x) else None for x in self.latest] if self.latest is not None else None, 'target_pixels': [float(x) if np.isfinite(x) else None for x in self.target] if self.target is not None else None, 'jacobian': np.asarray(self.est.J).tolist(), 'loaded_calibration': self.loaded_calibration, 'disable_accepted': self.disable_accepted, 'disable_error': self.disable_error, 'max_publish_gap_ms': self.max_publish_gap_ms, 'tracking_valid': self.tracking_valid, 'cam1_found': self.cam1_found, 'cam2_found': self.cam2_found, 'tracking_error': self.last_tracking_error, 'detection_failures': self.detection_failures, 'interpolation_failures': self.interpolation_failures, 'tracking_parse_failures': self.tracking_parse_failures, 'consecutive_valid': self.consecutive_valid, 'image_age_ms': (now - self.last_image_time) / 1000000.0 if self.last_image_time else None, 'motion_image_age_limit_ms': self.motion_image_age * 1000}
+        self.status_pub.publish(String(data=json.dumps(json_safe(report), allow_nan=False)))
 
 def main():
     rclpy.init()
@@ -460,7 +496,5 @@ def main():
             node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
-
-
 if __name__ == '__main__':
     main()

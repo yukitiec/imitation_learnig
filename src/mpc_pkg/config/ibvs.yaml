@@ -1,5 +1,5 @@
 # IBVS Step 3: image-space measurements; no robot motion commands.
-show_img: true
+show_img: false
 runtime:
   input_topic: /camera/synchronized_images
   tracking_topic: /ibvs/tracking_json
@@ -20,7 +20,7 @@ circle_detection:
 template_matching:
   template_root: ../mpc_pkg/ibvs/template
   use_cropped: true
-  theta_zncc: 0.7
+  theta_zncc: 0.75
   mode_detection: HOLISTIC # HOLISTIC for using holistic image as search region. ROI_BASED uses the limited search region around the preceding detection ROI.
   scale_search: 3.0
   greedy: true
@@ -102,13 +102,13 @@ aruco:
 # limits, NOT a validated safety envelope for the physical UR5e/racket.
 ibvs_control:
   # required camera detections.
-  # both, either, cam1, cam 2 
   # both: require both cameras.
   # either: use whichever valid camera measurements are available.
   # cam1: require camera 1.
   # cam2: require camera 2.
-  required_cam_ibvs: either
-  
+  required_cam_ibvs: cam2
+  min_excitation_rank: 2 #  4 only for both. otherwise 2.
+
   control_hz: 60.0
   joint_velocity_lowpass_hz: 10.0
   max_data_age_sec: 3.0 # Original setting retained; motion must use a tighter gate.
@@ -118,7 +118,6 @@ ibvs_control:
   covariance: 100.0
   min_joint_motion_rad: 0.002
   min_samples: 40
-  min_excitation_rank: 4
   gain: 0.8
   damping: 10.0
   max_joint_velocity_rad_s: 1.57
@@ -126,8 +125,8 @@ ibvs_control:
 
 # Supervised warm-up configuration. No motion is triggered by these settings.
 warmup:
-  enabled: false # Explicit opt-in only after collision and ownership checks.
-  initial_joints_rad: [-0.52, 0.0, -0.99, 4.31, -4.19, -1.571]
+  enabled: true # Explicit opt-in only after collision and ownership checks.
+  initial_joints_rad: [-0.523, -0.1571, -0.99, 4.381, -4.19, -1.815]
   random_range_deg: 10.0
   duration_sec: 30.0 # Allowed range 10 to 30 seconds.
   random_seed: 42
