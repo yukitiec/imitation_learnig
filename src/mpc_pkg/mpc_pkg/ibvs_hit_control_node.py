@@ -22,6 +22,7 @@ from std_msgs.msg import Bool, Float64MultiArray, String
 from std_srvs.srv import SetBool, Trigger
 from mpc_pkg.ibvs.ibvs_controller import IBVSController
 from mpc_pkg.ibvs.online_jacobian_estimator import OnlineJacobianEstimator
+from mpc_pkg.ibvs.adaptive_camera import required_cameras, rows, parse_points, parse_targets, vector
 
 CAMERAS = ('cam1', 'cam2')
 ZERO = np.zeros(6, dtype=float)
@@ -60,6 +61,8 @@ class IBVSControlNode(Node):
         if not isinstance(cfg, dict):
             raise ValueError('IBVS configuration must be a YAML mapping')
         self.cfg = cfg['ibvs_control']
+        self.required_cam_ibvs = self.cfg.get('required_cam_ibvs','both')
+        required_cameras(self.required_cam_ibvs, ('cam1','cam2'))
         self.warmup_cfg = cfg.get('warmup', {})
         ac = cfg.get('adaptive_target', {})
         safety = cfg.get('safety_filter', {})
@@ -93,6 +96,9 @@ class IBVSControlNode(Node):
         self.reason = 'STARTUP'
         self.joints = deque(maxlen=3000)
         self.previous = self.latest = self.target = self.manual_target = None
+        self.camera_previous = {}
+        self.valid_cameras = ()
+        self.target_cameras = ()
         self.tracking_valid = False
         self.tracking_invalid_since = None
         self.consecutive_valid = 0
@@ -182,7 +188,8 @@ class IBVSControlNode(Node):
         return j.shape == (4, 6) and bool(np.isfinite(j).all())
 
     def _jacobian_ready(self):
-        return bool(self.loaded_calibration and self._valid_jacobian())
+        cams=required_cameras(self.required_cam_ibvs,self.valid_cameras)
+        return bool(self.loaded_calibration and cams and self._valid_jacobian() and self.est.ready(cams,0,0,True))
 
     def on_driver(self, msg):
         self.driver_enabled = bool(msg.data)
@@ -229,54 +236,27 @@ class IBVSControlNode(Node):
         if self.tracking_invalid_since is None:
             self.tracking_invalid_since = monotonic()
 
-    def on_tracking(self, msg):
+    def on_tracking(self,msg):
         try:
-            data = json.loads(msg.data)
-            stamp = int(data['stamp_ns'])
-            if stamp <= 0 or (self.last_tracking_stamp is not None and stamp <= self.last_tracking_stamp):
-                return
-            self.last_tracking_stamp = stamp
-            self.cam1_found = bool(data['cam1']['racket']['found'])
-            self.cam2_found = bool(data['cam2']['racket']['found'])
-            if not (self.cam1_found and self.cam2_found):
-                self.detection_failures += 1
-                self._invalidate_tracking('RACKET_NOT_FOUND')
-                return
-            s = np.asarray([data[c]['racket'][axis] for c in CAMERAS for axis in ('x', 'y')], dtype=float)
-            if s.shape != (4,) or not np.isfinite(s).all():
-                raise ValueError('Invalid stereo features')
-            self.latest = s
-            self.last_image_time = self._clock_ns()
-            self.tracking_valid = True
-            self.tracking_invalid_since = None
-            self.consecutive_valid += 1
-            self.last_tracking_error = None
-            self.last_processing_ms = max(float(data[c].get('processing_ms', 0)) for c in CAMERAS)
-            q = self.joint_at(stamp)
-            if q is None:
-                self.interpolation_failures += 1
-                self.previous = None
-                return
-            if self.previous is not None:
-                old_t, old_q, old_s = self.previous
-                dt = (stamp - old_t) * 1e-9
-                if 0 < dt <= self.max_gap:
-                    self.last_residual_px = float(np.linalg.norm((s - old_s) - self.est.J @ (q - old_q)))
-                    # The loaded calibration is frozen during hitting.
-            self.previous = (stamp, q, s)
-        except (ValueError, KeyError, TypeError, IndexError) as exc:
-            self.tracking_parse_failures += 1
-            self._invalidate_tracking(f'INVALID_TRACKING: {exc}')
+            data=json.loads(msg.data);stamp=int(data['stamp_ns'])
+            if stamp<=0 or self.last_tracking_stamp is not None and stamp<=self.last_tracking_stamp:return
+            self.last_tracking_stamp=stamp
+            points=parse_points(data,'racket');self.valid_cameras=tuple(points)
+            self.cam1_found='cam1' in points;self.cam2_found='cam2' in points
+            selected=required_cameras(self.required_cam_ibvs,self.valid_cameras)
+            if not selected:
+                self.detection_failures+=1;self._invalidate_tracking('REQUIRED_CAMERA_MISSING');return
+            self.latest=vector(points);self.last_image_time=self._clock_ns()
+            self.tracking_valid=True;self.tracking_invalid_since=None;self.consecutive_valid+=1
+            self.last_tracking_error=None
+            self.last_processing_ms=max(float(data[c].get('processing_ms',0)) for c in CAMERAS)
+        except (ValueError,KeyError,TypeError,IndexError) as exc:
+            self.tracking_parse_failures+=1;self._invalidate_tracking(f'INVALID_TRACKING: {exc}')
 
-    def on_target(self, msg):
-        """Retain manual-target compatibility, but never authorize hitting from it."""
-        try:
-            data = json.loads(msg.data)
-            target = np.asarray([data[c][axis] for c in CAMERAS for axis in ('x', 'y')], dtype=float)
-            if target.shape == (4,) and np.isfinite(target).all():
-                self.manual_target = target
-        except (ValueError, TypeError, KeyError):
-            pass
+    def on_target(self,msg):
+        # Manual target is diagnostic only; never authorizes hitting.
+        try:self.manual_target=vector(parse_targets(json.loads(msg.data)))
+        except (ValueError,TypeError,KeyError):pass
 
     def on_prediction(self, msg):
         """Invalidate previously accepted targets on new negative prediction evidence."""
@@ -297,20 +277,24 @@ class IBVSControlNode(Node):
             if (self.last_tracking_stamp is None or stamp > self.last_tracking_stamp or
                     (self.last_tracking_stamp - stamp) * 1e-9 > self.prediction_tracking_lag_sec):
                 raise ValueError('PREDICTION_TRACKING_STAMP_MISMATCH')
-            coords = []
-            for cam in CAMERAS:
+            coords = np.full(4,np.nan)
+            available=[c for c in CAMERAS if data.get('cameras',{}).get(c,{}).get('target_accepted')]
+            selected=required_cameras(self.required_cam_ibvs,available)
+            if not selected:raise ValueError('REQUIRED_PREDICTION_MISSING')
+            for cam in selected:
                 item = data['cameras'][cam]
                 if not bool(item.get('target_accepted', False)):
                     raise ValueError(f'{cam.upper()}_PREDICTION_REJECTED: {item.get("rejection_reason")}')
                 arrival = float(item['time_to_target_sec'])
-                if not math.isfinite(arrival) or not self.time_min <= arrival <= self.time_max:
+                if not math.isfinite(arrival) or not self.time_min < arrival <= self.time_max:
                     raise ValueError(f'{cam.upper()}_ARRIVAL_OUTSIDE_WINDOW')
                 target = np.asarray(item['target'], dtype=float)
                 if target.shape != (2,) or not np.isfinite(target).all():
                     raise ValueError(f'{cam.upper()}_INVALID_TARGET')
                 self.prediction_times[cam] = arrival
-                coords.extend(target.tolist())
+                coords[rows((cam,))]=target
             self.prediction_target = np.asarray(coords, dtype=float)
+            self.target_cameras = tuple(selected)
             # Update the target ONLY on a fully validated stereo prediction.
             self.target = self.prediction_target.copy()
             self.accepted_target_updates += 1
@@ -372,7 +356,9 @@ class IBVSControlNode(Node):
         if not self._recent(self.last_image_time, now, self.motion_image_age):
             return 'STEREO_TRACKING_AGE_EXCEEDED'
         if not self.tracking_valid or self.latest is None:
-            return 'STEREO_TRACKING_MISSING'
+            return 'REQUIRED_TRACKING_MISSING'
+        if not required_cameras(self.required_cam_ibvs,set(self.valid_cameras)&set(self.target_cameras)):
+            return 'CAMERA_TARGET_UNAVAILABLE'
         if self.consecutive_valid < self.valid_recovery_frames:
             return 'TRACKING_RECOVERY_PENDING'
         return self._prediction_failure()
@@ -519,7 +505,10 @@ class IBVSControlNode(Node):
                 self.last_command_ns = now
             else:
                 try:
-                    cmd, error, reached = self.controller.compute(self.latest, self.target, self.est.J)
+                    cameras=required_cameras(self.required_cam_ibvs,set(self.valid_cameras)&set(self.target_cameras))
+                    if not cameras:raise ValueError("No common valid camera/target")
+                    selected_rows=rows(cameras)
+                    cmd, error, reached = self.controller.compute(self.latest[selected_rows], self.target[selected_rows], self.est.J[selected_rows,:])
                     self.last_error_px = float(error) if error is not None else None
                     cmd = np.asarray(cmd, dtype=float)
                     if cmd.shape != (6,) or not np.isfinite(cmd).all():
@@ -557,7 +546,7 @@ class IBVSControlNode(Node):
             'pre_enable_failure': self._pre_enable_failure(now) if self.phase == 'IDLE' else None,
             'fresh': self._fresh(now), 'driver_enabled': self.driver_enabled,
             'driver_mode': self.driver_mode, 'driver_fresh': self._driver_fresh(now),
-            'jacobian_ready': self._jacobian_ready(), 'samples': int(self.est.samples),
+            'jacobian_ready': self._jacobian_ready(), 'required_cam_ibvs':self.required_cam_ibvs, 'valid_cameras':list(self.valid_cameras), 'samples': int(self.est.samples),
             'excitation_rank': int(self.est.rank), 'error_px': self.last_error_px,
             'joint_velocity_filtered': self.velocity.tolist(),
             'jacobian_residual_px': self.last_residual_px,

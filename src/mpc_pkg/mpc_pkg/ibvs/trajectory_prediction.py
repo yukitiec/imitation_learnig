@@ -97,3 +97,40 @@ class FlightPredictor:
         if len(self.samples) >= max(6, self.window):
             return self._conic(list(self.samples))
         return self._parabolic(list(self.samples)[-self.window:])
+
+
+class MultiTrackPredictor:
+    """Independent bounded-lifetime image-space flight estimators per MOT ID."""
+    def __init__(self, mode='parabolic', window=10, max_tracks=20,
+                 max_missing_frames=3, max_gap_sec=0.15):
+        self.mode=mode;self.window=window;self.max_tracks=int(max_tracks)
+        self.max_missing_frames=int(max_missing_frames);self.max_gap_ns=int(max_gap_sec*1e9)
+        self.predictors={};self.history={};self.last_seen={};self.missing={}
+    def clear(self):
+        self.predictors.clear();self.history.clear();self.last_seen.clear();self.missing.clear()
+    def update(self, stamp_ns, tracks):
+        stamp=int(stamp_ns);seen=set()
+        for t in tracks:
+            if not t.get('confirmed',False) or int(t.get('misses',0))!=0:continue
+            try:
+                tid=int(t['track_id']);point=np.array([t['x'],t['y']],float)
+            except (KeyError,ValueError,TypeError):continue
+            if tid<0 or not np.isfinite(point).all() or tid in seen:continue
+            seen.add(tid)
+            if tid not in self.predictors:
+                if len(self.predictors)>=self.max_tracks:continue
+                self.predictors[tid]=FlightPredictor(self.mode,self.window)
+                self.history[tid]=deque(maxlen=8)
+            elif stamp-self.last_seen[tid]>self.max_gap_ns:
+                self.predictors[tid].clear();self.history[tid].clear()
+            if tid in self.last_seen and stamp<=self.last_seen[tid]:continue
+            self.predictors[tid].add(stamp,*point)
+            self.history[tid].append((stamp,point))
+            self.last_seen[tid]=stamp;self.missing[tid]=0
+        for tid in list(self.predictors):
+            if tid not in seen:
+                self.missing[tid]=self.missing.get(tid,0)+1
+                if self.missing[tid]>self.max_missing_frames or stamp-self.last_seen[tid]>self.max_gap_ns:
+                    for store in (self.predictors,self.history,self.last_seen,self.missing):store.pop(tid,None)
+        return seen
+    def fit(self,tid):return self.predictors[tid].fit()

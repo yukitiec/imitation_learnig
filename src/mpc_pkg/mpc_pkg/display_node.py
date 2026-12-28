@@ -26,7 +26,7 @@ FIELDS = ['stamp_ns', 'frame_index', 'camera', 'object', 'found', 'x', 'y',
           'sync_error_sec', 'method', 'used_sides', 'visible_sides', 'rejected_reason']
 PREDICTION_FIELDS = ['stamp_ns', 'frame_index', 'camera', 'model_kind', 'samples',
                      'coefficients', 'origin', 'scale', 'target_x', 'target_y',
-                     'target_accepted', 'time_to_target_sec', 'rejection_reason']
+                     'target_accepted', 'time_to_target_sec', 'rejection_reason', 'track_id', 'selected']
 
 
 class DisplayNode(Node):
@@ -84,36 +84,35 @@ class DisplayNode(Node):
 
     def on_prediction(self, msg):
         try:
-            data = json.loads(msg.data)
-            stamp = int(data['stamp_ns'])
-            received = monotonic()
-            for camera in ('cam1', 'cam2'):
-                item = data.get('cameras', {}).get(camera, {})
-                model = item.get('model')
-                target = item.get('target')
-                # Replace older predictions, including invalid ones, so a failed
-                # fit cannot leave a previously accepted target on the dashboard.
-                previous = self.predictions.get(camera)
-                if previous is not None and stamp < previous['stamp_ns']:
-                    continue
-                self.predictions[camera] = {'stamp_ns': stamp, 'received': received,
-                                            'model': model, 'target': target,
-                                            'accepted': bool(item.get('target_accepted', False))}
-                self.pred_csv.writerow({
-                    'stamp_ns': stamp, 'frame_index': data.get('frame_index'),
-                    'camera': camera, 'model_kind': model.get('kind') if model else None,
-                    'samples': model.get('samples') if model else None,
-                    'coefficients': json.dumps(model.get('coefficients')) if model else None,
-                    'origin': json.dumps(model.get('origin')) if model else None,
-                    'scale': json.dumps(model.get('scale')) if model else None,
-                    'target_x': target[0] if target is not None else None,
-                    'target_y': target[1] if target is not None else None,
-                    'target_accepted': int(bool(item.get('target_accepted', False))),
-                    'time_to_target_sec': item.get('time_to_target_sec'),
-                    'rejection_reason': item.get('rejection_reason'),
-                })
+            data=json.loads(msg.data);stamp=int(data['stamp_ns']);received=monotonic()
+            for camera in ('cam1','cam2'):
+                item=data.get('cameras',{}).get(camera,{})
+                previous=self.predictions.get(camera)
+                if previous and stamp<previous['stamp_ns']:continue
+                tracks=item.get('tracks')
+                if tracks is None:
+                    tracks=[{'track_id':None,'model':item.get('model'),'target':item.get('target'),
+                             'target_accepted':item.get('target_accepted',False),
+                             'time_to_target_sec':item.get('time_to_target_sec'),
+                             'rejection_reason':item.get('rejection_reason')}]
+                selected=item.get('selected_track_id')
+                self.predictions[camera]={'stamp_ns':stamp,'received':received,'tracks':tracks,'selected_track_id':selected}
+                for t in tracks:
+                    model=t.get('model');target=t.get('target')
+                    self.pred_csv.writerow({'stamp_ns':stamp,'frame_index':data.get('frame_index'),'camera':camera,
+                     'track_id':t.get('track_id'),'selected':int(t.get('track_id')==selected),
+                     'model_kind':model.get('kind') if model else None,
+                     'samples':model.get('samples') if model else None,
+                     'coefficients':json.dumps(model.get('coefficients')) if model else None,
+                     'origin':json.dumps(model.get('origin')) if model else None,
+                     'scale':json.dumps(model.get('scale')) if model else None,
+                     'target_x':target[0] if target is not None else None,
+                     'target_y':target[1] if target is not None else None,
+                     'target_accepted':int(bool(t.get('target_accepted'))),
+                     'time_to_target_sec':t.get('time_to_target_sec'),
+                     'rejection_reason':t.get('rejection_reason')})
             self.pred_file.flush()
-        except (ValueError, TypeError, KeyError, IndexError) as exc:
+        except (ValueError,TypeError,KeyError,IndexError) as exc:
             self.get_logger().warning(f'Prediction rejected: {exc}')
 
     @staticmethod
@@ -175,38 +174,31 @@ class DisplayNode(Node):
         cv2.polylines(frame, [np.rint(vertices).astype(np.int32)], True, (0, 100, 120), 1)
 
     def draw_prediction(self, frame, camera, frame_stamp):
-        prediction = self.predictions.get(camera)
-        if prediction is None:
-            return
-        # Receipt age handles stalled prediction publishers; source timestamp
-        # age prevents overlaying a result on a much later camera frame.
-        age = monotonic()-prediction['received']
-        source_age = (frame_stamp-prediction['stamp_ns'])*1e-9
-        if not (0 <= age <= self.overlay_max_age_sec and
-                0 <= source_age <= self.overlay_max_age_sec):
-            return
-        height, width = frame.shape[:2]
-        model = prediction['model']
-        if model:
-            for path in self._sample_curve(model, width, height):
-                if len(path) < 2:
-                    continue
-                finite = np.isfinite(path).all(axis=1)
-                inside = finite & (path[:, 0] >= 0) & (path[:, 0] < width) & (
-                    path[:, 1] >= 0) & (path[:, 1] < height)
-                indices = np.flatnonzero(inside)
-                for group in np.split(indices, np.where(np.diff(indices) > 1)[0]+1):
-                    if len(group) >= 2:
-                        cv2.polylines(frame, [np.rint(path[group]).astype(np.int32)],
-                                      False, (255, 0, 255), 2, cv2.LINE_AA)
-        # A yellow star represents a time-gated accepted target only.
-        target = prediction['target']
-        if prediction['accepted'] and target is not None:
-            point = np.asarray(target, dtype=float)
-            if point.shape == (2,) and np.isfinite(point).all():
-                x, y = np.rint(point).astype(int)
-                if 0 <= x < width and 0 <= y < height:
-                    self._draw_star(frame, (x, y))
+        prediction=self.predictions.get(camera)
+        if prediction is None:return
+        age=monotonic()-prediction['received'];source_age=(frame_stamp-prediction['stamp_ns'])*1e-9
+        if not (0<=age<=self.overlay_max_age_sec and 0<=source_age<=self.overlay_max_age_sec):return
+        height,width=frame.shape[:2];selected=prediction.get('selected_track_id')
+        for item in prediction.get('tracks',[]):
+            model=item.get('model');tid=item.get('track_id');is_selected=tid==selected
+            color=(255,0,255) if is_selected else (255,180,0)
+            if model:
+                for path in self._sample_curve(model,width,height):
+                    if len(path)<2:continue
+                    finite=np.isfinite(path).all(axis=1)
+                    inside=finite & (path[:,0]>=0)&(path[:,0]<width)&(path[:,1]>=0)&(path[:,1]<height)
+                    indices=np.flatnonzero(inside)
+                    for group in np.split(indices,np.where(np.diff(indices)>1)[0]+1):
+                        if len(group)>=2:cv2.polylines(frame,[np.rint(path[group]).astype(np.int32)],False,color,2 if is_selected else 1,cv2.LINE_AA)
+            target=item.get('target')
+            if target is not None and item.get('target_accepted'):
+                point=np.asarray(target,float)
+                if point.shape==(2,) and np.isfinite(point).all():
+                    x,y=np.rint(point).astype(int)
+                    if 0<=x<width and 0<=y<height:
+                        if is_selected:self._draw_star(frame,(x,y))
+                        else:cv2.circle(frame,(x,y),5,(255,180,0),2)
+                        cv2.putText(frame,f'ID {tid}',(x+7,y-7),cv2.FONT_HERSHEY_SIMPLEX,.4,color,1)
 
     def on_tracking(self, msg):
         try:
@@ -245,6 +237,11 @@ class DisplayNode(Node):
                         point = (round(obj['x']), round(obj['y']))
                         cv2.circle(frame, point, 4, color, -1)
                         cv2.putText(frame, label, point, cv2.FONT_HERSHEY_SIMPLEX, .55, color, 2)
+                for track in data[cam].get('tracks',[]):
+                    if track.get('bbox'):
+                        x,y,w,h=map(int,track['bbox'])
+                        cv2.rectangle(frame,(x,y),(x+w,y+h),(180,180,0),1)
+                        cv2.putText(frame,f"ID {track.get('track_id')}",(x,max(12,y-4)),cv2.FONT_HERSHEY_SIMPLEX,.4,(180,180,0),1)
                 self.draw_prediction(frame, cam, int(data['stamp_ns']))
                 cv2.putText(frame, cam, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, .7,
                             (255, 255, 255), 2)

@@ -39,6 +39,15 @@ template_matching:
   scale_refine_template_max: 2.0 # maximum scale for the updated template
   frame_lost : 3 # if consecutive frame_lost forcibly change the template to original one.
 
+# MOT for robust ball tracking.
+mot:
+  enabled: true
+  max_distance_px: 65.0 # threshold for associating objects.
+  max_misses: 3 # max lost frames.
+  min_hits: 2 # 
+  frame_past_mot: 5 # frames to use to judge whehter the object is static.
+  pixel_static_mot: 10.0 # threshold to judege whether the object is static or not.
+
 aruco:
   dictionary: DICT_4X4_50
   # Enable CLAHE only when uneven lighting makes detection unreliable.
@@ -92,6 +101,14 @@ aruco:
 # Manual target reaching: start disabled. Values are conservative starting
 # limits, NOT a validated safety envelope for the physical UR5e/racket.
 ibvs_control:
+  # required camera detections.
+  # both, either, cam1, cam 2 
+  # both: require both cameras.
+  # either: use whichever valid camera measurements are available.
+  # cam1: require camera 1.
+  # cam2: require camera 2.
+  required_cam_ibvs: either
+  
   control_hz: 60.0
   joint_velocity_lowpass_hz: 10.0
   max_data_age_sec: 3.0 # Original setting retained; motion must use a tighter gate.
@@ -131,6 +148,8 @@ safety_filter:
 adaptive_target:
   trajectory_prediction: parabolic # or conic 
   num_parabolic: 6 # how many samples to use.
+  max_fit_rmse_px: 25.0
+  min_fit_samples: 4
   max_tracking_age_sec: 0.15 
   min_downward_velocity_px_s: 0.0 # a_i threshold.
   time_min_to_target: 0.05 # seconds

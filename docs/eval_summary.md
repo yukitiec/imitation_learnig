@@ -13,7 +13,7 @@ cd ~/imitation_ws && sudo --preserve-env=WANDB_API_KEY,HF_TOKEN \
 # evaluate diffusion policy and flow matching.
 cd ~/imitation_ws && sudo --preserve-env=WANDB_API_KEY,HF_TOKEN \
   env \
-  MODELS=diffusion,force_diffusion,force_dream_diffusion,baseline_cfm,force_cfm,force_dream_cfm \
+  MODELS=baseline_cfm,force_cfm,force_dream_cfm,force_dream_act,force_dream_diffusion \
   MAX_PARALLEL=1 \
   ./scripts/eval_all_models.sh
 
