@@ -32,7 +32,7 @@ evaluation:
   noise_seeds: [0, 1, 2, 3, 4]
   # Provide actual episode-to-position assignments, two per position.
   positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
-  hit_csv: /workspace/datasets/lerobots/image_frame_index.csv
+  hit_csv: /workspace/datasets/raw/image_frame_index.csv
   output: /workspace/outputs/flow/force/evaluation/evaluation.json
-  overwrite: false
+  overwrite: true
   torch_num_threads: 2

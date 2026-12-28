@@ -53,10 +53,17 @@ def evaluate_with_figures(args):
  if not seeds or len(set(seeds))!=len(seeds):raise ValueError('Noise seeds must be nonempty and unique')
  dataset=dataset_from_config(cfg,model.config)
  # Prefer metadata-only indexing: never materialize decoded camera images.
- table=getattr(getattr(dataset,'dataset',None),'hf_dataset',None)
- if table is None:table=getattr(dataset,'hf_dataset',None)
- if table is None or 'episode_index' not in table.column_names or 'frame_index' not in table.column_names:
-  raise RuntimeError('FlowDataset must expose LeRobot hf_dataset episode/frame metadata; adapt metadata access, not decoded scan')
+ # FlowDataset exposes its LeRobotDataset as `.base`, not `.dataset`.
+ base=getattr(dataset,'base',None)
+ if base is None:
+  base=getattr(dataset,'dataset',None)
+ if base is None:
+  raise RuntimeError('FlowDataset has no underlying LeRobotDataset (.base)')
+ table=getattr(base,'hf_dataset',None)
+ if table is None or not {'episode_index','frame_index'}.issubset(set(table.column_names)):
+  raise RuntimeError('Underlying LeRobot hf_dataset lacks episode/frame metadata')
+ if len(table)!=len(dataset):
+  raise ValueError('FlowDataset and LeRobot metadata lengths differ')
  indices=defaultdict(list)
  for idx,(e,f) in enumerate(zip(table['episode_index'],table['frame_index'])):
   indices[int(e)].append((int(f),idx))
@@ -110,22 +117,22 @@ def evaluate_with_figures(args):
        target=torch.as_tensor(sample['future_ft']).cpu().numpy()[0]
        valid=sample.get('force_valid')
        if valid is not None and not bool(torch.as_tensor(valid).reshape(-1)[0]):
-        del sample
-        continue
-       predicted=np.asarray(ft_plan[0],dtype=float)
-       if predicted.shape!=(6,) or target.shape!=(6,) or not np.isfinite(predicted).all():raise ValueError('Invalid wrench')
-       w_times.append(times[i+1]);w_pred.append(predicted);w_target.append(target)
-       error=predicted-target
-       row={'episode':raw_id,'protocol':protocol,'condition':group,'subsetting':sub,
-        'target_frame':i+1,'time_s':float(times[i+1]),'hit_time_s':hit_time,
-        **{f'{axis}_error':float(error[k]) for k,axis in enumerate(('fx','fy','fz','tx','ty','tz'))},
-        'force_error_N':float(np.linalg.norm(error[:3])),'torque_error_Nm':float(np.linalg.norm(error[3:]))}
-       writers['wrench_frame_metrics.csv'].append(row)
-       for window,inside in (('overall',True),('impact_pm0p5s',abs(times[i+1]-hit_time)<=.5)):
-        if inside:
-         for metric in ('force_error_N','torque_error_Nm'):
-          for key in ('holistic',group,sub):force_groups[(protocol,window,metric,key)].append(row[metric])
-         for axis in ('fx','fy','fz','tx','ty','tz'):force_box[(protocol,window,axis)].append(abs(row[f'{axis}_error']))
+        pass
+       else:
+        predicted=np.asarray(ft_plan[0],dtype=float)
+        if predicted.shape!=(6,) or target.shape!=(6,) or not np.isfinite(predicted).all():raise ValueError('Invalid wrench')
+        w_times.append(times[i+1]);w_pred.append(predicted);w_target.append(target)
+        error=predicted-target
+        row={'episode':raw_id,'protocol':protocol,'condition':group,'subsetting':sub,
+         'target_frame':i+1,'time_s':float(times[i+1]),'hit_time_s':hit_time,
+         **{f'{axis}_error':float(error[k]) for k,axis in enumerate(('fx','fy','fz','tx','ty','tz'))},
+         'force_error_N':float(np.linalg.norm(error[:3])),'torque_error_Nm':float(np.linalg.norm(error[3:]))}
+        writers['wrench_frame_metrics.csv'].append(row)
+        for window,inside in (('overall',True),('impact_pm0p5s',abs(times[i+1]-hit_time)<=.5)):
+         if inside:
+          for metric in ('force_error_N','torque_error_Nm'):
+           for key in ('holistic',group,sub):force_groups[(protocol,window,metric,key)].append(row[metric])
+          for axis in ('fx','fy','fz','tx','ty','tz'):force_box[(protocol,window,axis)].append(abs(row[f'{axis}_error']))
       if replan:del sample
      reconstructed=integrate(sources[refs.joint_angle_reconstruction][0],velocity,times)
      ee_pos,ee_ori=fk_errors(reconstructed,sources[refs.joint_angle_reconstruction])
