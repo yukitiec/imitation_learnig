@@ -42,7 +42,7 @@ template_matching:
 # MOT for robust ball tracking.
 mot:
   enabled: true
-  max_distance_px: 65.0 # threshold for associating objects.
+  max_distance_px: 80.0 # normalizer / threshold for associating objects.
   max_misses: 6 # max lost frames.
   min_hits: 2 # 
   frame_past_mot: 5 # frames to use to judge whehter the object is static.

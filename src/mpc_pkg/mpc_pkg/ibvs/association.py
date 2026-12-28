@@ -45,7 +45,7 @@ class BallMOT:
                 shape=abs(np.log(max(ratio,1e-8)))
                 size=abs(np.log(max((w*h)/(ow*oh),1e-8)))
                 if dist<=self.max_distance and shape<1.2 and size<1.5:
-                    costs[i,j]=(dist/self.max_distance)**2+0.2*size*max(ratio,1/ratio)+0.2*shape
+                    costs[i,j]=(dist/self.max_distance)**2+0.1*size*max(ratio,1/ratio)+0.1*shape
         matched=set(); assigned=set()
         if costs.size:
             rows,cols=linear_sum_assignment(costs)

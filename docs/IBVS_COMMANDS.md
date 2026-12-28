@@ -328,6 +328,10 @@ Trajectory overlay/CSV integration was not completed in the Step 4 prototype. Do
 
 ## plot result
 ```bash
-# Positional CSV path
-python3 src/mpc_pkg/scripts/plot_ibvs_target_reach.py outputs/ibvs_runtime/target_reach_diagnostics.csv
+# Default: reads /workspace/outputs/ibvs_runtime and writes to /workspace/outputs/ibvs_runtime/evaluation_plots
+python3 evaluate_ibvs_hit.py
+
+# Custom time window or full recording, PDF vector export
+python3 evaluate_ibvs_hit.py /workspace/outputs/ibvs_runtime --t-start 46.8 --t-end 48.2 --format pdf
+python3 evaluate_ibvs_hit.py /workspace/outputs/ibvs_runtime --full-range
 ```
