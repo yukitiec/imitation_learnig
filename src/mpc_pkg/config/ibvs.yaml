@@ -103,10 +103,10 @@ aruco:
 ibvs_control:
   # required camera detections.
   # both: require both cameras.
-  # either: use whichever valid camera measurements are available.
+  # either (recommended): use whichever valid camera measurements are available.
   # cam1: require camera 1.
   # cam2: require camera 2.
-  required_cam_ibvs: cam2
+  required_cam_ibvs: either
   min_excitation_rank: 2 #  4 only for both. otherwise 2.
 
   control_hz: 60.0
