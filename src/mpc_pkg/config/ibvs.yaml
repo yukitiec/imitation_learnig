@@ -20,7 +20,7 @@ circle_detection:
 template_matching:
   template_root: ../mpc_pkg/ibvs/template
   use_cropped: true
-  theta_zncc: 0.75
+  theta_zncc: 0.72
   mode_detection: HOLISTIC # HOLISTIC for using holistic image as search region. ROI_BASED uses the limited search region around the preceding detection ROI.
   scale_search: 3.0
   greedy: true
@@ -43,7 +43,7 @@ template_matching:
 mot:
   enabled: true
   max_distance_px: 65.0 # threshold for associating objects.
-  max_misses: 3 # max lost frames.
+  max_misses: 6 # max lost frames.
   min_hits: 2 # 
   frame_past_mot: 5 # frames to use to judge whehter the object is static.
   pixel_static_mot: 10.0 # threshold to judege whether the object is static or not.
@@ -110,8 +110,8 @@ ibvs_control:
   min_excitation_rank: 2 #  4 only for both. otherwise 2.
 
   control_hz: 60.0
-  joint_velocity_lowpass_hz: 10.0
-  max_data_age_sec: 3.0 # Original setting retained; motion must use a tighter gate.
+  joint_velocity_lowpass_hz: 8.0
+  max_data_age_sec: 0.50 # Original setting retained; motion must use a tighter gate.
   tracking_loss_grace_sec: 0.5
   max_pair_gap_sec: 0.10
   forgetting: 0.995
@@ -120,13 +120,13 @@ ibvs_control:
   min_samples: 40
   gain: 0.8
   damping: 10.0
-  max_joint_velocity_rad_s: 1.57
+  max_joint_velocity_rad_s: 2.21
   tolerance_px: 5.0
 
 # Supervised warm-up configuration. No motion is triggered by these settings.
 warmup:
-  enabled: true # Explicit opt-in only after collision and ownership checks.
-  initial_joints_rad: [-0.523, -0.1571, -0.99, 4.381, -4.19, -1.815]
+  enabled: false # Explicit opt-in only after collision and ownership checks.
+  initial_joints_rad: [-1.08,-0.494,-0.627,4.29,-3.54,-2.43]
   random_range_deg: 10.0
   duration_sec: 30.0 # Allowed range 10 to 30 seconds.
   random_seed: 42
@@ -152,6 +152,18 @@ adaptive_target:
   max_tracking_age_sec: 0.15 
   min_downward_velocity_px_s: 0.0 # a_i threshold.
   time_min_to_target: 0.05 # seconds
-  time_max_to_target: 1.0 # seconds 
+  time_max_to_target: 2.0 # seconds 
   hit_arm_valid_frames: 2
   hit_arm_timeout_sec: 100.0 # wait for up to 100s
+  # Checks whether the predicted intercept point lies roughly ahead of the ball's current velocity vector. 
+  # Using linear least squares on the track's recent pixel history, 
+  # the node estimates velocity $\mathbf{v}$, projects the displacement 
+  # $\mathbf{d} = \text{target} - \text{current}$ onto $\mathbf{v}$ to get arrival time 
+  # $t = (\mathbf{d} \cdot \mathbf{v}) / \Vert{}\mathbf{v}\Vert{}^2$, 
+  # and measures the residual miss $\Vert{}\mathbf{d} - \mathbf{v}t\Vert{}$. 
+  # The target is rejected as target_not_on_forward_motion if this miss exceeds 
+  # $\max(\text{max\_arrival\_miss\_px},\; 0.15 \Vert{}\mathbf{d}\Vert{})$.
+  max_arrival_miss_px: 40 # default 12
+  max_tracks: 7 # max tracks in MOT.Caps the maximum number of simultaneous MOT track histories stored and curve-fitted per camera inside adaptive_target_node.
+  max_missing_frames: 5 #how many consecutive tracking frames a track ID can disappear before its sample history is pruned (in addition to the time-based
+  hit_target_hold_margin_sec: 0.35 # Extra grace time added on top of the predicted ball arrival time once a flight is confirmed and the controller enters ACTIVE. Each accepted prediction updates the target and sets a commit deadline at roughly $t_{\text{arrival}} + 0.35\text{ s}$ 

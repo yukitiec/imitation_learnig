@@ -8,474 +8,1430 @@
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <std_srvs/srv/trigger.hpp>
+
 #include <ur_rtde/rtde_control_interface.h>
 #include <ur_rtde/rtde_receive_interface.h>
+
 #include "ur_pkg/robot/ur_custom.h"
+
 #include <Eigen/Core>
 #include <Eigen/Geometry>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <functional>
+#include <iomanip>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace ur_pkg {
+
 namespace {
-constexpr size_t kDof=6;
-constexpr double kPi=3.14159265358979323846;
-using Joints=std::array<double,kDof>;
-using Clock=std::chrono::steady_clock;
-Joints toArray(const std::vector<double>& v,const std::string& name){
-  if(v.size()!=kDof)throw std::invalid_argument(name+" needs six entries");
-  Joints a{};std::copy(v.begin(),v.end(),a.begin());return a;
-}
-bool finite(const Joints& a){return std::all_of(a.begin(),a.end(),[](double x){return std::isfinite(x);});}
-double maxDiff(const std::vector<double>& q,const Joints& goal){
-  double e=0;for(size_t i=0;i<kDof;++i)e=std::max(e,std::abs(q[i]-goal[i]));return e;
-}
-Eigen::VectorXd pose7(const Eigen::VectorXd& p){
-  if(p.size()!=6)throw std::runtime_error("URCustom pose6 size != 6");
-  Eigen::Vector3d r=p.tail<3>();Eigen::Quaterniond quat=Eigen::Quaterniond::Identity();
-  if(r.norm()>1e-12)quat=Eigen::Quaterniond(Eigen::AngleAxisd(r.norm(),r.normalized()));
-  quat.normalize();Eigen::VectorXd out(7);
-  out<<p(0),p(1),p(2),quat.w(),quat.x(),quat.y(),quat.z();return out;
-}
+
+constexpr size_t kNumJoints = 6;
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kForceFilterCutoffHz = 20.0;
+constexpr double kMinMoveCheckElapsedSec = 0.2;
+
+// UR RTDE robot and safety mode codes (per Universal Robots RTDE specification).
+constexpr int32_t kRobotModeRunning = 7;
+constexpr int32_t kSafetyModeNormal = 1;
+constexpr int32_t kSafetyModeReduced = 2;
+
+using JointArray = std::array<double, kNumJoints>;
+using SteadyClock = std::chrono::steady_clock;
+
+JointArray vectorToJointArray(const std::vector<double>& values, const std::string& param_name) {
+  if (values.size() != kNumJoints) {
+    throw std::invalid_argument(param_name + " must have exactly 6 entries");
+  }
+  JointArray result{};
+  std::copy(values.begin(), values.end(), result.begin());
+  return result;
 }
 
-// Original fourth-order Butterworth force filter, retained for /ur_ft.
+std::vector<double> jointArrayToVector(const JointArray& joints) {
+  return std::vector<double>(joints.begin(), joints.end());
+}
+
+bool areAllFinite(const JointArray& values) {
+  return std::all_of(values.begin(), values.end(), [](double v) { return std::isfinite(v); });
+}
+
+double maxJointDifference(const std::vector<double>& current, const JointArray& target) {
+  double max_error = 0.0;
+  for (size_t i = 0; i < kNumJoints; ++i) {
+    max_error = std::max(max_error, std::abs(current[i] - target[i]));
+  }
+  return max_error;
+}
+
+double maxAbsVelocity(const std::vector<double>& joint_velocities) {
+  double max_vel = 0.0;
+  for (size_t i = 0; i < kNumJoints; ++i) {
+    max_vel = std::max(max_vel, std::abs(joint_velocities[i]));
+  }
+  return max_vel;
+}
+
+std::string formatJoints(const std::vector<double>& joints) {
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(3) << "[";
+  for (size_t i = 0; i < std::min(joints.size(), kNumJoints); ++i) {
+    if (i > 0) {
+      oss << ", ";
+    }
+    oss << joints[i];
+  }
+  oss << "]";
+  return oss.str();
+}
+
+std::string formatJoints(const JointArray& joints) {
+  return formatJoints(jointArrayToVector(joints));
+}
+
+Eigen::VectorXd convertPose6ToPose7(const Eigen::VectorXd& pose6) {
+  if (pose6.size() != 6) {
+    throw std::runtime_error("URCustom pose6 must have size 6");
+  }
+
+  const Eigen::Vector3d rot_vec = pose6.tail<3>();
+  Eigen::Quaterniond quat = Eigen::Quaterniond::Identity();
+  const double angle = rot_vec.norm();
+  if (angle > 1e-12) {
+    quat = Eigen::Quaterniond(Eigen::AngleAxisd(angle, rot_vec / angle));
+  }
+  quat.normalize();
+
+  Eigen::VectorXd pose7(7);
+  pose7 << pose6(0), pose6(1), pose6(2), quat.w(), quat.x(), quat.y(), quat.z();
+  return pose7;
+}
+
+const char* robotModeToString(int32_t mode) {
+  switch (mode) {
+    case -1: return "NO_CONTROLLER";
+    case 0:  return "DISCONNECTED";
+    case 1:  return "CONFIRM_SAFETY";
+    case 2:  return "BOOTING";
+    case 3:  return "POWER_OFF";
+    case 4:  return "POWER_ON";
+    case 5:  return "IDLE";
+    case 6:  return "BACKDRIVE";
+    case 7:  return "RUNNING";
+    case 8:  return "UPDATING_FIRMWARE";
+    default: return "UNKNOWN";
+  }
+}
+
+const char* safetyModeToString(int32_t mode) {
+  switch (mode) {
+    case 1:  return "NORMAL";
+    case 2:  return "REDUCED";
+    case 3:  return "PROTECTIVE_STOP";
+    case 4:  return "RECOVERY";
+    case 5:  return "SAFEGUARD_STOP";
+    case 6:  return "SYSTEM_EMERGENCY_STOP";
+    case 7:  return "ROBOT_EMERGENCY_STOP";
+    case 8:  return "VIOLATION";
+    case 9:  return "FAULT";
+    case 10: return "VALIDATE_JOINT_ID";
+    case 11: return "UNDEFINED_SAFETY_MODE";
+    case 12: return "AUTOMATIC_MODE_SAFEGUARD_STOP";
+    case 13: return "SYSTEM_THREE_POSITION_ENABLING_STOP";
+    default: return "UNKNOWN";
+  }
+}
+
+}  // namespace
+
+// Fourth-order Butterworth low-pass filter (cascaded biquads) used for /ur_ft.
 class ButterworthLowPass {
 public:
-  ButterworthLowPass(double cutoff,double rate){
-    if(!(std::isfinite(cutoff)&&std::isfinite(rate)&&cutoff>0&&rate>0&&cutoff<rate/2))
-      throw std::invalid_argument("Invalid Butterworth filter frequency");
-    double k=std::tan(kPi*cutoff/rate);
-    constexpr double qs[2]={0.54119610,1.30656296};
-    for(size_t i=0;i<2;++i){double d=1+k/qs[i]+k*k;auto& s=sections_[i];
-      s.b0=k*k/d;s.b1=2*s.b0;s.b2=s.b0;s.a1=2*(k*k-1)/d;s.a2=(1-k/qs[i]+k*k)/d;}
+  ButterworthLowPass() = default;
+
+  ButterworthLowPass(double cutoff_hz, double sample_rate_hz) {
+    configure(cutoff_hz, sample_rate_hz);
   }
-  double process(double x){for(auto& s:sections_){double y=s.b0*x+s.z1;s.z1=s.b1*x-s.a1*y+s.z2;
-      s.z2=s.b2*x-s.a2*y;x=y;}return x;}
+
+  void configure(double cutoff_hz, double sample_rate_hz) {
+    const bool valid = std::isfinite(cutoff_hz) && std::isfinite(sample_rate_hz) &&
+                       cutoff_hz > 0.0 && sample_rate_hz > 0.0 &&
+                       cutoff_hz < sample_rate_hz * 0.5;
+    if (!valid) {
+      throw std::invalid_argument("Invalid Butterworth filter cutoff or sample rate");
+    }
+
+    const double k = std::tan(kPi * cutoff_hz / sample_rate_hz);
+    constexpr double kQualityFactors[2] = {0.54119610, 1.30656296};
+
+    for (size_t i = 0; i < sections_.size(); ++i) {
+      const double denom = 1.0 + k / kQualityFactors[i] + k * k;
+      auto& s = sections_[i];
+      s.b0 = (k * k) / denom;
+      s.b1 = 2.0 * s.b0;
+      s.b2 = s.b0;
+      s.a1 = 2.0 * (k * k - 1.0) / denom;
+      s.a2 = (1.0 - k / kQualityFactors[i] + k * k) / denom;
+      s.z1 = 0.0;
+      s.z2 = 0.0;
+    }
+  }
+
+  double process(double input) {
+    double value = input;
+    for (auto& s : sections_) {
+      const double output = s.b0 * value + s.z1;
+      s.z1 = s.b1 * value - s.a1 * output + s.z2;
+      s.z2 = s.b2 * value - s.a2 * output;
+      value = output;
+    }
+    return value;
+  }
+
 private:
-  struct Section{double b0{},b1{},b2{},a1{},a2{},z1{},z2{};};
-  std::array<Section,2> sections_{};
+  struct BiquadSection {
+    double b0{1.0};
+    double b1{0.0};
+    double b2{0.0};
+    double a1{0.0};
+    double a2{0.0};
+    double z1{0.0};
+    double z2{0.0};
+  };
+
+  std::array<BiquadSection, 2> sections_{};
 };
 
-class URDriverNode final:public rclcpp::Node {
+class URDriverNode final : public rclcpp::Node {
 public:
-  URDriverNode():Node("ur_driver_node"),filters_{
-    ButterworthLowPass(20,500),ButterworthLowPass(20,500),ButterworthLowPass(20,500),
-    ButterworthLowPass(20,500),ButterworthLowPass(20,500),ButterworthLowPass(20,500)}{
-    parameters();validate();interfaces();connect();
-    // Startup is always disabled. Never start speedJ merely because RTDE connected.
-    if(start_enabled_)RCLCPP_WARN(get_logger(),"start_enabled ignored: explicit enable required");
-    // A true startup flag requests exactly one exclusive moveJ, NOT IBVS warm-up.
-    if(move_to_initial_on_start_){
-      startup_pending_=true;
-      RCLCPP_WARN(get_logger(),"Startup moveJ requested to init_joints; speedJ remains disabled");
+  URDriverNode() : Node("ur_driver_node") {
+    declareParameters();
+    validateParameters();
+    configureFilters();
+    connectRtde();
+    setupRosInterfaces();
+
+    // Velocity control (speedJ) always starts disabled regardless of start_enabled.
+    if (config_.start_enabled) {
+      RCLCPP_WARN(get_logger(), "Parameter 'start_enabled' is ignored: explicit enable is required.");
     }
-    timer_=create_wall_timer(std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::duration<double>(1.0/rtde_frequency_hz_)),std::bind(&URDriverNode::tick,this));
-    status(startup_pending_?"INITIAL_MOVE_REQUESTED_DISABLED":"INITIALIZED_DISABLED");
-    publishEnabled();publishMode();
-    RCLCPP_WARN(get_logger(),"RTDE connected to %s; motion mode DISABLED",robot_ip_.c_str());
+
+    if (config_.move_to_initial_on_start) {
+      startup_move_pending_ = true;
+      RCLCPP_INFO(
+          get_logger(),
+          "Startup moveJ requested to init_joints=%s (speed=%.2f rad/s, acc=%.2f rad/s^2); "
+          "speedJ remains disabled.",
+          formatJoints(config_.init_joints).c_str(),
+          config_.initial_move_speed,
+          config_.initial_move_acceleration);
+    }
+
+    publishStatus(startup_move_pending_ ? "INITIAL_MOVE_REQUESTED_DISABLED" : "INITIALIZED_DISABLED");
+    publishEnabledState();
+    publishMotionMode();
+
+    const int32_t robot_mode = receive_->getRobotMode();
+    const int32_t safety_mode = receive_->getSafetyMode();
+    const bool script_running = control_->isProgramRunning();
+    RCLCPP_INFO(
+        get_logger(),
+        "RTDE connected to %s at %.1f Hz | motion_mode=DISABLED | robot_mode=%d (%s) | "
+        "safety_mode=%d (%s) | control_script_running=%s",
+        config_.robot_ip.c_str(),
+        config_.rtde_frequency_hz,
+        robot_mode,
+        robotModeToString(robot_mode),
+        safety_mode,
+        safetyModeToString(safety_mode),
+        script_running ? "true" : "false");
+
+    const auto period = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::duration<double>(1.0 / config_.rtde_frequency_hz));
+    control_timer_ = create_wall_timer(period, std::bind(&URDriverNode::controlLoopTick, this));
   }
+
   ~URDriverNode() override {
-    // Only one executor callback issues RTDE motion calls during operation.
-    try{
-      if(control_&&control_->isConnected()){
-        if(mode_==Mode::Velocity)control_->speedStop(speedj_acceleration_);
-        if((mode_==Mode::Warmup||mode_==Mode::WarmupStopping)&&warmup_move_started_)
-          control_->stopJ(warmup_acceleration_);
-        if((mode_==Mode::Initializing||mode_==Mode::InitialStopping)&&initial_move_started_)
-          control_->stopJ(initial_acceleration_);
-        control_->stopScript();control_->disconnect();
+    try {
+      if (control_ && control_->isConnected()) {
+        if (mode_ == MotionMode::Velocity && velocity_stream_active_) {
+          control_->speedStop(config_.speedj_acceleration);
+        } else if ((mode_ == MotionMode::Warmup || mode_ == MotionMode::WarmupStopping) &&
+                   warmup_move_active_) {
+          control_->stopJ(config_.warmup_movej_acceleration);
+        } else if ((mode_ == MotionMode::Initializing || mode_ == MotionMode::InitialStopping) &&
+                   initial_move_active_) {
+          control_->stopJ(config_.initial_move_acceleration);
+        }
+        control_->stopScript();
+        control_->disconnect();
       }
-      if(receive_)receive_->disconnect();
-    }catch(const std::exception& e){RCLCPP_ERROR(get_logger(),"Shutdown: %s",e.what());}
+      if (receive_) {
+        receive_->disconnect();
+      }
+    } catch (const std::exception& e) {
+      RCLCPP_ERROR(get_logger(), "Exception during shutdown: %s", e.what());
+    }
   }
+
 private:
-  enum class Mode{Disabled,Velocity,Initializing,InitialStopping,Warmup,WarmupStopping};
-  enum class Phase{ToInitial,Explore,Return};
-  void parameters(){
-    robot_ip_=declare_parameter<std::string>("robot_ip","192.168.58.1");
-    rtde_frequency_hz_=declare_parameter<double>("rtde_frequency_hz",500.0);
-    command_timeout_sec_=declare_parameter<double>("command_timeout_sec",0.25);
-    speedj_acceleration_=declare_parameter<double>("speedj_acceleration",0.50);
-    maximum_joint_velocity_=toArray(declare_parameter<std::vector<double>>(
-      "maximum_joint_velocity",{0.10,0.10,0.10,0.15,0.15,0.15}),"maximum_joint_velocity");
-    synchronize_with_filter_=declare_parameter<bool>("synchronize_with_filter",true);
-    require_fresh_command_before_enable_=declare_parameter<bool>("require_fresh_command_before_enable",true);
-    filter_arm_timeout_sec_=declare_parameter<double>("filter_arm_timeout_sec",0.50);
-    enable_singularity_protection_=declare_parameter<bool>("enable_singularity_protection",false);
-    singularity_slow_threshold_=declare_parameter<double>("singularity_slow_threshold",0.020);
-    singularity_stop_threshold_=declare_parameter<double>("singularity_stop_threshold",0.018);
-    start_enabled_=declare_parameter<bool>("start_enabled",false);
-    move_to_initial_on_start_=declare_parameter<bool>("move_to_initial_on_start",false);
-    // Preserve legacy parameter names for existing YAML files.
-    initial_speed_=declare_parameter<double>("initial_move_speed",0.20);
-    initial_acceleration_=declare_parameter<double>("initial_move_acceleration",0.30);
-    initial_tolerance_=declare_parameter<double>("initial_move_tolerance",0.01);
-    initial_joints_=toArray(declare_parameter<std::vector<double>>(
-      "init_joints",{3.15,0.0,0.0,-1.571,-4.722,1.573}),"init_joints");
-    initial_timeout_=declare_parameter<double>("initial_move_timeout_sec",120.0);
-    warmup_allowed_=declare_parameter<bool>("warmup_allowed",false);
-    warmup_initial_=toArray(declare_parameter<std::vector<double>>(
-      "warmup_initial_joints",{-1.571,-0.69,-1.396,4.48,-3.49,-2.1}),"warmup_initial_joints");
-    warmup_range_deg_=declare_parameter<double>("warmup_range_deg",10.0);
-    warmup_duration_sec_=declare_parameter<double>("warmup_duration_sec",20.0);
-    warmup_speed_=declare_parameter<double>("warmup_movej_speed",0.10);
-    warmup_acceleration_=declare_parameter<double>("warmup_movej_acceleration",0.20);
-    warmup_tolerance_=declare_parameter<double>("warmup_tolerance_rad",0.01);
-    warmup_seed_=declare_parameter<int>("warmup_random_seed",42);
-    warmup_initial_timeout_=declare_parameter<double>("warmup_initial_timeout_sec",120.0);
-    warmup_leg_timeout_=declare_parameter<double>("warmup_random_leg_timeout_sec",30.0);
-    warmup_return_timeout_=declare_parameter<double>("warmup_return_timeout_sec",120.0);
-    settle_sec_=declare_parameter<double>("warmup_settle_sec",0.5);
-    stationary_threshold_=declare_parameter<double>("warmup_stationary_velocity_rad_s",0.02);
+  enum class MotionMode {
+    Disabled,
+    Velocity,
+    Initializing,
+    InitialStopping,
+    Warmup,
+    WarmupStopping
+  };
+
+  enum class WarmupPhase {
+    ToInitial,
+    Explore,
+    Return
+  };
+
+  struct Config {
+    std::string robot_ip{"192.168.58.1"};
+    double rtde_frequency_hz{500.0};
+
+    // Velocity streaming (speedJ) settings
+    double command_timeout_sec{0.25};
+    double speedj_acceleration{0.50};
+    JointArray maximum_joint_velocity{0.10, 0.10, 0.10, 0.15, 0.15, 0.15};
+    bool synchronize_with_filter{true};
+    bool require_fresh_command_before_enable{true};
+    double filter_arm_timeout_sec{0.50};
+    bool start_enabled{false};
+
+    // Singularity protection
+    bool enable_singularity_protection{false};
+    double singularity_slow_threshold{0.020};
+    double singularity_stop_threshold{0.018};
+
+    // Startup initial moveJ settings
+    bool move_to_initial_on_start{false};
+    JointArray init_joints{3.15, 0.0, 0.0, -1.571, -4.722, 1.573};
+    double initial_move_speed{0.20};
+    double initial_move_acceleration{0.30};
+    double initial_move_tolerance{0.01};
+    double initial_move_timeout_sec{120.0};
+
+    // IBVS warm-up settings
+    bool warmup_allowed{false};
+    JointArray warmup_initial_joints{-1.571, -0.69, -1.396, 4.48, -3.49, -2.1};
+    double warmup_range_deg{10.0};
+    double warmup_duration_sec{20.0};
+    double warmup_movej_speed{0.10};
+    double warmup_movej_acceleration{0.20};
+    double warmup_tolerance_rad{0.01};
+    int warmup_random_seed{42};
+    double warmup_initial_timeout_sec{120.0};
+    double warmup_random_leg_timeout_sec{30.0};
+    double warmup_return_timeout_sec{120.0};
+
+    // Motion settle / stationary thresholds
+    double settle_sec{0.5};
+    double stationary_velocity_rad_s{0.02};
+  };
+
+  // ---------------------------------------------------------------------------
+  // Setup & Initialization
+  // ---------------------------------------------------------------------------
+
+  void declareParameters() {
+    config_.robot_ip = declare_parameter<std::string>("robot_ip", config_.robot_ip);
+    config_.rtde_frequency_hz = declare_parameter<double>("rtde_frequency_hz", config_.rtde_frequency_hz);
+
+    config_.command_timeout_sec = declare_parameter<double>("command_timeout_sec", config_.command_timeout_sec);
+    config_.speedj_acceleration = declare_parameter<double>("speedj_acceleration", config_.speedj_acceleration);
+    config_.maximum_joint_velocity = vectorToJointArray(
+        declare_parameter<std::vector<double>>(
+            "maximum_joint_velocity", {0.10, 0.10, 0.10, 0.15, 0.15, 0.15}),
+        "maximum_joint_velocity");
+
+    config_.synchronize_with_filter =
+        declare_parameter<bool>("synchronize_with_filter", config_.synchronize_with_filter);
+    config_.require_fresh_command_before_enable =
+        declare_parameter<bool>("require_fresh_command_before_enable", config_.require_fresh_command_before_enable);
+    config_.filter_arm_timeout_sec =
+        declare_parameter<double>("filter_arm_timeout_sec", config_.filter_arm_timeout_sec);
+    config_.start_enabled = declare_parameter<bool>("start_enabled", config_.start_enabled);
+
+    config_.enable_singularity_protection =
+        declare_parameter<bool>("enable_singularity_protection", config_.enable_singularity_protection);
+    config_.singularity_slow_threshold =
+        declare_parameter<double>("singularity_slow_threshold", config_.singularity_slow_threshold);
+    config_.singularity_stop_threshold =
+        declare_parameter<double>("singularity_stop_threshold", config_.singularity_stop_threshold);
+
+    config_.move_to_initial_on_start =
+        declare_parameter<bool>("move_to_initial_on_start", config_.move_to_initial_on_start);
+    config_.initial_move_speed =
+        declare_parameter<double>("initial_move_speed", config_.initial_move_speed);
+    config_.initial_move_acceleration =
+        declare_parameter<double>("initial_move_acceleration", config_.initial_move_acceleration);
+    config_.initial_move_tolerance =
+        declare_parameter<double>("initial_move_tolerance", config_.initial_move_tolerance);
+    config_.init_joints = vectorToJointArray(
+        declare_parameter<std::vector<double>>(
+            "init_joints", {3.15, 0.0, 0.0, -1.571, -4.722, 1.573}),
+        "init_joints");
+    config_.initial_move_timeout_sec =
+        declare_parameter<double>("initial_move_timeout_sec", config_.initial_move_timeout_sec);
+
+    config_.warmup_allowed = declare_parameter<bool>("warmup_allowed", config_.warmup_allowed);
+    config_.warmup_initial_joints = vectorToJointArray(
+        declare_parameter<std::vector<double>>(
+            "warmup_initial_joints", {-1.571, -0.69, -1.396, 4.48, -3.49, -2.1}),
+        "warmup_initial_joints");
+    config_.warmup_range_deg = declare_parameter<double>("warmup_range_deg", config_.warmup_range_deg);
+    config_.warmup_duration_sec = declare_parameter<double>("warmup_duration_sec", config_.warmup_duration_sec);
+    config_.warmup_movej_speed = declare_parameter<double>("warmup_movej_speed", config_.warmup_movej_speed);
+    config_.warmup_movej_acceleration =
+        declare_parameter<double>("warmup_movej_acceleration", config_.warmup_movej_acceleration);
+    config_.warmup_tolerance_rad = declare_parameter<double>("warmup_tolerance_rad", config_.warmup_tolerance_rad);
+    config_.warmup_random_seed = declare_parameter<int>("warmup_random_seed", config_.warmup_random_seed);
+    config_.warmup_initial_timeout_sec =
+        declare_parameter<double>("warmup_initial_timeout_sec", config_.warmup_initial_timeout_sec);
+    config_.warmup_random_leg_timeout_sec =
+        declare_parameter<double>("warmup_random_leg_timeout_sec", config_.warmup_random_leg_timeout_sec);
+    config_.warmup_return_timeout_sec =
+        declare_parameter<double>("warmup_return_timeout_sec", config_.warmup_return_timeout_sec);
+
+    config_.settle_sec = declare_parameter<double>("warmup_settle_sec", config_.settle_sec);
+    config_.stationary_velocity_rad_s =
+        declare_parameter<double>("warmup_stationary_velocity_rad_s", config_.stationary_velocity_rad_s);
   }
-  void validate(){
-    auto pos=[](double x,const char* n){if(!std::isfinite(x)||x<=0)throw std::invalid_argument(n);};
-    for(auto v:std::vector<std::pair<double,const char*>>{{rtde_frequency_hz_,"rtde_frequency_hz"},
-      {command_timeout_sec_,"command_timeout_sec"},{speedj_acceleration_,"speedj_acceleration"},
-      {filter_arm_timeout_sec_,"filter_arm_timeout_sec"},{initial_speed_,"initial_move_speed"},
-      {initial_acceleration_,"initial_move_acceleration"},{initial_tolerance_,"initial_move_tolerance"},
-      {initial_timeout_,"initial_move_timeout_sec"},{warmup_speed_,"warmup_movej_speed"},
-      {warmup_acceleration_,"warmup_movej_acceleration"},{warmup_tolerance_,"warmup_tolerance_rad"},
-      {warmup_duration_sec_,"warmup_duration_sec"},{warmup_initial_timeout_,"warmup_initial_timeout_sec"},
-      {warmup_leg_timeout_,"warmup_random_leg_timeout_sec"},{warmup_return_timeout_,"warmup_return_timeout_sec"},
-      {settle_sec_,"warmup_settle_sec"},{stationary_threshold_,"warmup_stationary_velocity_rad_s"}})
-      pos(v.first,v.second);
-    if(!finite(initial_joints_)||!finite(warmup_initial_)||!finite(maximum_joint_velocity_)||
-       std::any_of(maximum_joint_velocity_.begin(),maximum_joint_velocity_.end(),[](double v){return v<=0;}))
-      throw std::invalid_argument("Nonfinite joints or invalid velocity limits");
-    if(!std::isfinite(warmup_range_deg_)||warmup_range_deg_<=0||warmup_range_deg_>30||
-       warmup_duration_sec_<10||warmup_duration_sec_>90)
-      throw std::invalid_argument("warmup_range_deg must be (0,30], duration [10,90]");
-    if(enable_singularity_protection_&&!(singularity_slow_threshold_>singularity_stop_threshold_&&
-       singularity_stop_threshold_>=0))throw std::invalid_argument("Singularity thresholds inconsistent");
-  }
-  void interfaces(){
-    qpub_=create_publisher<sensor_msgs::msg::JointState>("/q_robot",rclcpp::SensorDataQoS());
-    posepub_=create_publisher<geometry_msgs::msg::PoseStamped>("/robot_ee_pose",10);
-    twistpub_=create_publisher<geometry_msgs::msg::TwistStamped>("/robot_ee_twist",10);
-    ftpub_=create_publisher<std_msgs::msg::Float64MultiArray>("/ur_ft",rclcpp::SensorDataQoS());
-    manipub_=create_publisher<std_msgs::msg::Float64>("/ur_manipulability",10);
-    enabledpub_=create_publisher<std_msgs::msg::Bool>("/ur_driver/enabled",10);
-    statuspub_=create_publisher<std_msgs::msg::String>("/ur_driver/status",10);
-    modepub_=create_publisher<std_msgs::msg::String>("/ur_driver/motion_mode",10);
-    qsub_=create_subscription<std_msgs::msg::Float64MultiArray>("/robot_qdot_cmd",10,
-      [this](const std_msgs::msg::Float64MultiArray::SharedPtr m){
-        // Ignore competing commands while moveJ owns the robot. Do not arm from old zeros.
-        if(mode_!=Mode::Velocity&&mode_!=Mode::Disabled)return;
-        if(startup_pending_||warmup_requested_)return;
-        if(m->data.size()!=kDof){fault("Invalid qdot length");return;}
-        Joints c{};for(size_t i=0;i<kDof;++i){if(!std::isfinite(m->data[i])){
-          fault("Nonfinite qdot");return;}
-          c[i]=std::clamp(m->data[i],-maximum_joint_velocity_[i],maximum_joint_velocity_[i]);}
-        command_=c;have_command_=true;command_time_=Clock::now();
-      });
-    enablesub_=create_subscription<std_msgs::msg::Bool>("/ur_driver/enable",10,
-      [this](const std_msgs::msg::Bool::SharedPtr m){setEnabled(m->data);});
-    filtersub_=create_subscription<std_msgs::msg::Bool>("/learning_controller/armed",10,
-      [this](const std_msgs::msg::Bool::SharedPtr m){if(!synchronize_with_filter_)return;
-        filter_armed_=m->data;filter_time_=Clock::now();
-        if(!filter_armed_)requestDisable("FILTER_DISARMED");});
-    stopsub_=create_subscription<std_msgs::msg::Bool>("/ur_driver/software_stop",10,
-      [this](const std_msgs::msg::Bool::SharedPtr m){if(m->data)fault("External software stop");});
-    enable_srv_=create_service<std_srvs::srv::SetBool>("/ur_driver/set_enabled",
-      [this](const std::shared_ptr<std_srvs::srv::SetBool::Request> req,
-             std::shared_ptr<std_srvs::srv::SetBool::Response> res){
-        res->success=setEnabled(req->data);res->message=res->success?
-          (req->data?"Driver enabled":"Driver disable requested"):
-          "Enable rejected; see /ur_driver/status";});
-    warmup_srv_=create_service<std_srvs::srv::Trigger>("/ur_driver/start_ibvs_warmup",
-      [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
-             std::shared_ptr<std_srvs::srv::Trigger::Response> res){
-        if(!warmup_allowed_||startup_pending_||warmup_requested_||mode_!=Mode::Disabled||
-           software_stop_||enabled_||!control_->isConnected()||!receive_->isConnected()||!stationary_){
-          res->success=false;res->message="Warm-up rejected: disabled mode, stationary state, connection or stop gate";return;}
-        // The timer alone owns RTDEControlInterface; this callback only requests a transition.
-        have_command_=false;filter_armed_=false;warmup_rng_.seed(static_cast<unsigned>(warmup_seed_));
-        phase_=Phase::ToInitial;warmup_requested_=true;abort_requested_=false;
-        res->success=true;res->message="Warm-up requested; timer will start moveJ";
-        status("IBVS_WARMUP_REQUESTED");});
-    abort_srv_=create_service<std_srvs::srv::Trigger>("/ur_driver/abort_ibvs_warmup",
-      [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
-             std::shared_ptr<std_srvs::srv::Trigger::Response> res){
-        res->success=warmup_requested_||mode_==Mode::Warmup||mode_==Mode::WarmupStopping;
-        if(res->success)abort_requested_=true;
-        res->message=res->success?"Abort requested":"No warm-up active";});
-    reset_srv_=create_service<std_srvs::srv::Trigger>("/ur_driver/reset_software_stop",
-      [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
-             std::shared_ptr<std_srvs::srv::Trigger::Response> res){
-        if(mode_!=Mode::Disabled||!stationary_||warmup_requested_||startup_pending_){
-          res->success=false;res->message="Must be disabled and stationary";return;}
-        software_stop_=false;have_command_=false;enabled_=false;
-        res->success=true;res->message="Software stop reset; driver remains disabled";
-        status("SOFTWARE_STOP_RESET_DISABLED");});
-  }
-  void connect(){
-    control_=std::make_unique<ur_rtde::RTDEControlInterface>(robot_ip_,rtde_frequency_hz_);
-    receive_=std::make_unique<ur_rtde::RTDEReceiveInterface>(robot_ip_,rtde_frequency_hz_);
-    if(!control_->isConnected()||!receive_->isConnected())throw std::runtime_error("RTDE not connected");
-  }
-  bool fresh()const{return have_command_&&std::chrono::duration<double>(Clock::now()-command_time_).count()<=command_timeout_sec_;}
-  bool filterFresh()const{return !synchronize_with_filter_||(filter_armed_&&
-    std::chrono::duration<double>(Clock::now()-filter_time_).count()<=filter_arm_timeout_sec_);}
-  bool setEnabled(bool value){
-    if(!value){requestDisable("SERVICE_DISABLED");return true;}
-    if(mode_!=Mode::Disabled||startup_pending_||warmup_requested_||software_stop_||!stationary_||
-       !filterFresh()||(require_fresh_command_before_enable_&&!fresh())){
-      status("ENABLE_REJECTED");return false;}
-    enabled_=true;mode_=Mode::Velocity;last_speed_active_=false;status("SERVICE_ENABLED");return true;
-  }
-  void requestDisable(const std::string& reason){
-    enabled_=false;have_command_=false;
-    if(mode_==Mode::Initializing||mode_==Mode::InitialStopping){initial_abort_=true;status(reason);return;}
-    if(mode_==Mode::Warmup||mode_==Mode::WarmupStopping){abort_requested_=true;status(reason);return;}
-    if(mode_==Mode::Velocity)stop_velocity_requested_=true;
-    status(reason);
-  }
-  void fault(const std::string& why){
-    if(!software_stop_)RCLCPP_ERROR(get_logger(),"SOFTWARE STOP: %s",why.c_str());
-    software_stop_=true;enabled_=false;have_command_=false;warmup_requested_=false;startup_pending_=false;
-    if(mode_==Mode::Velocity)stop_velocity_requested_=true;
-    if(mode_==Mode::Initializing||mode_==Mode::InitialStopping)initial_abort_=true;
-    if(mode_==Mode::Warmup||mode_==Mode::WarmupStopping)abort_requested_=true;
-    status("SOFTWARE_STOP_LATCHED: "+why);
-  }
-  void stopVelocity(){
-    // Stop speed mode exactly once, never by streaming zeros while disabled.
-    if(last_speed_active_){control_->speedStop(speedj_acceleration_);last_speed_active_=false;}
-    mode_=Mode::Disabled;enabled_=false;stop_velocity_requested_=false;
-    status("VELOCITY_STOPPED_DISABLED");
-  }
-  void stopInitial(bool aborted){
-    // stopJ only when an asynchronous moveJ was actually issued.
-    if(initial_move_started_)control_->stopJ(initial_acceleration_);
-    initial_move_started_=false;startup_pending_=false;
-    mode_=Mode::InitialStopping;initial_stopping_aborted_=aborted;
-    settle_begin_=Clock::now();status("INITIAL_MOVE_STOPPING");
-  }
-  void initialize(const std::vector<double>& q,const std::vector<double>& qd){
-    const auto t=Clock::now();
-    if(initial_abort_||software_stop_){stopInitial(true);return;}
-    if(!initial_move_started_){
-      if(!stationary_){fault("Robot moving before initial move");return;}
-      if(maxDiff(q,initial_joints_)<initial_tolerance_){
-        stopInitial(false);return;}
-      // moveJ owns RTDE motion exclusively; no speedJ until fully settled.
-      if(!control_->moveJ(std::vector<double>(initial_joints_.begin(),initial_joints_.end()),
-                          initial_speed_,initial_acceleration_,true))
-        throw std::runtime_error("Initial moveJ rejected");
-      initial_move_started_=true;initial_begin_=t;status("INITIAL_MOVE_RUNNING");return;
+
+  void validateParameters() const {
+    auto requirePositive = [](double value, const char* name) {
+      if (!std::isfinite(value) || value <= 0.0) {
+        throw std::invalid_argument(std::string("Parameter must be finite and positive: ") + name);
+      }
+    };
+
+    requirePositive(config_.rtde_frequency_hz, "rtde_frequency_hz");
+    requirePositive(config_.command_timeout_sec, "command_timeout_sec");
+    requirePositive(config_.speedj_acceleration, "speedj_acceleration");
+    requirePositive(config_.filter_arm_timeout_sec, "filter_arm_timeout_sec");
+    requirePositive(config_.initial_move_speed, "initial_move_speed");
+    requirePositive(config_.initial_move_acceleration, "initial_move_acceleration");
+    requirePositive(config_.initial_move_tolerance, "initial_move_tolerance");
+    requirePositive(config_.initial_move_timeout_sec, "initial_move_timeout_sec");
+    requirePositive(config_.warmup_movej_speed, "warmup_movej_speed");
+    requirePositive(config_.warmup_movej_acceleration, "warmup_movej_acceleration");
+    requirePositive(config_.warmup_tolerance_rad, "warmup_tolerance_rad");
+    requirePositive(config_.warmup_duration_sec, "warmup_duration_sec");
+    requirePositive(config_.warmup_initial_timeout_sec, "warmup_initial_timeout_sec");
+    requirePositive(config_.warmup_random_leg_timeout_sec, "warmup_random_leg_timeout_sec");
+    requirePositive(config_.warmup_return_timeout_sec, "warmup_return_timeout_sec");
+    requirePositive(config_.settle_sec, "warmup_settle_sec");
+    requirePositive(config_.stationary_velocity_rad_s, "warmup_stationary_velocity_rad_s");
+
+    const bool joints_valid =
+        areAllFinite(config_.init_joints) &&
+        areAllFinite(config_.warmup_initial_joints) &&
+        areAllFinite(config_.maximum_joint_velocity) &&
+        std::all_of(config_.maximum_joint_velocity.begin(),
+                    config_.maximum_joint_velocity.end(),
+                    [](double v) { return v > 0.0; });
+    if (!joints_valid) {
+      throw std::invalid_argument("Joint arrays must be finite and velocity limits must be positive");
     }
-    double velocity=0;for(size_t i=0;i<kDof;++i)velocity=std::max(velocity,std::abs(qd[i]));
-    if(maxDiff(q,initial_joints_)<initial_tolerance_&&velocity<stationary_threshold_){
-      stopInitial(false);return;}
-    if(std::chrono::duration<double>(t-initial_begin_).count()>initial_timeout_)
-      throw std::runtime_error("Initial moveJ timeout");
-  }
-  void stopWarmup(bool aborted){
-    // stopJ is used only when an asynchronous moveJ was actually issued.
-    if(warmup_move_started_)control_->stopJ(warmup_acceleration_);
-    warmup_move_started_=false;warmup_requested_=false;abort_requested_=false;
-    mode_=Mode::WarmupStopping;stop_warmup_aborted_=aborted;
-    settle_begin_=Clock::now();status("IBVS_WARMUP_STOPPING");
-  }
-  void startLeg(const Joints& goal){
-    warmup_goal_=goal;warmup_leg_begin_=Clock::now();
-    if(!control_->moveJ(std::vector<double>(goal.begin(),goal.end()),
-        warmup_speed_,warmup_acceleration_,true))throw std::runtime_error("moveJ rejected");
-    warmup_move_started_=true;
-  }
-  void warmup(const std::vector<double>& q,const std::vector<double>& qd){
-    const auto t=Clock::now();
-    if(abort_requested_||software_stop_){stopWarmup(true);return;}
-    if(phase_==Phase::Explore&&
-       std::chrono::duration<double>(t-warmup_begin_).count()>=warmup_duration_sec_){
-      // End the current asynchronous leg before issuing the return moveJ.
-      if(warmup_move_started_)control_->stopJ(warmup_acceleration_);
-      warmup_move_started_=false;phase_=Phase::Return;
-      settle_begin_=t;return_pending_=true;status("IBVS_WARMUP_RETURNING");return;
+
+    if (!std::isfinite(config_.warmup_range_deg) ||
+        config_.warmup_range_deg <= 0.0 ||
+        config_.warmup_range_deg > 30.0 ||
+        config_.warmup_duration_sec < 10.0 ||
+        config_.warmup_duration_sec > 90.0) {
+      throw std::invalid_argument("warmup_range_deg must be in (0, 30] and warmup_duration_sec in [10, 90]");
     }
-    if(return_pending_){
-      if(!stationary_||std::chrono::duration<double>(t-settle_begin_).count()<settle_sec_)return;
-      return_pending_=false;
+
+    if (config_.enable_singularity_protection &&
+        !(config_.singularity_slow_threshold > config_.singularity_stop_threshold &&
+          config_.singularity_stop_threshold >= 0.0)) {
+      throw std::invalid_argument("Singularity thresholds must satisfy slow > stop >= 0");
     }
-    if(!warmup_move_started_){
-      Joints goal=warmup_initial_;
-      if(phase_==Phase::Explore){std::uniform_real_distribution<double> d(
-          -warmup_range_deg_*kPi/180,warmup_range_deg_*kPi/180);
-        for(auto& x:goal)x+=d(warmup_rng_);}
-      startLeg(goal);return;
+  }
+
+  void configureFilters() {
+    for (auto& filter : force_filters_) {
+      filter.configure(kForceFilterCutoffHz, config_.rtde_frequency_hz);
     }
-    double error=maxDiff(q,warmup_goal_);
-    double velocity=0;for(double v:qd)velocity=std::max(velocity,std::abs(v));
-    double elapsed=std::chrono::duration<double>(t-warmup_leg_begin_).count();
-    RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),1000,
-      "Warm-up phase=%d elapsed=%.1f error=%.4f velocity=%.4f",
-      static_cast<int>(phase_),elapsed,error,velocity);
-    if(error<warmup_tolerance_&&velocity<stationary_threshold_&&elapsed>0.2){
-      warmup_move_started_=false;
-      if(phase_==Phase::ToInitial){phase_=Phase::Explore;warmup_begin_=t;
-        status("IBVS_WARMUP_EXPLORING");}
-      else if(phase_==Phase::Return)stopWarmup(false);
+  }
+
+  void connectRtde() {
+    control_ = std::make_unique<ur_rtde::RTDEControlInterface>(
+        config_.robot_ip, config_.rtde_frequency_hz);
+    receive_ = std::make_unique<ur_rtde::RTDEReceiveInterface>(
+        config_.robot_ip, config_.rtde_frequency_hz);
+
+    if (!control_->isConnected() || !receive_->isConnected()) {
+      throw std::runtime_error("Failed to connect RTDE interfaces to " + config_.robot_ip);
+    }
+  }
+
+  void setupRosInterfaces() {
+    // Publishers
+    joint_state_pub_ = create_publisher<sensor_msgs::msg::JointState>(
+        "/q_robot", rclcpp::SensorDataQoS());
+    ee_pose_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>("/robot_ee_pose", 10);
+    ee_twist_pub_ = create_publisher<geometry_msgs::msg::TwistStamped>("/robot_ee_twist", 10);
+    ft_pub_ = create_publisher<std_msgs::msg::Float64MultiArray>(
+        "/ur_ft", rclcpp::SensorDataQoS());
+    manipulability_pub_ = create_publisher<std_msgs::msg::Float64>("/ur_manipulability", 10);
+    enabled_pub_ = create_publisher<std_msgs::msg::Bool>("/ur_driver/enabled", 10);
+    status_pub_ = create_publisher<std_msgs::msg::String>("/ur_driver/status", 10);
+    motion_mode_pub_ = create_publisher<std_msgs::msg::String>("/ur_driver/motion_mode", 10);
+
+    // Subscriptions
+    qdot_cmd_sub_ = create_subscription<std_msgs::msg::Float64MultiArray>(
+        "/robot_qdot_cmd", 10,
+        std::bind(&URDriverNode::onVelocityCommand, this, std::placeholders::_1));
+
+    enable_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "/ur_driver/enable", 10,
+        [this](const std_msgs::msg::Bool::SharedPtr msg) {
+          handleSetEnabled(msg->data);
+        });
+
+    filter_armed_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "/learning_controller/armed", 10,
+        std::bind(&URDriverNode::onFilterArmed, this, std::placeholders::_1));
+
+    software_stop_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "/ur_driver/software_stop", 10,
+        [this](const std_msgs::msg::Bool::SharedPtr msg) {
+          if (msg->data) {
+            latchSoftwareStop("External software stop");
+          }
+        });
+
+    // Services
+    set_enabled_srv_ = create_service<std_srvs::srv::SetBool>(
+        "/ur_driver/set_enabled",
+        [this](const std::shared_ptr<std_srvs::srv::SetBool::Request> req,
+               std::shared_ptr<std_srvs::srv::SetBool::Response> res) {
+          res->success = handleSetEnabled(req->data);
+          res->message = res->success
+                             ? (req->data ? "Driver enabled" : "Driver disable requested")
+                             : "Enable rejected; see /ur_driver/status";
+        });
+
+    move_to_initial_srv_ = create_service<std_srvs::srv::Trigger>(
+        "/ur_driver/move_to_initial",
+        [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+               std::shared_ptr<std_srvs::srv::Trigger::Response> res) {
+          if (mode_ != MotionMode::Disabled || startup_move_pending_ || warmup_requested_ ||
+              software_stop_ || velocity_enabled_ || !is_stationary_ ||
+              !control_->isConnected() || !receive_->isConnected()) {
+            res->success = false;
+            res->message = "Initial move rejected: driver must be disabled, stationary, connected, and not stopped";
+            return;
+          }
+          startup_move_pending_ = true;
+          initial_abort_requested_ = false;
+          res->success = true;
+          res->message = "Move to init_joints requested";
+          publishStatus("INITIAL_MOVE_REQUESTED_DISABLED");
+        });
+
+    start_warmup_srv_ = create_service<std_srvs::srv::Trigger>(
+        "/ur_driver/start_ibvs_warmup",
+        [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+               std::shared_ptr<std_srvs::srv::Trigger::Response> res) {
+          if (!config_.warmup_allowed || startup_move_pending_ || warmup_requested_ ||
+              mode_ != MotionMode::Disabled || software_stop_ || velocity_enabled_ ||
+              !control_->isConnected() || !receive_->isConnected() || !is_stationary_) {
+            res->success = false;
+            res->message = "Warm-up rejected: requires warmup_allowed, disabled mode, stationary state, and no stop";
+            return;
+          }
+          // Only request a transition here; controlLoopTick() exclusively calls RTDEControlInterface.
+          has_velocity_command_ = false;
+          filter_armed_ = false;
+          warmup_rng_.seed(static_cast<unsigned>(config_.warmup_random_seed));
+          warmup_phase_ = WarmupPhase::ToInitial;
+          warmup_requested_ = true;
+          warmup_abort_requested_ = false;
+          res->success = true;
+          res->message = "Warm-up requested; control loop will start moveJ";
+          publishStatus("IBVS_WARMUP_REQUESTED");
+        });
+
+    abort_warmup_srv_ = create_service<std_srvs::srv::Trigger>(
+        "/ur_driver/abort_ibvs_warmup",
+        [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+               std::shared_ptr<std_srvs::srv::Trigger::Response> res) {
+          res->success = warmup_requested_ ||
+                         mode_ == MotionMode::Warmup ||
+                         mode_ == MotionMode::WarmupStopping;
+          if (res->success) {
+            warmup_abort_requested_ = true;
+          }
+          res->message = res->success ? "Warm-up abort requested" : "No warm-up active";
+        });
+
+    reset_stop_srv_ = create_service<std_srvs::srv::Trigger>(
+        "/ur_driver/reset_software_stop",
+        [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+               std::shared_ptr<std_srvs::srv::Trigger::Response> res) {
+          if (mode_ != MotionMode::Disabled || !is_stationary_ ||
+              warmup_requested_ || startup_move_pending_) {
+            res->success = false;
+            res->message = "Must be disabled and stationary to reset software stop";
+            return;
+          }
+          software_stop_ = false;
+          has_velocity_command_ = false;
+          velocity_enabled_ = false;
+          initial_abort_requested_ = false;
+          warmup_abort_requested_ = false;
+          res->success = true;
+          res->message = "Software stop reset; driver remains disabled";
+          publishStatus("SOFTWARE_STOP_RESET_DISABLED");
+          RCLCPP_INFO(get_logger(), "Software stop cleared; motion mode remains DISABLED.");
+        });
+  }
+
+  // ---------------------------------------------------------------------------
+  // ROS Callbacks & Safety Gates
+  // ---------------------------------------------------------------------------
+
+  void onVelocityCommand(const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
+    // Ignore velocity commands while moveJ (initializing or warm-up) owns the robot.
+    if (mode_ != MotionMode::Velocity && mode_ != MotionMode::Disabled) {
       return;
     }
-    double limit=phase_==Phase::ToInitial?warmup_initial_timeout_:
-      (phase_==Phase::Return?warmup_return_timeout_:warmup_leg_timeout_);
-    if(elapsed>limit)throw std::runtime_error("moveJ timeout phase="+
-      std::to_string(static_cast<int>(phase_))+" error="+std::to_string(error));
-  }
-  double manipulability(const Eigen::MatrixXd& j)const{
-    if(j.rows()!=6||j.cols()!=6||!j.allFinite())return 0;
-    double d=(j.transpose()*j).determinant();return std::isfinite(d)?std::sqrt(std::max(0.0,d)):0;
-  }
-  void publishState(const std::vector<double>& q,const std::vector<double>& qd){
-    auto stamp=now();sensor_msgs::msg::JointState msg;msg.header.stamp=stamp;msg.header.frame_id="base";
-    msg.name={"shoulder_pan_joint","shoulder_lift_joint","elbow_joint",
-      "wrist_1_joint","wrist_2_joint","wrist_3_joint"};msg.position=q;msg.velocity=qd;qpub_->publish(msg);
-    Eigen::VectorXd qe(6);for(size_t i=0;i<6;++i)qe(i)=q[i];
-    model_.cal_poseAll(qe);Eigen::VectorXd p=pose7(model_.pose6);
-    model_.cal_jacobian(qe);manip_=manipulability(model_.J);
-    geometry_msgs::msg::PoseStamped pose;pose.header=msg.header;
-    pose.pose.position.x=p(0);pose.pose.position.y=p(1);pose.pose.position.z=p(2);
-    pose.pose.orientation.w=p(3);pose.pose.orientation.x=p(4);
-    pose.pose.orientation.y=p(5);pose.pose.orientation.z=p(6);posepub_->publish(pose);
-    geometry_msgs::msg::TwistStamped twist;twist.header=msg.header;
-    if(have_pose_){double dt=(stamp-previous_time_).seconds();
-      if(dt>1e-5&&dt<0.1){Eigen::Vector3d linear=(p.head<3>()-previous_pose_.head<3>())/dt;
-        twist.twist.linear.x=linear.x();twist.twist.linear.y=linear.y();twist.twist.linear.z=linear.z();
-        Eigen::Quaterniond a(previous_pose_(3),previous_pose_(4),previous_pose_(5),previous_pose_(6));
-        Eigen::Quaterniond b(p(3),p(4),p(5),p(6));a.normalize();b.normalize();
-        Eigen::Quaterniond delta=b*a.conjugate();if(delta.w()<0)delta.coeffs()*=-1;
-        Eigen::AngleAxisd axis(delta);Eigen::Vector3d w=axis.axis()*axis.angle()/dt;
-        twist.twist.angular.x=w.x();twist.twist.angular.y=w.y();twist.twist.angular.z=w.z();}}
-    previous_pose_=p;previous_time_=stamp;have_pose_=true;twistpub_->publish(twist);
-    std_msgs::msg::Float64 mm;mm.data=manip_;manipub_->publish(mm);
-    auto force=receive_->getActualTCPForce();if(force.size()>=6){
-      std_msgs::msg::Float64MultiArray f;for(size_t i=0;i<6;++i)
-        f.data.push_back(filters_[i].process(force[i]));ftpub_->publish(f);}
-  }
-  void tick(){
-    try{
-      if(!control_->isConnected()||!receive_->isConnected())throw std::runtime_error("RTDE disconnected");
-      auto q=receive_->getActualQ(),qd=receive_->getActualQd();
-      if(q.size()<6||qd.size()<6)throw std::runtime_error("Invalid joint state size");
-      stationary_=std::all_of(qd.begin(),qd.begin()+6,[this](double v){
-        return std::isfinite(v)&&std::abs(v)<stationary_threshold_;});
-      publishState(q,qd);
-      if(mode_==Mode::Velocity){
-        if(stop_velocity_requested_||software_stop_||!enabled_||!filterFresh()||!fresh()){
-          if(enabled_&&!fresh())fault("Velocity command watchdog timeout");
-          stopVelocity();
-        }else{
-          double scale=1.0;
-          if(enable_singularity_protection_){
-            if(!std::isfinite(manip_)||manip_<=singularity_stop_threshold_){
-              fault("Singularity threshold");stopVelocity();publishEnabled();publishMode();return;}
-            if(manip_<singularity_slow_threshold_)scale=std::clamp(
-              (manip_-singularity_stop_threshold_)/
-              (singularity_slow_threshold_-singularity_stop_threshold_),0.0,1.0);}
-          Joints cmd=command_;for(auto& v:cmd)v*=scale;
-          if(!control_->speedJ(std::vector<double>(cmd.begin(),cmd.end()),
-             speedj_acceleration_,1.0/rtde_frequency_hz_))throw std::runtime_error("speedJ rejected");
-          last_speed_active_=true;
-        }
-      }else if(mode_==Mode::Disabled){
-        // DISABLED sends no speedJ, including no continuous zero-speed commands.
-        if(startup_pending_){
-          if(software_stop_){startup_pending_=false;}
-          else if(!stationary_){fault("Robot moving before startup positioning");}
-          else{mode_=Mode::Initializing;initial_move_started_=false;
-            have_command_=false;filter_armed_=false;status("INITIAL_MOVE_TO_CONFIG");}
-        }else if(warmup_requested_){
-          if(abort_requested_){warmup_requested_=false;abort_requested_=false;status("IBVS_WARMUP_ABORTED_DISABLED");}
-          else if(!stationary_){fault("Robot moving before warm-up");}
-          else{mode_=Mode::Warmup;phase_=Phase::ToInitial;warmup_move_started_=false;
-            return_pending_=false;status("IBVS_WARMUP_TO_INITIAL");}
-        }
-      }else if(mode_==Mode::Initializing){initialize(q,qd);}
-      else if(mode_==Mode::InitialStopping){
-        if(stationary_&&std::chrono::duration<double>(Clock::now()-settle_begin_).count()>=settle_sec_){
-          mode_=Mode::Disabled;have_command_=false;filter_armed_=false;
-          status(initial_stopping_aborted_?"INITIAL_MOVE_ABORTED_DISABLED":"INITIAL_MOVE_COMPLETE_DISABLED");}
-      }else if(mode_==Mode::Warmup){warmup(q,qd);}
-      else if(mode_==Mode::WarmupStopping){
-        if(stationary_&&std::chrono::duration<double>(Clock::now()-settle_begin_).count()>=settle_sec_){
-          mode_=Mode::Disabled;warmup_requested_=false;have_command_=false;
-          status(stop_warmup_aborted_?"IBVS_WARMUP_ABORTED_DISABLED":"IBVS_WARMUP_COMPLETE_DISABLED");}
-      }
-    }catch(const std::exception& e){
-      auto old=mode_;fault(std::string("RTDE cycle: ")+e.what());
-      try{
-        if(old==Mode::Initializing||old==Mode::InitialStopping)stopInitial(true);
-        else if(old==Mode::Warmup||old==Mode::WarmupStopping)stopWarmup(true);
-        else if(old==Mode::Velocity)stopVelocity();
-      }catch(const std::exception& stop_e){RCLCPP_ERROR(get_logger(),"Stop failed: %s",stop_e.what());}
+    if (startup_move_pending_ || warmup_requested_) {
+      return;
     }
-    publishEnabled();publishMode();
-  }
-  void status(const std::string& text){std_msgs::msg::String m;m.data=text;statuspub_->publish(m);}
-  void publishEnabled(){std_msgs::msg::Bool m;m.data=enabled_&&!software_stop_&&mode_==Mode::Velocity;
-    enabledpub_->publish(m);}
-  void publishMode(){std_msgs::msg::String m;
-    m.data=mode_==Mode::Disabled?"DISABLED":mode_==Mode::Velocity?"VELOCITY":
-      mode_==Mode::Initializing?"INITIALIZING":mode_==Mode::InitialStopping?"INITIAL_STOPPING":
-      mode_==Mode::Warmup?"WARMUP":"WARMUP_STOPPING";modepub_->publish(m);}
+    if (msg->data.size() != kNumJoints) {
+      latchSoftwareStop("Invalid /robot_qdot_cmd length");
+      return;
+    }
 
-  std::string robot_ip_;
-  double rtde_frequency_hz_{500},command_timeout_sec_{0.25},speedj_acceleration_{0.5};
-  Joints maximum_joint_velocity_{};
-  bool synchronize_with_filter_{true},require_fresh_command_before_enable_{true};
-  double filter_arm_timeout_sec_{0.5};bool enable_singularity_protection_{false};
-  double singularity_slow_threshold_{0.02},singularity_stop_threshold_{0.018};
-  bool start_enabled_{false},move_to_initial_on_start_{false};
-  Joints initial_joints_{};
-  double initial_speed_{0.2},initial_acceleration_{0.3},initial_tolerance_{0.01},initial_timeout_{120};
-  bool startup_pending_{false},initial_move_started_{false},initial_abort_{false},initial_stopping_aborted_{false};
-  Clock::time_point initial_begin_{};
-  bool warmup_allowed_{false};Joints warmup_initial_{},warmup_goal_{};
-  double warmup_range_deg_{10},warmup_duration_sec_{20},warmup_speed_{0.1},
-    warmup_acceleration_{0.2},warmup_tolerance_{0.01};int warmup_seed_{42};
-  double warmup_initial_timeout_{120},warmup_leg_timeout_{30},warmup_return_timeout_{120},
-    settle_sec_{0.5},stationary_threshold_{0.02};
-  Mode mode_{Mode::Disabled};Phase phase_{Phase::ToInitial};
-  bool enabled_{false},software_stop_{false},filter_armed_{false},have_command_{false};
-  bool last_speed_active_{false},stop_velocity_requested_{false},stationary_{false};
-  bool warmup_requested_{false},abort_requested_{false},warmup_move_started_{false};
-  bool return_pending_{false},stop_warmup_aborted_{false};
-  Joints command_{};double manip_{0};std::mt19937 warmup_rng_{};
-  Clock::time_point command_time_{},filter_time_{},warmup_begin_{},warmup_leg_begin_{},settle_begin_{};
+    JointArray clamped{};
+    for (size_t i = 0; i < kNumJoints; ++i) {
+      if (!std::isfinite(msg->data[i])) {
+        latchSoftwareStop("Non-finite value in /robot_qdot_cmd");
+        return;
+      }
+      clamped[i] = std::clamp(
+          msg->data[i],
+          -config_.maximum_joint_velocity[i],
+          config_.maximum_joint_velocity[i]);
+    }
+
+    latest_velocity_cmd_ = clamped;
+    has_velocity_command_ = true;
+    last_velocity_cmd_time_ = SteadyClock::now();
+  }
+
+  void onFilterArmed(const std_msgs::msg::Bool::SharedPtr msg) {
+    if (!config_.synchronize_with_filter) {
+      return;
+    }
+    filter_armed_ = msg->data;
+    last_filter_armed_time_ = SteadyClock::now();
+
+    // Disarming the filter only stops velocity streaming; it must NOT abort startup moveJ or warm-up.
+    if (!filter_armed_) {
+      requestVelocityDisable("FILTER_DISARMED");
+    }
+  }
+
+  bool handleSetEnabled(bool enable) {
+    if (!enable) {
+      // Disabling speedJ must NOT abort an active startup moveJ or warm-up sequence.
+      requestVelocityDisable("SERVICE_DISABLED");
+      return true;
+    }
+
+    const bool can_enable =
+        (mode_ == MotionMode::Disabled) &&
+        !startup_move_pending_ &&
+        !warmup_requested_ &&
+        !software_stop_ &&
+        is_stationary_ &&
+        isFilterArmedAndFresh() &&
+        (!config_.require_fresh_command_before_enable || isVelocityCommandFresh());
+
+    if (!can_enable) {
+      publishStatus("ENABLE_REJECTED");
+      RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 1000,
+          "Enable rejected: mode=%s startup_pending=%d warmup_req=%d sw_stop=%d "
+          "stationary=%d filter_ok=%d cmd_fresh=%d",
+          motionModeToString(mode_),
+          startup_move_pending_,
+          warmup_requested_,
+          software_stop_,
+          is_stationary_,
+          isFilterArmedAndFresh(),
+          isVelocityCommandFresh());
+      return false;
+    }
+
+    std::string readiness_error;
+    if (!checkRobotReadyForMotion("velocity control", readiness_error)) {
+      publishStatus("ENABLE_REJECTED");
+      RCLCPP_WARN(get_logger(), "Enable rejected: %s", readiness_error.c_str());
+      return false;
+    }
+
+    velocity_enabled_ = true;
+    mode_ = MotionMode::Velocity;
+    velocity_stream_active_ = false;
+    velocity_stop_requested_ = false;
+    publishStatus("SERVICE_ENABLED");
+    RCLCPP_INFO(get_logger(), "Velocity streaming (speedJ) ENABLED.");
+    return true;
+  }
+
+  void requestVelocityDisable(const std::string& reason) {
+    velocity_enabled_ = false;
+    has_velocity_command_ = false;
+    if (mode_ == MotionMode::Velocity) {
+      velocity_stop_requested_ = true;
+      publishStatus(reason);
+    }
+  }
+
+  void latchSoftwareStop(const std::string& reason) {
+    if (!software_stop_) {
+      RCLCPP_ERROR(get_logger(), "SOFTWARE STOP: %s", reason.c_str());
+    }
+    software_stop_ = true;
+    velocity_enabled_ = false;
+    has_velocity_command_ = false;
+    startup_move_pending_ = false;
+    warmup_requested_ = false;
+
+    if (mode_ == MotionMode::Velocity) {
+      velocity_stop_requested_ = true;
+    } else if (mode_ == MotionMode::Initializing || mode_ == MotionMode::InitialStopping) {
+      initial_abort_requested_ = true;
+    } else if (mode_ == MotionMode::Warmup || mode_ == MotionMode::WarmupStopping) {
+      warmup_abort_requested_ = true;
+    }
+
+    publishStatus("SOFTWARE_STOP_LATCHED: " + reason);
+  }
+
+  bool isVelocityCommandFresh() const {
+    if (!has_velocity_command_) {
+      return false;
+    }
+    const double age_sec =
+        std::chrono::duration<double>(SteadyClock::now() - last_velocity_cmd_time_).count();
+    return age_sec <= config_.command_timeout_sec;
+  }
+
+  bool isFilterArmedAndFresh() const {
+    if (!config_.synchronize_with_filter) {
+      return true;
+    }
+    if (!filter_armed_) {
+      return false;
+    }
+    const double age_sec =
+        std::chrono::duration<double>(SteadyClock::now() - last_filter_armed_time_).count();
+    return age_sec <= config_.filter_arm_timeout_sec;
+  }
+
+  bool checkRobotReadyForMotion(const std::string& context, std::string& error_out) const {
+    if (!control_->isConnected() || !receive_->isConnected()) {
+      error_out = context + " failed: RTDE interface is not connected";
+      return false;
+    }
+
+    const int32_t robot_mode = receive_->getRobotMode();
+    if (robot_mode != kRobotModeRunning) {
+      error_out = context + " failed: robot_mode=" + std::to_string(robot_mode) +
+                  " (" + robotModeToString(robot_mode) + "), expected 7 (RUNNING - power on & release brakes)";
+      return false;
+    }
+
+    const int32_t safety_mode = receive_->getSafetyMode();
+    if (safety_mode != kSafetyModeNormal && safety_mode != kSafetyModeReduced) {
+      error_out = context + " failed: safety_mode=" + std::to_string(safety_mode) +
+                  " (" + safetyModeToString(safety_mode) + "), expected NORMAL or REDUCED";
+      return false;
+    }
+
+    if (!control_->isProgramRunning()) {
+      error_out = context +
+                  " failed: RTDE control script is not running on the UR controller "
+                  "(ensure Remote Control mode is enabled on the teach pendant)";
+      return false;
+    }
+
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Main 500 Hz Control Loop & Mode Handlers
+  // ---------------------------------------------------------------------------
+
+  void controlLoopTick() {
+    try {
+      if (!control_->isConnected() || !receive_->isConnected()) {
+        throw std::runtime_error("RTDE disconnected");
+      }
+
+      const std::vector<double> q = receive_->getActualQ();
+      const std::vector<double> qd = receive_->getActualQd();
+      if (q.size() < kNumJoints || qd.size() < kNumJoints) {
+        throw std::runtime_error("Invalid joint state vector size from RTDE");
+      }
+
+      is_stationary_ = std::all_of(
+          qd.begin(), qd.begin() + kNumJoints,
+          [this](double v) {
+            return std::isfinite(v) && std::abs(v) < config_.stationary_velocity_rad_s;
+          });
+
+      publishRobotState(q, qd);
+
+      switch (mode_) {
+        case MotionMode::Disabled:
+          handleDisabledMode(q);
+          break;
+        case MotionMode::Velocity:
+          handleVelocityMode();
+          break;
+        case MotionMode::Initializing:
+          handleInitializingMode(q, qd);
+          break;
+        case MotionMode::InitialStopping:
+          handleInitialStoppingMode();
+          break;
+        case MotionMode::Warmup:
+          handleWarmupMode(q, qd);
+          break;
+        case MotionMode::WarmupStopping:
+          handleWarmupStoppingMode();
+          break;
+      }
+    } catch (const std::exception& e) {
+      const MotionMode previous_mode = mode_;
+      latchSoftwareStop(std::string("RTDE cycle error: ") + e.what());
+      try {
+        if (previous_mode == MotionMode::Initializing ||
+            previous_mode == MotionMode::InitialStopping) {
+          stopInitialMove(true);
+        } else if (previous_mode == MotionMode::Warmup ||
+                   previous_mode == MotionMode::WarmupStopping) {
+          stopWarmupMove(true);
+        } else if (previous_mode == MotionMode::Velocity) {
+          stopVelocityMode();
+        }
+      } catch (const std::exception& stop_err) {
+        RCLCPP_ERROR(get_logger(), "Failed to stop motion after error: %s", stop_err.what());
+      }
+    }
+
+    publishEnabledState();
+    publishMotionMode();
+  }
+
+  void handleDisabledMode(const std::vector<double>& q) {
+    // DISABLED sends no speedJ commands (not even continuous zeros).
+    if (startup_move_pending_) {
+      startup_move_pending_ = false;
+      if (software_stop_) {
+        RCLCPP_WARN(get_logger(), "Skipping startup initial move because software stop is latched.");
+        return;
+      }
+      if (!is_stationary_) {
+        latchSoftwareStop("Robot moving before startup positioning");
+        return;
+      }
+
+      std::string readiness_error;
+      if (!checkRobotReadyForMotion("Startup initial move", readiness_error)) {
+        latchSoftwareStop(readiness_error);
+        return;
+      }
+
+      mode_ = MotionMode::Initializing;
+      initial_move_active_ = false;
+      initial_abort_requested_ = false;
+      has_velocity_command_ = false;
+      filter_armed_ = false;
+
+      RCLCPP_INFO(
+          get_logger(),
+          "Entering INITIALIZING: current_q=%s -> target_q=%s (max_err=%.4f rad)",
+          formatJoints(q).c_str(),
+          formatJoints(config_.init_joints).c_str(),
+          maxJointDifference(q, config_.init_joints));
+      publishStatus("INITIAL_MOVE_TO_CONFIG");
+      return;
+    }
+
+    if (warmup_requested_) {
+      if (warmup_abort_requested_) {
+        warmup_requested_ = false;
+        warmup_abort_requested_ = false;
+        publishStatus("IBVS_WARMUP_ABORTED_DISABLED");
+        return;
+      }
+      if (!is_stationary_) {
+        latchSoftwareStop("Robot moving before warm-up");
+        return;
+      }
+
+      std::string readiness_error;
+      if (!checkRobotReadyForMotion("IBVS warm-up", readiness_error)) {
+        latchSoftwareStop(readiness_error);
+        return;
+      }
+
+      mode_ = MotionMode::Warmup;
+      warmup_phase_ = WarmupPhase::ToInitial;
+      warmup_move_active_ = false;
+      warmup_return_pending_ = false;
+      RCLCPP_INFO(get_logger(), "Entering WARMUP toward %s", formatJoints(config_.warmup_initial_joints).c_str());
+      publishStatus("IBVS_WARMUP_TO_INITIAL");
+    }
+  }
+
+  void handleVelocityMode() {
+    if (velocity_stop_requested_ || software_stop_ || !velocity_enabled_ ||
+        !isFilterArmedAndFresh() || !isVelocityCommandFresh()) {
+      if (velocity_enabled_ && !isVelocityCommandFresh()) {
+        latchSoftwareStop("Velocity command watchdog timeout");
+      }
+      stopVelocityMode();
+      return;
+    }
+
+    double velocity_scale = 1.0;
+    if (config_.enable_singularity_protection) {
+      if (!std::isfinite(manipulability_) ||
+          manipulability_ <= config_.singularity_stop_threshold) {
+        latchSoftwareStop("Singularity stop threshold reached");
+        stopVelocityMode();
+        return;
+      }
+      if (manipulability_ < config_.singularity_slow_threshold) {
+        velocity_scale = std::clamp(
+            (manipulability_ - config_.singularity_stop_threshold) /
+                (config_.singularity_slow_threshold - config_.singularity_stop_threshold),
+            0.0, 1.0);
+      }
+    }
+
+    JointArray scaled_cmd = latest_velocity_cmd_;
+    for (double& v : scaled_cmd) {
+      v *= velocity_scale;
+    }
+
+    const double dt = 1.0 / config_.rtde_frequency_hz;
+    if (!control_->speedJ(jointArrayToVector(scaled_cmd), config_.speedj_acceleration, dt)) {
+      throw std::runtime_error("RTDE speedJ command rejected");
+    }
+    velocity_stream_active_ = true;
+  }
+
+  void stopVelocityMode() {
+    if (velocity_stream_active_) {
+      control_->speedStop(config_.speedj_acceleration);
+      velocity_stream_active_ = false;
+    }
+    mode_ = MotionMode::Disabled;
+    velocity_enabled_ = false;
+    velocity_stop_requested_ = false;
+    if (!software_stop_) {
+      publishStatus("VELOCITY_STOPPED_DISABLED");
+    }
+    RCLCPP_INFO(get_logger(), "Velocity streaming stopped; motion mode DISABLED.");
+  }
+
+  void handleInitializingMode(const std::vector<double>& q, const std::vector<double>& qd) {
+    const auto now = SteadyClock::now();
+
+    if (initial_abort_requested_ || software_stop_) {
+      RCLCPP_WARN(get_logger(), "Aborting initial moveJ.");
+      stopInitialMove(true);
+      return;
+    }
+
+    if (!initial_move_active_) {
+      if (!is_stationary_) {
+        latchSoftwareStop("Robot moving before initial moveJ");
+        return;
+      }
+
+      const double error = maxJointDifference(q, config_.init_joints);
+      if (error < config_.initial_move_tolerance) {
+        RCLCPP_INFO(
+            get_logger(),
+            "Robot is already at init_joints (max_err=%.4f rad < tol=%.4f rad).",
+            error, config_.initial_move_tolerance);
+        stopInitialMove(false);
+        return;
+      }
+
+      std::string readiness_error;
+      if (!checkRobotReadyForMotion("Initial moveJ", readiness_error)) {
+        throw std::runtime_error(readiness_error);
+      }
+
+      const bool accepted = control_->moveJ(
+          jointArrayToVector(config_.init_joints),
+          config_.initial_move_speed,
+          config_.initial_move_acceleration,
+          /*asynchronous=*/true);
+      if (!accepted) {
+        throw std::runtime_error("RTDE moveJ rejected for initial configuration");
+      }
+
+      initial_move_active_ = true;
+      initial_move_start_time_ = now;
+      publishStatus("INITIAL_MOVE_RUNNING");
+      RCLCPP_INFO(
+          get_logger(),
+          "Issued async moveJ to init_joints=%s (speed=%.2f, acc=%.2f).",
+          formatJoints(config_.init_joints).c_str(),
+          config_.initial_move_speed,
+          config_.initial_move_acceleration);
+      return;
+    }
+
+    if (!control_->isProgramRunning()) {
+      throw std::runtime_error("UR RTDE control script stopped during initial moveJ");
+    }
+
+    const double error = maxJointDifference(q, config_.init_joints);
+    const double max_vel = maxAbsVelocity(qd);
+    const double elapsed = std::chrono::duration<double>(now - initial_move_start_time_).count();
+
+    RCLCPP_INFO_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "Initial moveJ progress: elapsed=%.1fs max_err=%.4f rad max_vel=%.4f rad/s",
+        elapsed, error, max_vel);
+
+    if (error < config_.initial_move_tolerance &&
+        max_vel < config_.stationary_velocity_rad_s &&
+        elapsed > kMinMoveCheckElapsedSec) {
+      RCLCPP_INFO(
+          get_logger(),
+          "Reached init_joints in %.2fs (max_err=%.4f rad); settling.",
+          elapsed, error);
+      stopInitialMove(false);
+      return;
+    }
+
+    if (elapsed > config_.initial_move_timeout_sec) {
+      throw std::runtime_error(
+          "Initial moveJ timed out after " + std::to_string(elapsed) +
+          "s (remaining max_err=" + std::to_string(error) + " rad)");
+    }
+  }
+
+  void stopInitialMove(bool aborted) {
+    // Only issue stopJ when interrupting an in-flight asynchronous moveJ.
+    if (aborted && initial_move_active_ && control_ && control_->isConnected()) {
+      control_->stopJ(config_.initial_move_acceleration);
+    }
+    initial_move_active_ = false;
+    startup_move_pending_ = false;
+    initial_abort_requested_ = false;
+    mode_ = MotionMode::InitialStopping;
+    initial_stopping_aborted_ = aborted;
+    settle_start_time_ = SteadyClock::now();
+    publishStatus("INITIAL_MOVE_STOPPING");
+  }
+
+  void handleInitialStoppingMode() {
+    const double settled_for =
+        std::chrono::duration<double>(SteadyClock::now() - settle_start_time_).count();
+    if (!is_stationary_ || settled_for < config_.settle_sec) {
+      return;
+    }
+
+    mode_ = MotionMode::Disabled;
+    has_velocity_command_ = false;
+    filter_armed_ = false;
+    if (initial_stopping_aborted_) {
+      RCLCPP_WARN(get_logger(), "Initial move ABORTED; motion mode DISABLED.");
+      if (!software_stop_) {
+        publishStatus("INITIAL_MOVE_ABORTED_DISABLED");
+      }
+    } else {
+      RCLCPP_INFO(get_logger(), "Initial move COMPLETE; motion mode DISABLED.");
+      publishStatus("INITIAL_MOVE_COMPLETE_DISABLED");
+    }
+  }
+
+  void startWarmupLeg(const JointArray& goal) {
+    std::string readiness_error;
+    if (!checkRobotReadyForMotion("IBVS warm-up moveJ", readiness_error)) {
+      throw std::runtime_error(readiness_error);
+    }
+
+    warmup_goal_ = goal;
+    warmup_leg_start_time_ = SteadyClock::now();
+    const bool accepted = control_->moveJ(
+        jointArrayToVector(goal),
+        config_.warmup_movej_speed,
+        config_.warmup_movej_acceleration,
+        /*asynchronous=*/true);
+    if (!accepted) {
+      throw std::runtime_error("RTDE warm-up moveJ rejected");
+    }
+    warmup_move_active_ = true;
+  }
+
+  void handleWarmupMode(const std::vector<double>& q, const std::vector<double>& qd) {
+    const auto now = SteadyClock::now();
+
+    if (warmup_abort_requested_ || software_stop_) {
+      stopWarmupMove(true);
+      return;
+    }
+
+    if (warmup_phase_ == WarmupPhase::Explore &&
+        std::chrono::duration<double>(now - warmup_explore_start_time_).count() >=
+            config_.warmup_duration_sec) {
+      if (warmup_move_active_) {
+        control_->stopJ(config_.warmup_movej_acceleration);
+      }
+      warmup_move_active_ = false;
+      warmup_phase_ = WarmupPhase::Return;
+      settle_start_time_ = now;
+      warmup_return_pending_ = true;
+      publishStatus("IBVS_WARMUP_RETURNING");
+      return;
+    }
+
+    if (warmup_return_pending_) {
+      const double settled_for =
+          std::chrono::duration<double>(now - settle_start_time_).count();
+      if (!is_stationary_ || settled_for < config_.settle_sec) {
+        return;
+      }
+      warmup_return_pending_ = false;
+    }
+
+    if (!warmup_move_active_) {
+      JointArray goal = config_.warmup_initial_joints;
+      if (warmup_phase_ == WarmupPhase::Explore) {
+        const double range_rad = config_.warmup_range_deg * kPi / 180.0;
+        std::uniform_real_distribution<double> dist(-range_rad, range_rad);
+        for (double& angle : goal) {
+          angle += dist(warmup_rng_);
+        }
+      }
+      startWarmupLeg(goal);
+      return;
+    }
+
+    if (!control_->isProgramRunning()) {
+      throw std::runtime_error("UR RTDE control script stopped during warm-up moveJ");
+    }
+
+    const double error = maxJointDifference(q, warmup_goal_);
+    const double max_vel = maxAbsVelocity(qd);
+    const double elapsed = std::chrono::duration<double>(now - warmup_leg_start_time_).count();
+
+    RCLCPP_INFO_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "Warm-up phase=%d elapsed=%.1fs max_err=%.4f rad max_vel=%.4f rad/s",
+        static_cast<int>(warmup_phase_), elapsed, error, max_vel);
+
+    if (error < config_.warmup_tolerance_rad &&
+        max_vel < config_.stationary_velocity_rad_s &&
+        elapsed > kMinMoveCheckElapsedSec) {
+      warmup_move_active_ = false;
+      if (warmup_phase_ == WarmupPhase::ToInitial) {
+        warmup_phase_ = WarmupPhase::Explore;
+        warmup_explore_start_time_ = now;
+        publishStatus("IBVS_WARMUP_EXPLORING");
+      } else if (warmup_phase_ == WarmupPhase::Return) {
+        stopWarmupMove(false);
+      }
+      return;
+    }
+
+    double timeout_sec = config_.warmup_random_leg_timeout_sec;
+    if (warmup_phase_ == WarmupPhase::ToInitial) {
+      timeout_sec = config_.warmup_initial_timeout_sec;
+    } else if (warmup_phase_ == WarmupPhase::Return) {
+      timeout_sec = config_.warmup_return_timeout_sec;
+    }
+
+    if (elapsed > timeout_sec) {
+      throw std::runtime_error(
+          "Warm-up moveJ timeout in phase=" + std::to_string(static_cast<int>(warmup_phase_)) +
+          " (max_err=" + std::to_string(error) + " rad)");
+    }
+  }
+
+  void stopWarmupMove(bool aborted) {
+    if (aborted && warmup_move_active_ && control_ && control_->isConnected()) {
+      control_->stopJ(config_.warmup_movej_acceleration);
+    }
+    warmup_move_active_ = false;
+    warmup_requested_ = false;
+    warmup_abort_requested_ = false;
+    mode_ = MotionMode::WarmupStopping;
+    warmup_stopping_aborted_ = aborted;
+    settle_start_time_ = SteadyClock::now();
+    publishStatus("IBVS_WARMUP_STOPPING");
+  }
+
+  void handleWarmupStoppingMode() {
+    const double settled_for =
+        std::chrono::duration<double>(SteadyClock::now() - settle_start_time_).count();
+    if (!is_stationary_ || settled_for < config_.settle_sec) {
+      return;
+    }
+
+    mode_ = MotionMode::Disabled;
+    warmup_requested_ = false;
+    has_velocity_command_ = false;
+    if (warmup_stopping_aborted_) {
+      RCLCPP_WARN(get_logger(), "IBVS warm-up ABORTED; motion mode DISABLED.");
+      if (!software_stop_) {
+        publishStatus("IBVS_WARMUP_ABORTED_DISABLED");
+      }
+    } else {
+      RCLCPP_INFO(get_logger(), "IBVS warm-up COMPLETE; motion mode DISABLED.");
+      publishStatus("IBVS_WARMUP_COMPLETE_DISABLED");
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // State Publishing & Kinematics
+  // ---------------------------------------------------------------------------
+
+  double computeManipulability(const Eigen::MatrixXd& jacobian) const {
+    if (jacobian.rows() != 6 || jacobian.cols() != 6 || !jacobian.allFinite()) {
+      return 0.0;
+    }
+    const double det = (jacobian.transpose() * jacobian).determinant();
+    return std::isfinite(det) ? std::sqrt(std::max(0.0, det)) : 0.0;
+  }
+
+  void publishRobotState(const std::vector<double>& q, const std::vector<double>& qd) {
+    const rclcpp::Time stamp = now();
+
+    // 1. JointState (/q_robot)
+    sensor_msgs::msg::JointState joint_msg;
+    joint_msg.header.stamp = stamp;
+    joint_msg.header.frame_id = "base";
+    joint_msg.name = {
+        "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
+        "wrist_1_joint", "wrist_2_joint", "wrist_3_joint"};
+    joint_msg.position = q;
+    joint_msg.velocity = qd;
+    joint_state_pub_->publish(joint_msg);
+
+    // 2. Forward kinematics & Jacobian
+    Eigen::VectorXd q_eigen(kNumJoints);
+    for (size_t i = 0; i < kNumJoints; ++i) {
+      q_eigen(static_cast<Eigen::Index>(i)) = q[i];
+    }
+    kinematics_.cal_poseAll(q_eigen);
+    const Eigen::VectorXd pose7 = convertPose6ToPose7(kinematics_.pose6);
+    kinematics_.cal_jacobian(q_eigen);
+    manipulability_ = computeManipulability(kinematics_.J);
+
+    // 3. End-effector Pose (/robot_ee_pose)
+    geometry_msgs::msg::PoseStamped pose_msg;
+    pose_msg.header = joint_msg.header;
+    pose_msg.pose.position.x = pose7(0);
+    pose_msg.pose.position.y = pose7(1);
+    pose_msg.pose.position.z = pose7(2);
+    pose_msg.pose.orientation.w = pose7(3);
+    pose_msg.pose.orientation.x = pose7(4);
+    pose_msg.pose.orientation.y = pose7(5);
+    pose_msg.pose.orientation.z = pose7(6);
+    ee_pose_pub_->publish(pose_msg);
+
+    // 4. End-effector Twist via finite differences (/robot_ee_twist)
+    geometry_msgs::msg::TwistStamped twist_msg;
+    twist_msg.header = joint_msg.header;
+    if (has_previous_pose_) {
+      const double dt = (stamp - previous_pose_time_).seconds();
+      if (dt > 1e-5 && dt < 0.1) {
+        const Eigen::Vector3d linear_vel = (pose7.head<3>() - previous_pose_.head<3>()) / dt;
+        twist_msg.twist.linear.x = linear_vel.x();
+        twist_msg.twist.linear.y = linear_vel.y();
+        twist_msg.twist.linear.z = linear_vel.z();
+
+        Eigen::Quaterniond prev_q(
+            previous_pose_(3), previous_pose_(4), previous_pose_(5), previous_pose_(6));
+        Eigen::Quaterniond curr_q(pose7(3), pose7(4), pose7(5), pose7(6));
+        prev_q.normalize();
+        curr_q.normalize();
+
+        Eigen::Quaterniond delta_q = curr_q * prev_q.conjugate();
+        if (delta_q.w() < 0.0) {
+          delta_q.coeffs() *= -1.0;
+        }
+        const Eigen::AngleAxisd angle_axis(delta_q);
+        const Eigen::Vector3d angular_vel = angle_axis.axis() * (angle_axis.angle() / dt);
+        twist_msg.twist.angular.x = angular_vel.x();
+        twist_msg.twist.angular.y = angular_vel.y();
+        twist_msg.twist.angular.z = angular_vel.z();
+      }
+    }
+    previous_pose_ = pose7;
+    previous_pose_time_ = stamp;
+    has_previous_pose_ = true;
+    ee_twist_pub_->publish(twist_msg);
+
+    // 5. Manipulability (/ur_manipulability)
+    std_msgs::msg::Float64 manip_msg;
+    manip_msg.data = manipulability_;
+    manipulability_pub_->publish(manip_msg);
+
+    // 6. Filtered TCP wrench (/ur_ft)
+    const std::vector<double> tcp_force = receive_->getActualTCPForce();
+    if (tcp_force.size() >= kNumJoints) {
+      std_msgs::msg::Float64MultiArray ft_msg;
+      ft_msg.data.resize(kNumJoints);
+      for (size_t i = 0; i < kNumJoints; ++i) {
+        ft_msg.data[i] = force_filters_[i].process(tcp_force[i]);
+      }
+      ft_pub_->publish(ft_msg);
+    }
+  }
+
+  static const char* motionModeToString(MotionMode mode) {
+    switch (mode) {
+      case MotionMode::Disabled:        return "DISABLED";
+      case MotionMode::Velocity:        return "VELOCITY";
+      case MotionMode::Initializing:    return "INITIALIZING";
+      case MotionMode::InitialStopping: return "INITIAL_STOPPING";
+      case MotionMode::Warmup:          return "WARMUP";
+      case MotionMode::WarmupStopping:  return "WARMUP_STOPPING";
+    }
+    return "UNKNOWN";
+  }
+
+  void publishStatus(const std::string& text) {
+    std_msgs::msg::String msg;
+    msg.data = text;
+    status_pub_->publish(msg);
+  }
+
+  void publishEnabledState() {
+    std_msgs::msg::Bool msg;
+    msg.data = velocity_enabled_ && !software_stop_ && (mode_ == MotionMode::Velocity);
+    enabled_pub_->publish(msg);
+  }
+
+  void publishMotionMode() {
+    std_msgs::msg::String msg;
+    msg.data = motionModeToString(mode_);
+    motion_mode_pub_->publish(msg);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Member Data
+  // ---------------------------------------------------------------------------
+
+  Config config_{};
+
+  // State machine
+  MotionMode mode_{MotionMode::Disabled};
+  WarmupPhase warmup_phase_{WarmupPhase::ToInitial};
+  bool velocity_enabled_{false};
+  bool software_stop_{false};
+  bool is_stationary_{false};
+
+  // Velocity control state
+  bool filter_armed_{false};
+  bool has_velocity_command_{false};
+  bool velocity_stream_active_{false};
+  bool velocity_stop_requested_{false};
+  JointArray latest_velocity_cmd_{};
+  SteadyClock::time_point last_velocity_cmd_time_{};
+  SteadyClock::time_point last_filter_armed_time_{};
+
+  // Initial moveJ state
+  bool startup_move_pending_{false};
+  bool initial_move_active_{false};
+  bool initial_abort_requested_{false};
+  bool initial_stopping_aborted_{false};
+  SteadyClock::time_point initial_move_start_time_{};
+
+  // Warm-up state
+  bool warmup_requested_{false};
+  bool warmup_abort_requested_{false};
+  bool warmup_move_active_{false};
+  bool warmup_return_pending_{false};
+  bool warmup_stopping_aborted_{false};
+  JointArray warmup_goal_{};
+  std::mt19937 warmup_rng_{};
+  SteadyClock::time_point warmup_explore_start_time_{};
+  SteadyClock::time_point warmup_leg_start_time_{};
+  SteadyClock::time_point settle_start_time_{};
+
+  // RTDE & kinematics
   std::unique_ptr<ur_rtde::RTDEControlInterface> control_;
   std::unique_ptr<ur_rtde::RTDEReceiveInterface> receive_;
-  URCustom model_;
-  std::array<ButterworthLowPass,6> filters_;
-  Eigen::VectorXd previous_pose_;rclcpp::Time previous_time_{0,0,RCL_ROS_TIME};bool have_pose_{false};
-  rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr qpub_;
-  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr posepub_;
-  rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr twistpub_;
-  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr ftpub_;
-  rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr manipub_;
-  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr enabledpub_;
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr statuspub_,modepub_;
-  rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr qsub_;
-  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr enablesub_,filtersub_,stopsub_;
-  rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr enable_srv_;
-  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr warmup_srv_,abort_srv_,reset_srv_;
-  rclcpp::TimerBase::SharedPtr timer_;
-};
-} // namespace ur_pkg
+  URCustom kinematics_;
+  std::array<ButterworthLowPass, kNumJoints> force_filters_{};
+  double manipulability_{0.0};
+  Eigen::VectorXd previous_pose_;
+  rclcpp::Time previous_pose_time_{0, 0, RCL_ROS_TIME};
+  bool has_previous_pose_{false};
 
-int main(int argc,char** argv){
-  rclcpp::init(argc,argv);int result=0;
-  try{rclcpp::spin(std::make_shared<ur_pkg::URDriverNode>());}
-  catch(const std::exception& e){RCLCPP_FATAL(rclcpp::get_logger("ur_driver_node"),"Fatal: %s",e.what());result=1;}
-  if(rclcpp::ok())rclcpp::shutdown();return result;
+  // ROS 2 interfaces
+  rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_state_pub_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr ee_pose_pub_;
+  rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr ee_twist_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr ft_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr manipulability_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr enabled_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr motion_mode_pub_;
+
+  rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr qdot_cmd_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr enable_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr filter_armed_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr software_stop_sub_;
+
+  rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr set_enabled_srv_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr move_to_initial_srv_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr start_warmup_srv_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr abort_warmup_srv_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_stop_srv_;
+
+  rclcpp::TimerBase::SharedPtr control_timer_;
+};
+
+}  // namespace ur_pkg
+
+int main(int argc, char** argv) {
+  rclcpp::init(argc, argv);
+  int exit_code = 0;
+
+  try {
+    rclcpp::spin(std::make_shared<ur_pkg::URDriverNode>());
+  } catch (const std::exception& e) {
+    RCLCPP_FATAL(rclcpp::get_logger("ur_driver_node"), "Fatal error: %s", e.what());
+    exit_code = 1;
+  }
+
+  if (rclcpp::ok()) {
+    rclcpp::shutdown();
+  }
+  return exit_code;
 }

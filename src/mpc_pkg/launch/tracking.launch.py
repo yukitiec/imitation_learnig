@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Launch the configured camera publisher and both IBVS tracking consumers.
+"""Launch the configured camera publisher, IBVS tracking, display, and adaptive target nodes.
 
 Camera parameters are loaded from cam_pkg's ROS 2 parameter YAML, not from
-ibvs.yaml. The latter is passed as a path to both IBVS Python nodes.
+ibvs.yaml. The latter is passed as a path to the IBVS Python nodes.
 """
 from __future__ import annotations
 
@@ -18,6 +18,16 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 VALID_CAMERA_MODES = ("ximea", "realsense")
+
+
+def parse_bool_arg(raw_value: str, name: str) -> bool:
+    """Parse a standard ROS 2 launch boolean string."""
+    normalized = raw_value.strip().lower()
+    if normalized in ("true", "1", "yes", "on"):
+        return True
+    if normalized in ("false", "0", "no", "off"):
+        return False
+    raise RuntimeError(f"Launch argument '{name}' must be boolean; got '{raw_value}'")
 
 
 def load_yaml_mapping(path: Path, label: str) -> dict[str, Any]:
@@ -51,6 +61,10 @@ def launch_setup(context: LaunchContext):
     ibvs_config_path = Path(
         LaunchConfiguration("config_path").perform(context)
     ).expanduser().resolve()
+    adaptive_enabled = parse_bool_arg(
+        LaunchConfiguration("adaptive_target_enabled").perform(context),
+        "adaptive_target_enabled",
+    )
 
     camera_document = load_yaml_mapping(camera_config_path, "camera")
     ibvs_document = load_yaml_mapping(ibvs_config_path, "IBVS")
@@ -61,6 +75,7 @@ def launch_setup(context: LaunchContext):
         raise RuntimeError(
             f"camera_mode must be one of {VALID_CAMERA_MODES}; got '{camera_mode}'"
         )
+
     runtime = ibvs_document.get("runtime")
     if not isinstance(runtime, dict):
         raise RuntimeError(f"{ibvs_config_path} must define 'runtime' as a mapping")
@@ -74,8 +89,6 @@ def launch_setup(context: LaunchContext):
         )
 
     actions = []
-    # Match camera_pipeline.launch.py: start the RealSense driver only when
-    # camera_mode=realsense. XIMEA is opened by cam_publish_node itself.
     if camera_mode == "realsense":
         realsense_share = Path(get_package_share_directory("realsense2_camera"))
         actions.append(
@@ -97,7 +110,6 @@ def launch_setup(context: LaunchContext):
             name="cam_publish_node",
             output="screen",
             emulate_tty=True,
-            # The camera node expects a ROS 2 parameter file, not ibvs.yaml.
             parameters=[str(camera_config_path)],
         ),
         Node(
@@ -116,17 +128,23 @@ def launch_setup(context: LaunchContext):
             emulate_tty=True,
             parameters=[{"config_path": str(ibvs_config_path)}],
         ),
-        Node(package="mpc_pkg", executable="adaptive_target_node",
-             name="adaptive_target_node", output="screen", emulate_tty=True,
-             parameters=[{"config_path": str(ibvs_config_path)}]),
+        Node(
+            package="mpc_pkg",
+            executable="adaptive_target_node",
+            name="adaptive_target_node",
+            output="screen",
+            emulate_tty=True,
+            parameters=[{
+                "config_path": str(ibvs_config_path),
+                "enable_on_start": adaptive_enabled,
+            }],
+        ),
     ])
     return actions
 
 
 def generate_launch_description() -> LaunchDescription:
     camera_share = Path(get_package_share_directory("cam_pkg"))
-    # Prefer the editable source workspace for the IBVS YAML, as in the
-    # existing tracking nodes. Override config_path for other workspaces.
     return LaunchDescription([
         DeclareLaunchArgument(
             "camera_config",
@@ -136,7 +154,12 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument(
             "config_path",
             default_value="/workspace/src/mpc_pkg/config/ibvs.yaml",
-            description="IBVS runtime YAML used by tracking and display nodes.",
+            description="IBVS runtime YAML used by tracking, display, and target nodes.",
+        ),
+        DeclareLaunchArgument(
+            "adaptive_target_enabled",
+            default_value="false",
+            description="Enable adaptive_target_node publication on startup (false keeps manual targets safe).",
         ),
         OpaqueFunction(function=launch_setup),
     ])

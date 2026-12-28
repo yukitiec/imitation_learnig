@@ -207,109 +207,112 @@ Terminal 1:
 ```yaml
 ur_driver_node:
   ros__parameters:
-	# Remove dependency on the learning controller
-	synchronize_with_filter: false
+    robot_ip: "192.168.58.1"
+    rtde_frequency_hz: 500.0
 
-	move_to_initial_on_start: true # true for learning-based control.
+    # Decouple from learning controller
+    synchronize_with_filter: false
+    require_fresh_command_before_enable: true
+    start_enabled: false
+    warmup_allowed: false
 
-	# for ibvs_control_node. manual target reaching.
-	warmup_allowed: false
-	start_enabled: false
-	
-	init_joints:
-      - 0.0
-      - 0.0
-      - 0.0
-      - 4.712
-      - -4.722
-      - -1.571
+    # Startup positioning (ur_driver_node owns moveJ exclusively)
+    move_to_initial_on_start: true
+    # Hitting pose (adjust if using a different calibrated pose)
+    init_joints: [-0.523, -0.1571, -0.99, 4.381, -4.19, -1.815]
+    initial_move_speed: 0.5
+    initial_move_acceleration: 0.5
+    initial_move_tolerance: 0.02
+
+    command_timeout_sec: 0.25
+    speedj_acceleration: 4.71
+    maximum_joint_velocity: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
 ```
 
 ```bash
-ros2 run ur_pkg ur_driver_node --ros-args --params-file /workspace/src/ur_pkg/config/ur_driver.yaml
+ros2 run ur_pkg ur_driver_node \
+  --ros-args \
+  --params-file /workspace/src/ur_pkg/config/ur_driver.yaml
 ```
 
-Terminal 2 (do not simultaneously launch manual_target_reach.launch.py):
+Terminal 2 : Tracking, Adaptive Prediction & Hitting Controller
+- Do not run manual_target_reach.launch.py simultaneously. 
+- Launch with adaptive_target_enabled:=false so automatic targets stay off until preflight passes::
 ```bash
-ros2 launch mpc_pkg hit_ibvs.launch.py camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml config_path:=/workspace/src/mpc_pkg/config/ibvs.yaml
+ros2 launch mpc_pkg hit_ibvs.launch.py \
+  camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml \
+  config_path:=/workspace/src/mpc_pkg/config/ibvs.yaml \
+  adaptive_target_enabled:=false
 ```
 
-Terminal 3:
+Terminal 3: Non-Motion Preflight Verification
 ```bash
+# 1. Verify expected nodes and services are up
 ros2 node list
 ros2 service list | grep -E '/ibvs_hit/|/ibvs/adaptive|/ur_driver/'
-ros2 topic echo /ur_driver/motion_mode --once
-ros2 topic echo /ur_driver/enabled --once
-ros2 topic echo /q_robot --once
-ros2 topic echo /ibvs/tracking_json --once
-ros2 topic echo /ibvs/adaptive_prediction --once
+
+# 2. Confirm UR driver finished initial moveJ and is safely disabled
+ros2 topic echo /ur_driver/motion_mode --once      # Expected: data: 'DISABLED'
+ros2 topic echo /ur_driver/enabled --once          # Expected: data: false
+ros2 topic echo /q_robot --once                    # Expected: 6 finite joint positions
+
+# 3. Confirm tracking and prediction pipelines are alive
+ros2 topic echo /ibvs/tracking_json --once         # Expected: racket found=true on required camera(s)
+ros2 topic echo /ibvs/adaptive_prediction --once   # Expected: enabled: false
+
+# 4. Confirm calibration loaded and hit controller is ready for pre-enable
+ros2 topic echo /ibvs_hit/control_status --once
+# Expected: phase="IDLE", loaded_calibration=true, jacobian_ready=true, pre_enable_failure=null
+
+# 5. Confirm exactly one publisher on /robot_qdot_cmd (ibvs_hit_control_node)
 ros2 topic info /robot_qdot_cmd -v
 ```
 
-Expect DISABLED, enabled=false, a single command publisher, and a loaded Jacobian. This is a **non-motion** verification only. Do not enable automatic targets or activate speedJ until target reachability, timing, and collision safeguards are validated separately.
-
-Terminal 4: 
+Terminal 4 : Arm & Run Hitting Control 
 ```bash
-#Enable adaptive target publication
-ros2 service call \
-  /ibvs/adaptive_target_enabled \
-  std_srvs/srv/SetBool \
-  '{data: true}'
+# 1. Enable adaptive target publication
+ros2 service call /ibvs/adaptive_target_enabled std_srvs/srv/SetBool '{data: true}'
 
-# enable pre_enable
-ros2 service call \
-  /ibvs_hit/set_pre_enable \
-  std_srvs/srv/SetBool \
-  '{data: true}'
+# 2. Enter PRE_ENABLE (starts zero-velocity heartbeat on /robot_qdot_cmd)
+ros2 service call /ibvs_hit/set_pre_enable std_srvs/srv/SetBool '{data: true}'
 
-# enable UR driver
-ros2 service call \
-  /ur_driver/set_enabled \
-  std_srvs/srv/SetBool \
-  '{data: true}'
+# 3. Enable UR driver speedJ mode
+ros2 service call /ur_driver/set_enabled std_srvs/srv/SetBool '{data: true}'
 
-# Activate IBVS hitting control
-ros2 service call \
-  /ibvs_hit/set_active \
-  std_srvs/srv/SetBool \
-  '{data: true}'
+# 4. Arm hitting IBVS (waits in ARMED for confirmed ball flight, up to hit_arm_timeout_sec)
+ros2 service call /ibvs_hit/set_active std_srvs/srv/SetBool '{data: true}'
 
-# monitor command hz
+# Optional: monitor live velocity command rate
 ros2 topic hz /robot_qdot_cmd
-```
-If the software stop occurs
-- reset
-- Then repeat the PRE_ENABLE and driver-enable checks before requesting ACTIVE again.
-```bash
-ros2 service call \
-  /ur_driver/reset_software_stop \
-  std_srvs/srv/Trigger \
-  '{}'
+
 ```
 
-Terminal 5: Stop the experiment
+- Between Throws / Recovery After a Software Stop
+- If a throw finishes (TARGET_REACHED / TARGET_HOLD_EXPIRED) or a software stop latches:
 ```bash
-# Deactivate hitting control
-ros2 service call \
-  /ibvs_hit/set_active \
-  std_srvs/srv/SetBool \
-  '{data: false}'
+# 1. Only if UR driver latched a software stop (driver must be DISABLED and stationary):
+ros2 service call /ur_driver/reset_software_stop std_srvs/srv/Trigger '{}'
 
-# Disable UR driver
-ros2 service call \
-  /ur_driver/set_enabled \
-  std_srvs/srv/SetBool \
-  '{data: false}'
+# 2. Optional: return arm to init_joints before the next throw (driver must be DISABLED):
+ros2 service call /ur_driver/move_to_initial std_srvs/srv/Trigger '{}'
+# Wait for /ur_driver/motion_mode to return to 'DISABLED', then repeat Steps 2-4 above.
+```
 
-# Disable adaptive targets
-ros2 service call \
-  /ibvs/adaptive_target_enabled \
-  std_srvs/srv/SetBool \
-  '{data: false}'
+Terminal 5: Safe Experiment Shutdown
+```bash
+# 1. Deactivate hitting controller
+ros2 service call /ibvs_hit/set_active std_srvs/srv/SetBool '{data: false}'
 
-# confirm stopping
-ros2 topic echo /ur_driver/motion_mode --once
-# expected : data: false
+# 2. Disable UR driver velocity streaming
+ros2 service call /ur_driver/set_enabled std_srvs/srv/SetBool '{data: false}'
+
+# 3. Disable adaptive target publication
+ros2 service call /ibvs/adaptive_target_enabled std_srvs/srv/SetBool '{data: false}'
+
+# 4. Confirm everything returned to safe disabled/idle state
+ros2 topic echo /ur_driver/motion_mode --once      # Expected: data: 'DISABLED'
+ros2 topic echo /ur_driver/enabled --once          # Expected: data: false
+ros2 topic echo /ibvs_hit/control_status --once    # Expected: phase="IDLE"
 ```
 
 ## Result inspection
@@ -317,7 +320,7 @@ ros2 topic echo /ur_driver/motion_mode --once
 ```bash
 ls -lah /workspace/outputs/ibvs_runtime
 head -n 5 /workspace/outputs/ibvs_runtime/tracking.csv
-ros2 topic echo /ibvs/adaptive_prediction --once
+head -n 5 /workspace/outputs/ibvs_runtime/adaptive_prediction.csv
 ```
 
 Trajectory overlay/CSV integration was not completed in the Step 4 prototype. Do not interpret an existing dashboard video as proof that trajectory overlays are present.
