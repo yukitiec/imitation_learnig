@@ -1,13 +1,16 @@
 """Multi-track image-space flight prediction with fail-closed target publication.
 
-One predictor runs per MOT track per camera. Selects the shortest valid arrival
-time strictly above time_min_to_target. This node never commands robot motion.
+Runs an independent trajectory predictor per MOT track on each camera and selects
+the shortest valid arrival time strictly above `time_min_to_target`. Publishes
+per-camera diagnostics on `/ibvs/adaptive_prediction` and accepted target(s) on
+`/ibvs/manual_target` when enabled. This node never commands robot motion.
 """
 from __future__ import annotations
 
 import json
 import math
 from pathlib import Path
+from time import monotonic
 
 import numpy as np
 import rclpy
@@ -70,7 +73,9 @@ class AdaptiveTargetNode(Node):
         target_cfg = config.get("adaptive_target", {})
 
         self.control_hz = float(config["ibvs_control"]["control_hz"])
-        self.required_cam = str(config["ibvs_control"].get("required_cam_ibvs", "both"))
+        self.required_cam = str(
+            config["ibvs_control"].get("required_cam_ibvs", "both")
+        ).strip().lower()
         self.time_min = float(target_cfg.get("time_min_to_target", 0.05))
         self.time_max = float(target_cfg.get("time_max_to_target", 2.0))
         self.max_age = float(target_cfg.get("max_tracking_age_sec", 0.15))
@@ -96,6 +101,7 @@ class AdaptiveTargetNode(Node):
 
         self.enabled = enable_on_start
         self.last_stamp = None
+        self.last_diag_log_mono = 0.0
 
         self.prediction_pub = self.create_publisher(String, "/ibvs/adaptive_prediction", 10)
         self.target_pub = self.create_publisher(String, "/ibvs/manual_target", 10)
@@ -113,8 +119,9 @@ class AdaptiveTargetNode(Node):
 
         state_label = "ENABLED" if self.enabled else "DISABLED"
         self.get_logger().info(
-            f"AdaptiveTargetNode ready (required_cam={self.required_cam}); "
-            f"target publication {state_label}."
+            f"AdaptiveTargetNode ready | required_cam={self.required_cam} | "
+            f"publication={state_label} | arrival_window=({self.time_min:.2f}, {self.time_max:.2f}]s | "
+            f"max_arrival_miss={self.max_arrival_miss_px:.1f}px"
         )
 
     def _validate_config(self) -> None:
@@ -201,7 +208,8 @@ class AdaptiveTargetNode(Node):
         rmse = float(np.sqrt(np.mean((predicted_y - points[:, 1]) ** 2)))
         return rmse if math.isfinite(rmse) else None
 
-    def _extract_tracks(self, cam_info):
+    @staticmethod
+    def _extract_tracks(cam_info):
         tracks = cam_info.get("tracks")
         if tracks is not None:
             return tracks
@@ -266,6 +274,14 @@ class AdaptiveTargetNode(Node):
             else None
         )
 
+        # Surface the most specific rejection reason when tracks exist instead of generic no_valid_track.
+        if best:
+            camera_rejection = None
+        elif candidates:
+            camera_rejection = candidates[-1]["rejection_reason"] or "no_valid_track"
+        else:
+            camera_rejection = "no_valid_track"
+
         return {
             "tracks": candidates,
             "selected_track_id": best["track_id"] if best else None,
@@ -274,7 +290,7 @@ class AdaptiveTargetNode(Node):
             "target_accepted": bool(best),
             "time_to_target_sec": best["time_to_target_sec"] if best else None,
             "racket_found": racket_valid,
-            "rejection_reason": None if best else "no_valid_track",
+            "rejection_reason": camera_rejection,
         }
 
     def on_tracking(self, msg):
@@ -293,17 +309,34 @@ class AdaptiveTargetNode(Node):
                 "cameras": {},
             }
             targets = {}
+            any_tracks = False
             for camera in CAMERAS:
                 prediction = self._predict_camera(camera, data, stamp_ns)
                 output["cameras"][camera] = prediction
+                if prediction["tracks"]:
+                    any_tracks = True
                 if prediction["target_accepted"]:
                     x, y = prediction["target"]
                     targets[camera] = {"x": float(x), "y": float(y)}
 
-            # Publish diagnostics regardless of whether targets are accepted.
+            # Diagnostics are always published, even when no target is accepted.
             self.prediction_pub.publish(
                 String(data=json.dumps(json_safe(output), allow_nan=False))
             )
+
+            # Throttled summary while tracks are visible so rejections are immediately visible.
+            now_mono = monotonic()
+            if any_tracks and (now_mono - self.last_diag_log_mono) > 1.0:
+                self.last_diag_log_mono = now_mono
+                summary = {
+                    cam: (
+                        f"ACCEPTED(t={output['cameras'][cam]['time_to_target_sec']:.2f}s)"
+                        if output["cameras"][cam]["target_accepted"]
+                        else f"REJECTED({output['cameras'][cam]['rejection_reason']})"
+                    )
+                    for cam in CAMERAS
+                }
+                self.get_logger().info(f"Prediction status (enabled={self.enabled}): {summary}")
 
             camera_requirement_met = {
                 "both": len(targets) == 2,

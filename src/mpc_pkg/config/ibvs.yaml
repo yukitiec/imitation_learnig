@@ -120,7 +120,7 @@ ibvs_control:
   min_samples: 40
   gain: 0.8
   damping: 10.0
-  max_joint_velocity_rad_s: 2.21
+  max_joint_velocity_rad_s: 3.14
   tolerance_px: 5.0
 
 # Supervised warm-up configuration. No motion is triggered by these settings.
@@ -146,12 +146,12 @@ safety_filter:
 # Flight prediction is image-space only, not a certified interception plan.
 adaptive_target:
   trajectory_prediction: parabolic # or conic 
-  num_parabolic: 6 # how many samples to use.
-  max_fit_rmse_px: 25.0
+  num_parabolic: 5 # how many samples to use.
+  max_fit_rmse_px: 50.0 # default 25
   min_fit_samples: 4
   max_tracking_age_sec: 0.15 
   min_downward_velocity_px_s: 0.0 # a_i threshold.
-  time_min_to_target: 0.05 # seconds
+  time_min_to_target: 0.001 # seconds
   time_max_to_target: 2.0 # seconds 
   hit_arm_valid_frames: 2
   hit_arm_timeout_sec: 100.0 # wait for up to 100s
@@ -163,7 +163,7 @@ adaptive_target:
   # and measures the residual miss $\Vert{}\mathbf{d} - \mathbf{v}t\Vert{}$. 
   # The target is rejected as target_not_on_forward_motion if this miss exceeds 
   # $\max(\text{max\_arrival\_miss\_px},\; 0.15 \Vert{}\mathbf{d}\Vert{})$.
-  max_arrival_miss_px: 40 # default 12
+  max_arrival_miss_px: 80 # default 12
   max_tracks: 7 # max tracks in MOT.Caps the maximum number of simultaneous MOT track histories stored and curve-fitted per camera inside adaptive_target_node.
   max_missing_frames: 5 #how many consecutive tracking frames a track ID can disappear before its sample history is pruned (in addition to the time-based
   hit_target_hold_margin_sec: 0.35 # Extra grace time added on top of the predicted ball arrival time once a flight is confirmed and the controller enters ACTIVE. Each accepted prediction updates the target and sets a commit deadline at roughly $t_{\text{arrival}} + 0.35\text{ s}$ 
