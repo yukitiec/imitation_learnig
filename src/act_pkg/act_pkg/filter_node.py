@@ -2,15 +2,17 @@
 
 Implements Eq. (15): qdot_cmd = F(qdot_raw), providing:
   - Explicit arm/disarm and latched-stop service state machine
-  - Command freshness watchdog
+  - Monotonic-clock command freshness watchdog
   - First-order low-pass filtering
   - Per-joint velocity and acceleration clamping
+  - Continuous 100 Hz /learning_controller/armed heartbeat for ur_driver_node
 """
 from __future__ import annotations
 
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
+from time import monotonic_ns
 from typing import Any
 
 import numpy as np
@@ -69,7 +71,7 @@ class ACTCommandFilterNode(Node):
         self.latest_raw = np.zeros(DOF, dtype=np.float64)
         self.previous_command = np.zeros(DOF, dtype=np.float64)
         self.latest_raw_time_ns: int | None = None
-        self.last_control_time_ns = self.get_clock().now().nanoseconds
+        self.last_control_time_ns: int = monotonic_ns()
 
         self.armed = False
         self.stop_latched = False
@@ -126,12 +128,12 @@ class ACTCommandFilterNode(Node):
             self._latch_stop("invalid /learned_qdot_raw payload")
             return
         self.latest_raw = vector.copy()
-        self.latest_raw_time_ns = self.get_clock().now().nanoseconds
+        self.latest_raw_time_ns = monotonic_ns()
 
     def _latest_command_age_sec(self, now_ns: int | None = None) -> float | None:
         if self.latest_raw_time_ns is None:
             return None
-        current_ns = self.get_clock().now().nanoseconds if now_ns is None else now_ns
+        current_ns = monotonic_ns() if now_ns is None else now_ns
         return (current_ns - self.latest_raw_time_ns) * 1.0e-9
 
     def _handle_arm(
@@ -145,7 +147,9 @@ class ACTCommandFilterNode(Node):
 
         if self.stop_latched:
             response.success = False
-            response.message = "Cannot arm while stop is latched; call /learning_controller/reset_stop first."
+            response.message = (
+                "Cannot arm while stop is latched; call /learning_controller/reset_stop first."
+            )
             return response
 
         age_sec = self._latest_command_age_sec()
@@ -160,11 +164,14 @@ class ACTCommandFilterNode(Node):
 
         self.filter.reset()
         self.previous_command.fill(0.0)
-        self.last_control_time_ns = self.get_clock().now().nanoseconds
+        self.last_control_time_ns = monotonic_ns()
         self.armed = True
         self._publish_state("ARMED", command_age_ms=age_sec * 1000.0)
         response.success = True
-        response.message = "ACT command filter armed."
+        response.message = (
+            "ACT command filter armed. Call /ur_driver/set_enabled {data: true} "
+            "to start physical UR5e velocity streaming."
+        )
         return response
 
     def _handle_reset_stop(
@@ -195,7 +202,7 @@ class ACTCommandFilterNode(Node):
         self._publish_state("STOP_LATCHED", reason=reason)
 
     def _on_control_tick(self) -> None:
-        now_ns = self.get_clock().now().nanoseconds
+        now_ns = monotonic_ns()
         nominal_dt = 1.0 / self.control_rate_hz
         dt = float(
             np.clip(
@@ -208,6 +215,8 @@ class ACTCommandFilterNode(Node):
 
         if not self.armed or self.stop_latched:
             self._publish_zero()
+            # Keep /learning_controller/armed fresh for ur_driver_node even while disarmed.
+            self._publish_armed_flag()
             return
 
         age_sec = self._latest_command_age_sec(now_ns)
@@ -236,7 +245,9 @@ class ACTCommandFilterNode(Node):
         self._publish_command(command)
         self._publish_state(
             "ARMED_RUNNING",
-            command_age_ms=age_sec * 1000.0,
+            command_age_ms=round(age_sec * 1000.0, 2),
+            raw_norm=round(float(np.linalg.norm(self.latest_raw)), 4),
+            cmd_norm=round(float(np.linalg.norm(command)), 4),
             raw_clipped=bool(np.any(np.abs(self.latest_raw) > self.velocity_limit)),
         )
 
@@ -248,14 +259,16 @@ class ACTCommandFilterNode(Node):
     def _publish_zero(self) -> None:
         self._publish_command(np.zeros(DOF, dtype=np.float64))
 
+    def _publish_armed_flag(self) -> None:
+        armed_msg = Bool()
+        armed_msg.data = self.armed and not self.stop_latched
+        self.armed_publisher.publish(armed_msg)
+
     def _publish_state(self, state: str, **fields: Any) -> None:
         status = String()
         status.data = json.dumps({"state": state, **fields}, sort_keys=True, allow_nan=False)
         self.status_publisher.publish(status)
-
-        armed_msg = Bool()
-        armed_msg.data = self.armed and not self.stop_latched
-        self.armed_publisher.publish(armed_msg)
+        self._publish_armed_flag()
 
 
 def main(args: Sequence[str] | None = None) -> None:

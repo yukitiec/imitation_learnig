@@ -173,23 +173,15 @@ ros2 launch cam_pkg \
   enable_display:=true
 
 # Terminal 5: Policy reset & filter arm/disarm controls
-# Reset AsyncACT plans and scheduler (optional)
-ros2 service call \
-  /act_policy/reset \
-  std_srvs/srv/Trigger \
-  "{}"
+# Step 5a: Clear any prior latched stops
+ros2 service call /learning_controller/reset_stop std_srvs/srv/Trigger "{}"
+ros2 service call /ur_driver/reset_software_stop std_srvs/srv/Trigger "{}"
 
-# Reset latched filter stop if required
-ros2 service call \
-  /learning_controller/reset_stop \
-  std_srvs/srv/Trigger \
-  "{}"
+# Step 5b: Arm the ACT command filter (starts 100 Hz /learning_controller/armed=true)
+ros2 service call /learning_controller/arm std_srvs/srv/SetBool "{data: true}"
 
-# Arm (start robot command output)
-ros2 service call \
-  /learning_controller/arm \
-  std_srvs/srv/SetBool \
-  "{data: true}"
+# Step 5c: Explicitly enable UR5e speedJ streaming
+ros2 service call /ur_driver/set_enabled std_srvs/srv/SetBool "{data: true}"
 
 # Disarm (stop robot command output)
 ros2 service call \
@@ -256,9 +248,5 @@ colcon build \
   --event-handlers console_direct+
 
 # Source workspace
-cd /workspace
-set +u
-source /opt/ros/humble/setup.bash
-source /workspace/install/setup.bash
-set -u
+cd /workspace && set +u && source /opt/ros/humble/setup.bash && source /workspace/install/setup.bash && set -u
 ```

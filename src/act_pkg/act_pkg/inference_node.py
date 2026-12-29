@@ -1,7 +1,7 @@
 """ROS 2 AsyncACT inference node: RGB/DIS buffering, async GPU inference, smoothstep output.
 
 This node publishes raw joint-velocity predictions to ``/learned_qdot_raw``.
-The separate ``act_command_filter_node`` owns robot arming, watchdogs, low-pass
+The separate ``act_command_filter_node`` owns arming, watchdogs, low-pass
 filtering, and physical joint velocity/acceleration limits.
 """
 from __future__ import annotations
@@ -9,10 +9,11 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from threading import Lock
+from time import monotonic
 
 import numpy as np
 import rclpy
-from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
@@ -31,9 +32,13 @@ class ACTInferenceNode(Node):
     def __init__(self) -> None:
         super().__init__("act_inference_node")
 
-        # Separate callback groups allow sensor ingestion to proceed concurrently
-        # while the inference timer and reset service remain mutually exclusive.
-        self._sensor_group = ReentrantCallbackGroup()
+        # Separate mutually-exclusive groups:
+        #   - _image_group: serializes /camera/synchronized_images so DIS never races out of order
+        #   - _state_group: runs 500 Hz /q_robot independently of DIS processing
+        #   - _timer_group: drives the 60 Hz AsyncDP action scheduler clock
+        #   - _service_group: handles /act_policy/reset
+        self._image_group = MutuallyExclusiveCallbackGroup()
+        self._state_group = MutuallyExclusiveCallbackGroup()
         self._timer_group = MutuallyExclusiveCallbackGroup()
         self._service_group = MutuallyExclusiveCallbackGroup()
         self._adapter_lock = Lock()
@@ -77,6 +82,10 @@ class ACTInferenceNode(Node):
         if not np.isfinite(self.max_sampling_latency_sec) or self.max_sampling_latency_sec <= 0.0:
             raise ValueError("maximum_sampling_latency_sec must be finite and positive")
 
+        self.get_logger().info(
+            f"Initializing AsyncACT ({image_mode} mode, rate={rate_hz:.1f} Hz, device={device}) "
+            "and running CUDA warmup..."
+        )
         self.adapter = AsyncACTPolicyAdapter(
             checkpoints,
             device=device,
@@ -106,8 +115,12 @@ class ACTInferenceNode(Node):
             maximum_state_age_sec=max_state_age_sec,
             image_processing_method=image_mode,
             dis_config=dis_config,
-            callback_group=self._sensor_group,
+            image_callback_group=self._image_group,
+            state_callback_group=self._state_group,
         )
+
+        self._logged_first_action = False
+        self._last_obs_warn_time = 0.0
 
         self.raw_pub = self.create_publisher(Float64MultiArray, "/learned_qdot_raw", 10)
         self.std_pub = self.create_publisher(Float64MultiArray, "/learning_uncertainty", 10)
@@ -126,8 +139,8 @@ class ACTInferenceNode(Node):
         )
 
         self.get_logger().warning(
-            "AsyncACT inference node publishes raw velocities only; keep "
-            "act_command_filter_node disarmed until timing and motion are validated."
+            "AsyncACT inference node ready (publishes raw velocities only; "
+            "arm act_command_filter_node and enable ur_driver_node to move robot)."
         )
 
     def _publish_status(self, state: str, **fields: object) -> None:
@@ -149,6 +162,7 @@ class ACTInferenceNode(Node):
     ) -> Trigger.Response:
         with self._adapter_lock:
             self.adapter.reset()
+            self._logged_first_action = False
         response.success = True
         response.message = "AsyncACT plans and scheduler reset"
         self._publish_status("RESET")
@@ -156,11 +170,16 @@ class ACTInferenceNode(Node):
 
     def _on_timer_tick(self) -> None:
         try:
-            # Advance the scheduler clock even if a fresh camera frame is temporarily absent.
+            obs_error: str | None = None
             try:
                 observation = self.buffer.snapshot()
-            except RuntimeError:
+            except RuntimeError as exc:
                 observation = None
+                obs_error = str(exc)
+                now_mono = monotonic()
+                if now_mono - self._last_obs_warn_time >= 1.0:
+                    self._last_obs_warn_time = now_mono
+                    self.get_logger().warning(f"Observation unavailable: {obs_error}")
 
             with self._adapter_lock:
                 result = self.adapter.tick(observation)
@@ -170,13 +189,34 @@ class ACTInferenceNode(Node):
                 for key, val in result.items()
                 if key not in ("action", "uncertainty")
             }
+            if obs_error is not None:
+                telemetry["observation_error"] = obs_error
+            elif observation is not None:
+                telemetry["image_age_ms"] = round(observation.image_age_sec * 1000.0, 2)
+                telemetry["state_age_ms"] = round(observation.state_age_sec * 1000.0, 2)
+                telemetry["dis_compute_ms"] = round(observation.dis_compute_ms, 2)
+                telemetry["flow_mean_intensity"] = round(observation.flow_mean_intensity, 2)
 
             if result["action"] is None:
                 self._publish_status("PREFILLING_OR_HANDOFF_MISSED", **telemetry)
                 return
 
-            # Note: physically_disabled intentionally only tags telemetry status;
-            # physical actuation gating belongs to act_command_filter_node.
+            if not self._logged_first_action:
+                self._logged_first_action = True
+                q_str = (
+                    np.array2string(observation.state, precision=3, suppress_small=True)
+                    if observation is not None
+                    else "N/A"
+                )
+                act_str = np.array2string(result["action"], precision=4, suppress_small=True)
+                self.get_logger().info(
+                    f"First ACT action published | q_robot={q_str} | "
+                    f"qdot_raw={act_str} | raw_norm={result['raw_action_l2_norm']:.4f} | "
+                    f"phys_norm={result['physical_action_l2_norm']:.4f} | "
+                    f"latency_ms={result['last_sampling_latency_sec'] * 1000.0:.1f} | "
+                    f"flow_mean={telemetry.get('flow_mean_intensity', 0.0):.2f}"
+                )
+
             self._publish_vector(self.raw_pub, result["action"])
             self._publish_vector(self.std_pub, result["uncertainty"])
 

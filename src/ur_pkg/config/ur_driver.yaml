@@ -26,10 +26,10 @@ ur_driver_node:
     singularity_stop_threshold: 0.018
 
     # If imitation learning-based controller.
-    #synchronize_with_filter: true
-    #warmup_allowed: false
-    #move_to_initial_on_start: true # true for learning-based control.
-    #init_joints: [0.0, 0.0, 0.0, 4.712, -4.722, -1.571]
+    synchronize_with_filter: true
+    warmup_allowed: false
+    move_to_initial_on_start: true # true for learning-based control.
+    init_joints: [0.0, 0.0, 0.0, 4.712, -4.722, -1.571]
 
     # Manual target-reaching
     #synchronize_with_filter: false
@@ -38,10 +38,10 @@ ur_driver_node:
     #init_joints: [-1.08,-0.494,-0.627,4.29,-3.54,-2.43]
 
     # IBVS-based hitting
-    synchronize_with_filter: false
-    warmup_allowed: false
-    move_to_initial_on_start: true # true for learning-based control.
-    init_joints: [-1.08,-0.494,-0.627,4.29,-3.54,-2.43]
+    #synchronize_with_filter: false
+    #warmup_allowed: false
+    #move_to_initial_on_start: true # true for learning-based control.
+    #init_joints: [-1.08,-0.494,-0.627,4.29,-3.54,-2.43]
     
     initial_move_speed: 0.5
     initial_move_acceleration: 0.5

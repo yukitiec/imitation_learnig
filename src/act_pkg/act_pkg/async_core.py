@@ -6,8 +6,7 @@ Implements:
   - Eq. (9)-(10) : L2 transition jump guard (d_t <= d_max)
   - Eq. (11)-(13): Finite-duration cubic smoothstep blending between overlapping chunks
 
-Note: Plans are anchored to monotonic observation-receipt time ``source_ns``, which
-approximates the observation origin without hardware camera-exposure calibration.
+Note: Plans are anchored to monotonic observation-receipt time ``source_ns``.
 Physical velocity and acceleration limits remain enforced downstream by the command filter.
 """
 from __future__ import annotations
@@ -51,7 +50,6 @@ class ObservationHistory:
                 self.clear()
                 raise ValueError("Non-increasing sensor timestamp encountered")
             if gap_ns > self.max_gap_ns:
-                # Drop stale history across long sensor dropouts.
                 self.clear()
         self.frames.append(frame)
 
@@ -74,6 +72,7 @@ class ActionPlan:
     uncertainty: np.ndarray          # Shape: (N_a, 6), ensemble std dev [rad/s]
     sampling_latency_sec: float
     generation: int
+    raw_action_l2_norm: float = 0.0
 
     def __post_init__(self) -> None:
         if self.source_ns < 0:
@@ -93,13 +92,7 @@ class ActionPlan:
 
 
 class ActionScheduler:
-    """Timestamp-aligned action chunk scheduler with smoothstep handoffs.
-
-    Guarantees:
-      1. Never replays expired actions (stamps past ``max_age_ns`` or chunk horizon).
-      2. Publishes at most once per nominal control slot ``floor(now_ns / period_ns)``.
-      3. Never interrupts an active smoothstep transition until it finishes.
-    """
+    """Timestamp-aligned action chunk scheduler with smoothstep handoffs."""
 
     def __init__(
         self,
@@ -138,7 +131,9 @@ class ActionScheduler:
         self.last_published_slot: int = -1
         self.total_discarded: int = 0
         self.rejected_jumps: int = 0
+        self.expired_candidates: int = 0
         self.handoffs: int = 0
+        self.last_handoff_status: str = "NONE"
 
     def index(self, plan: ActionPlan, now_ns: int) -> int:
         """Compute elapsed action index k_stale = floor((t_c - t_o) / dt) (Eq. 4)."""
@@ -156,10 +151,7 @@ class ActionScheduler:
         )
 
     def remaining(self, now_ns: int) -> int:
-        """Number of unconsumed executable actions remaining from ``now_ns`` onward (Eq. 6).
-
-        Accounts for whether the current control slot has already been published by ``pop()``.
-        """
+        """Number of unconsumed executable actions remaining from ``now_ns`` onward (Eq. 6)."""
         if not self.valid(self.active, now_ns):
             return 0
         assert self.active is not None
@@ -182,24 +174,31 @@ class ActionScheduler:
         self.pending = None
 
         if not self.valid(candidate, now_ns):
-            return 0, 0.0, False
-        if self.active is not None and candidate.source_ns <= self.active.source_ns:
+            self.expired_candidates += 1
+            self.last_handoff_status = (
+                f"CANDIDATE_EXPIRED(age={(now_ns - candidate.source_ns) * 1e-3:.1f}ms,"
+                f"idx={self.index(candidate, now_ns)}/{len(candidate.actions)})"
+            )
             return 0, 0.0, False
 
-        # Discard actions whose intended execution times have already elapsed.
+        if self.active is not None and candidate.source_ns <= self.active.source_ns:
+            self.last_handoff_status = "CANDIDATE_OLDER_THAN_ACTIVE"
+            return 0, 0.0, False
+
         k_stale = self.index(candidate, now_ns)
         jump_norm = 0.0
 
-        active_is_valid = self.valid(self.active, now_ns)
-        if active_is_valid:
+        if self.valid(self.active, now_ns):
             assert self.active is not None
             old_action = self.active.actions[self.index(self.active, now_ns)]
             new_action = candidate.actions[k_stale]
             jump_norm = float(np.linalg.norm(new_action - old_action))
 
-            # Reject replacement if trajectory disagreement exceeds d_max (Eq. 10).
             if jump_norm > self.max_transition_jump:
                 self.rejected_jumps += 1
+                self.last_handoff_status = (
+                    f"JUMP_REJECTED({jump_norm:.3f}>{self.max_transition_jump:.3f})"
+                )
                 return 0, jump_norm, False
 
             self.old = self.active
@@ -208,6 +207,7 @@ class ActionScheduler:
         self.active = candidate
         self.total_discarded += k_stale
         self.handoffs += 1
+        self.last_handoff_status = "ACCEPTED"
         return k_stale, jump_norm, True
 
     def pop(self, now_ns: int) -> dict[str, Any]:
@@ -217,7 +217,6 @@ class ActionScheduler:
 
         slot = now_ns // self.period_ns
         if slot <= self.last_slot:
-            # Guard against duplicate publication inside the same control slot.
             return self._build_result(None, None, now_ns, missed=False)
         self.last_slot = slot
 
@@ -244,7 +243,6 @@ class ActionScheduler:
         action = self.active.actions[active_idx].copy()
         variance = self.active.uncertainty[active_idx] ** 2
 
-        # Smoothstep transition blending across blend_steps * period_ns (Eqs. 11-13).
         blending = False
         alpha = 1.0
         if self.old is not None and self.transition_ns is not None:
@@ -331,4 +329,6 @@ class ActionScheduler:
             "blending": blending,
             "blend_alpha": alpha,
             "handoff_jump_norm": jump_norm,
+            "expired_candidates": self.expired_candidates,
+            "last_handoff_status": self.last_handoff_status,
         }

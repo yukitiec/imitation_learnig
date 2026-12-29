@@ -23,7 +23,7 @@ act_inference_node:
 act_command_filter_node:
   ros__parameters:
     control_rate_hz: 100.0
-    command_timeout_sec: 0.30
+    command_timeout_sec: 0.50 # default : 0.25
     action_lowpass_hz: 10.0
     maximum_joint_velocity: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
     maximum_joint_acceleration: [4.71, 4.71, 4.71, 4.71, 4.71, 4.71]

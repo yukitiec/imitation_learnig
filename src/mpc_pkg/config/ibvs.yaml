@@ -118,8 +118,8 @@ ibvs_control:
   covariance: 100.0
   min_joint_motion_rad: 0.002
   min_samples: 40
-  gain: 0.8
-  damping: 10.0
+  gain: 0.85 # default 0.8
+  damping: 9.0 # default 10.0
   max_joint_velocity_rad_s: 3.14
   tolerance_px: 5.0
 
@@ -166,4 +166,4 @@ adaptive_target:
   max_arrival_miss_px: 80 # default 12. not used now. how straight the trajectory is.
   max_tracks: 7 # max tracks in MOT.Caps the maximum number of simultaneous MOT track histories stored and curve-fitted per camera inside adaptive_target_node.
   max_missing_frames: 5 #how many consecutive tracking frames a track ID can disappear before its sample history is pruned (in addition to the time-based
-  hit_target_hold_margin_sec: 1.0 # how long to hold the target after expiration. Extra grace time added on top of the predicted ball arrival time once a flight is confirmed and the controller enters ACTIVE. Each accepted prediction updates the target and sets a commit deadline at roughly $t_{\text{arrival}} + 0.35\text{ s}$ 
+  hit_target_hold_margin_sec: 2.0 # how long to hold the target after expiration. Extra grace time added on top of the predicted ball arrival time once a flight is confirmed and the controller enters ACTIVE. Each accepted prediction updates the target and sets a commit deadline at roughly $t_{\text{arrival}} + 0.35\text{ s}$ 

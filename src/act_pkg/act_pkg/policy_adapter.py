@@ -1,12 +1,13 @@
 """Asynchronous LeRobot v0.4.x ACT inference adapter with AsyncDP scheduling.
 
 Architecture contract:
-  - A single dedicated worker thread owns all PyTorch/CUDA policy state and calls.
-  - The caller (ROS timer) drives ``tick()`` on the control clock without blocking.
+  - A single dedicated worker thread owns all PyTorch/CUDA policy calls.
+  - A dummy warmup pass runs once during ``__init__()`` so the first live tick
+    does not stall on cuDNN kernel compilation.
   - Saved LeRobot preprocessors and postprocessors are applied **exactly once** per
-    checkpoint for both the first action and all remaining actions in ``_action_queue``.
-  - Temporal ensembling checkpoints are explicitly rejected because asynchronous
-    chunk replacement + smoothstep blending owns temporal smoothing.
+    checkpoint for both the initial action and every queued chunk step.
+  - Temporal ensembling checkpoints are rejected because AsyncDP handles smoothing
+    via timestamp-aligned smoothstep transitions.
 """
 from __future__ import annotations
 
@@ -26,14 +27,12 @@ from .optflow import VALID_IMAGE_METHODS
 
 WEIGHT_FILENAMES = ("model.safetensors", "pytorch_model.bin", "model.pt", "model.pth")
 
-# Maps LeRobot observation feature keys to ObservationSnapshot attribute names.
 IMAGE_FEATURE_TO_ATTR: dict[str, str] = {
     "observation.images.left": "left_rgb",
     "observation.images.right": "right_rgb",
     "observation.images.left_flow": "left_flow",
     "observation.images.right_flow": "right_flow",
 }
-# Backward-compatible export alias.
 IMAGE_ATTRS = IMAGE_FEATURE_TO_ATTR
 
 LATENCY_HISTORY_WINDOW = 64
@@ -74,6 +73,7 @@ class AsyncACTPolicyAdapter:
         blend_steps: int = 3,
         max_transition_jump: float = 0.5,
         expected_state_dim: int | None = None,
+        warmup_on_init: bool = True,
     ) -> None:
         from lerobot.policies.act.modeling_act import ACTPolicy
         from lerobot.policies.factory import make_pre_post_processors
@@ -104,7 +104,6 @@ class AsyncACTPolicyAdapter:
             policy.reset()
             self.items.append((policy, preprocessor, postprocessor))
 
-        # Inspect and validate model I/O contracts from the primary checkpoint.
         primary_cfg = self.items[0][0].config
         self.n_action_steps: int = int(primary_cfg.n_action_steps)
         self.expected_state_dim: int = int(primary_cfg.input_features["observation.state"].shape[0])
@@ -136,7 +135,6 @@ class AsyncACTPolicyAdapter:
                 f"prefetch_remaining ({prefetch_remaining}) must be in [0, {self.n_action_steps})"
             )
 
-        # Verify all ensemble members share identical input/output contracts.
         for idx, (policy, _, _) in enumerate(self.items[1:], start=1):
             cfg = policy.config
             if (
@@ -149,6 +147,7 @@ class AsyncACTPolicyAdapter:
         self.prefetch_remaining = int(prefetch_remaining)
         self.estimated_latency = float(expected_sampling_latency_sec)
         self.prefetch_margin_sec = float(prefetch_margin_sec)
+        self.maximum_plan_age_ns = round(float(maximum_plan_age_sec) * 1.0e9)
         self.scheduler = ActionScheduler(
             action_rate_hz,
             maximum_plan_age_sec,
@@ -160,19 +159,31 @@ class AsyncACTPolicyAdapter:
         self._lock = RLock()
         self._future: Future[ActionPlan] | None = None
         self._generation: int = 0
-        self._latest: tuple[dict[str, torch.Tensor], int, int] | None = None
-        self._last_sensor_stamp: int | None = None
-        self._last_submitted_stamp: int | None = None
+        self._latest: tuple[dict[str, torch.Tensor], int, tuple[int, int]] | None = None
+        self._last_sensor_key: tuple[int, int] | None = None
+        self._last_submitted_key: tuple[int, int] | None = None
         self._latencies: list[float] = []
+        self._last_raw_norm: float = 0.0
         self._closed: bool = False
 
-    def _build_model_frame(self, observation: Any) -> dict[str, torch.Tensor]:
-        """Convert an ObservationSnapshot into unnormalized CPU tensors matching LeRobot format.
+        if warmup_on_init:
+            self._run_warmup()
 
-        Formatting contract:
-          - ``observation.state``    : float32 tensor of shape ``(1, state_dim)``
-          - ``observation.images.*`` : float32 tensor of shape ``(1, 3, H, W)`` in ``[0.0, 1.0]``
-        """
+    def _run_warmup(self) -> None:
+        """Run one dummy inference pass on the worker thread to warm CUDA/cuDNN kernels."""
+        dummy_frame: dict[str, torch.Tensor] = {
+            "observation.state": torch.zeros((1, self.expected_state_dim), dtype=torch.float32)
+        }
+        for key, (c, h, w) in self.expected_image_shapes.items():
+            dummy_frame[key] = torch.zeros((1, c, h, w), dtype=torch.float32)
+
+        future = self._pool.submit(self._sample_chunk, dummy_frame, 0, -1)
+        future.result()
+        for policy, _, _ in self.items:
+            policy.reset()
+
+    def _build_model_frame(self, observation: Any) -> dict[str, torch.Tensor]:
+        """Convert an ObservationSnapshot into unnormalized CPU tensors matching LeRobot format."""
         state = np.asarray(observation.state, dtype=np.float32)
         if state.shape != (self.expected_state_dim,) or not np.isfinite(state).all():
             raise ValueError(
@@ -202,15 +213,13 @@ class AsyncACTPolicyAdapter:
                     f"checkpoint expects {(expected_h, expected_w)}"
                 )
 
-            # Convert HWC uint8 [0, 255] -> CHW float32 [0.0, 1.0] with batch dimension.
-            tensor = (
+            frame[key] = (
                 torch.from_numpy(np.ascontiguousarray(image).copy())
                 .permute(2, 0, 1)
                 .to(dtype=torch.float32)
                 .div_(255.0)
                 .unsqueeze(0)
             )
-            frame[key] = tensor
 
         return frame
 
@@ -221,7 +230,8 @@ class AsyncACTPolicyAdapter:
         vector = tensor.detach().cpu().numpy().reshape(-1).astype(np.float64)
         if vector.shape != (ACTION_DOF,) or not np.isfinite(vector).all():
             raise RuntimeError(
-                f"Postprocessed ACT action invalid: shape={vector.shape}, finite={np.isfinite(vector).all()}"
+                f"Postprocessed ACT action invalid: shape={vector.shape}, "
+                f"finite={np.isfinite(vector).all()}"
             )
         return vector.copy()
 
@@ -234,15 +244,12 @@ class AsyncACTPolicyAdapter:
         """Worker-thread inference: run ensemble forward passes and unnormalize full chunks."""
         started = perf_counter()
         ensemble_chunks: list[np.ndarray] = []
+        raw_norms: list[float] = []
 
         with torch.inference_mode():
             for policy, preprocessor, postprocessor in self.items:
-                # Clear ACT's internal action queue before each full-chunk prediction.
-                # Only this single worker thread touches policy state.
                 policy.reset()
 
-                # Apply saved LeRobot preprocessor exactly once to cloned CPU inputs,
-                # then ensure tensors reside on the inference device.
                 cloned_inputs = {key: tensor.clone() for key, tensor in frame.items()}
                 processed = preprocessor(cloned_inputs)
                 processed = {
@@ -253,8 +260,6 @@ class AsyncACTPolicyAdapter:
                     if torch.is_tensor(value) and not torch.isfinite(value).all():
                         raise RuntimeError(f"Non-finite value produced by preprocessor for {key!r}")
 
-                # select_action() runs predict_action_chunk() on an empty queue, returns step 0,
-                # and leaves steps 1..(n_action_steps - 1) inside policy._action_queue.
                 first_raw_action = policy.select_action(processed)
                 queue = getattr(policy, "_action_queue", None)
                 if not isinstance(queue, deque) or len(queue) != self.n_action_steps - 1:
@@ -264,7 +269,9 @@ class AsyncACTPolicyAdapter:
                         f"found {len(queue) if isinstance(queue, deque) else type(queue)}"
                     )
 
-                # Apply saved LeRobot postprocessor exactly once to every step in the chunk.
+                raw_norms.append(float(torch.linalg.vector_norm(first_raw_action).item()))
+
+                # Apply saved postprocessor exactly once to every step in the chunk.
                 chunk_actions = [self._to_physical_action(postprocessor(first_raw_action))]
                 for _ in range(self.n_action_steps - 1):
                     queued_raw_action = queue.popleft()
@@ -276,7 +283,7 @@ class AsyncACTPolicyAdapter:
                 torch.cuda.synchronize(self.device)
 
         elapsed_sec = perf_counter() - started
-        stacked = np.stack(ensemble_chunks, axis=0)  # (M, N_a, 6)
+        stacked = np.stack(ensemble_chunks, axis=0)
         mean_actions = stacked.mean(axis=0)
         std_actions = (
             stacked.std(axis=0, ddof=1) if len(stacked) > 1 else np.zeros_like(mean_actions)
@@ -287,6 +294,7 @@ class AsyncACTPolicyAdapter:
             uncertainty=std_actions,
             sampling_latency_sec=elapsed_sec,
             generation=generation,
+            raw_action_l2_norm=float(np.mean(raw_norms)),
         )
 
     def _current_latency_estimate_sec(self) -> float:
@@ -304,41 +312,46 @@ class AsyncACTPolicyAdapter:
             if self._closed:
                 raise RuntimeError("AsyncACTPolicyAdapter has been closed")
 
-            # Cache the freshest validated sensor observation whenever its stamp advances.
-            if observation is not None and observation.stamp_ns != self._last_sensor_stamp:
-                obs_receipt_ns = getattr(observation, "receipt_ns", None)
-                if explicit_clock or obs_receipt_ns is None:
-                    anchor_ns = current_ns
-                else:
-                    # Clamp to current_ns to guarantee source_ns <= now_ns under monotonic clock.
-                    anchor_ns = min(int(obs_receipt_ns), current_ns)
-                self._latest = (
-                    self._build_model_frame(observation),
-                    anchor_ns,
-                    int(observation.stamp_ns),
+            if observation is not None:
+                sensor_key = (
+                    int(getattr(observation, "image_stamp_ns", observation.stamp_ns)),
+                    int(getattr(observation, "state_stamp_ns", observation.stamp_ns)),
                 )
-                self._last_sensor_stamp = int(observation.stamp_ns)
+                if sensor_key != self._last_sensor_key:
+                    obs_receipt_ns = getattr(observation, "receipt_ns", None)
+                    if explicit_clock or obs_receipt_ns is None:
+                        anchor_ns = current_ns
+                    else:
+                        anchor_ns = min(int(obs_receipt_ns), current_ns)
+                    self._latest = (
+                        self._build_model_frame(observation),
+                        anchor_ns,
+                        sensor_key,
+                    )
+                    self._last_sensor_key = sensor_key
 
             # Collect completed background inference if ready.
+            last_latency_sec = self._latencies[-1] if self._latencies else 0.0
             if self._future is not None and self._future.done():
                 completed_future = self._future
                 self._future = None
                 try:
                     plan = completed_future.result()
                 except Exception:
-                    # Allow immediate retry on the next tick instead of getting stuck.
-                    self._last_submitted_stamp = None
+                    self._last_submitted_key = None
                     raise
                 if plan.generation == self._generation:
                     self.scheduler.offer(plan)
                     self._latencies = (
                         self._latencies + [plan.sampling_latency_sec]
                     )[-LATENCY_HISTORY_WINDOW:]
+                    last_latency_sec = plan.sampling_latency_sec
+                    self._last_raw_norm = plan.raw_action_l2_norm
 
-            # Publish action for the current control slot (may perform smoothstep handoff).
+            # Publish action for the current control slot.
             result = self.scheduler.pop(current_ns)
 
-            # Trigger latency-aware asynchronous prefetch if remaining horizon <= N_p^eff.
+            # Dispatch latency-aware asynchronous prefetch when needed.
             latency_p95_sec = self._current_latency_estimate_sec()
             effective_prefetch = self.scheduler.effective_prefetch_threshold(
                 self.prefetch_remaining, latency_p95_sec, self.prefetch_margin_sec
@@ -353,18 +366,31 @@ class AsyncACTPolicyAdapter:
                     self.prefetch_margin_sec,
                 )
             ):
-                frame, anchor_ns, sensor_stamp = self._latest
-                if sensor_stamp != self._last_submitted_stamp:
-                    self._last_submitted_stamp = sensor_stamp
+                frame, anchor_ns, sensor_key = self._latest
+                obs_not_expired = (current_ns - anchor_ns) < self.maximum_plan_age_ns
+                # Always allow recovery submission if no active plan exists, even before
+                # the next camera frame arrives, as long as the cached observation is fresh.
+                should_submit = (
+                    sensor_key != self._last_submitted_key
+                    or (self.scheduler.active is None and obs_not_expired)
+                )
+                if should_submit and obs_not_expired:
+                    self._last_submitted_key = sensor_key
                     self._future = self._pool.submit(
                         self._sample_chunk, frame, anchor_ns, self._generation
                     )
 
+            phys_norm = (
+                float(np.linalg.norm(result["action"])) if result["action"] is not None else 0.0
+            )
             return {
                 **result,
                 "worker_running": self._future is not None,
                 "sampling_latency_sec": latency_p95_sec,
+                "last_sampling_latency_sec": last_latency_sec,
                 "effective_prefetch_threshold": effective_prefetch,
+                "raw_action_l2_norm": self._last_raw_norm,
+                "physical_action_l2_norm": phys_norm,
                 "total_discarded": self.scheduler.total_discarded,
                 "rejected_jumps": self.scheduler.rejected_jumps,
                 "handoffs": self.scheduler.handoffs,
@@ -383,9 +409,10 @@ class AsyncACTPolicyAdapter:
             self._generation += 1
             self.scheduler.reset()
             self._latest = None
-            self._last_sensor_stamp = None
-            self._last_submitted_stamp = None
+            self._last_sensor_key = None
+            self._last_submitted_key = None
             self._latencies.clear()
+            self._last_raw_norm = 0.0
             for policy, _, _ in self.items:
                 policy.reset()
 
@@ -396,5 +423,4 @@ class AsyncACTPolicyAdapter:
         self._pool.shutdown(wait=True, cancel_futures=True)
 
 
-# Backward-compatible class alias.
 ACTPolicyAdapter = AsyncACTPolicyAdapter
