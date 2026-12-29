@@ -4,19 +4,38 @@ force_act_inference_node:
     checkpoints: [/workspace/outputs/touch/step7_force_act/seed_0/checkpoints/best/]
     device: cuda
     executor_threads: 4
+    torch_num_threads: 2 # Limit PyTorch CPU threads to avoid starving OpenCV DIS / /q_robot / /ur_ft.
+
     inference_rate_hz: 60.0
-    prefetch_remaining: 1 # Fixed threshold; P95 latency may trigger earlier.
+
+    # Action chunk storage mode (switchable without code changes):
+    #   0 = Holistic full horizon (checkpoint chunk_size, via predict_action_chunk).
+    #       Prefetch still triggers on the nominal_action_steps cadence and smoothly
+    #       replaces the old plan as soon as the new one finishes; the extra tail
+    #       serves strictly as a safety cushion during GPU latency spikes.
+    #   >= nominal_action_steps = Custom intermediate buffer length.
+    plan_action_steps: 0
+    nominal_action_steps: 0 # 0 = checkpoint config.n_action_steps; set e.g. 6-10 to cap open-loop cadence.
+
+    use_amp: true
+    amp_dtype: auto # bfloat16 on Ampere+, float16 otherwise (auto-falls back to float32 on warmup failure).
+    warmup_iters: 3 # Settle cuDNN kernels and verify preprocessor/AMP compatibility before 60 Hz ticks.
+
+    prefetch_remaining: 2 # Fixed threshold; P95 latency may trigger earlier.
     expected_sampling_latency_sec: 0.02
     prefetch_margin_sec: 0.02
     blend_steps: 3 # Smoothstep transition, nominally 50 ms at 60 Hz.
     max_transition_jump: 0.5 # 6D joint velocity L2 difference [rad/s].
-    maximum_sampling_latency_sec: 0.15
-    maximum_plan_age_sec: 0.25
+    maximum_sampling_latency_sec: 0.25
+    maximum_plan_age_sec: 0.4
+
+    # Match checkpoint and converted dataset: none = two RGB, dis = two RGB + two DIS optical flow.
     image_processing_method: dis # Use none for RGB-only checkpoints.
     dis_baseline_frames: 3
     dis_preset: ULTRAFAST
     dis_max_visual_motion_px: 40.0 # Must match dataset conversion.
-    image_size: [512, 512]
+
+    image_size: [512, 512] # [width, height]
     maximum_image_age_sec: 0.10
     maximum_state_age_sec: 0.05
     physically_disabled: true
@@ -26,3 +45,6 @@ force_act_inference_node:
     calibration_max_torque_std: 0.05
     clip_force_newton: 200.0
     clip_torque_newton_meter: 20.0
+
+    reset_service_name: /act_policy/reset
+    reset_calibration_service_name: /force_policy/reset_calibration

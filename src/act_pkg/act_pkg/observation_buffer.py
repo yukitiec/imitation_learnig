@@ -1,17 +1,15 @@
 """Thread-safe ROS 2 sensor buffer with optional real-time DIS optical flow.
 
 Design notes:
-  - Baseline ACT consumes 6D robot joint angles (``/q_robot``) and synchronized
-    stereo images (``/camera/synchronized_images``).
+  - Baseline ACT (and baseline Diffusion/Flow) consumes 6D robot joint angles
+    (``/q_robot``) and synchronized stereo images (``/camera/synchronized_images``).
   - Camera and joint-state subscriptions should run in separate
     ``MutuallyExclusiveCallbackGroup`` instances with ``depth=1`` SensorData QoS:
       * Camera callbacks execute strictly in arrival order (preventing DIS
-        history resets from concurrent out-of-order threads) and drop old frames
-        rather than building backlog.
+        history races) and drop stale frames instead of building backlog.
       * High-rate 500 Hz ``/q_robot`` callbacks never wait on OpenCV DIS.
-  - ``snapshot()`` reads the ROS clock *inside* ``_data_lock`` and tolerates small
-    inter-node clock skew so 500 Hz state updates cannot trigger false future-timestamp
-    errors.
+  - A camera blackout gap guard clears stale DIS history after long pauses so
+    reconnected streams never compute flow against outdated frames.
 """
 from __future__ import annotations
 
@@ -57,7 +55,7 @@ class ObservationSnapshot:
 
 
 class ObservationBuffer:
-    """Latest-state, synchronized-camera buffer for baseline ACT deployment."""
+    """Latest-state, synchronized-camera buffer for baseline policy deployment."""
 
     def __init__(
         self,
@@ -101,6 +99,9 @@ class ObservationBuffer:
             raise ValueError("maximum_image_age_sec and maximum_state_age_sec must be positive")
         self._clock_skew_tolerance_sec = max(0.0, float(clock_skew_tolerance_sec))
 
+        # Reset DIS history if camera timestamps pause beyond a genuine blackout gap.
+        self._dis_max_gap_ns = round(max(0.25, 2.5 * self._max_image_age_sec) * 1.0e9)
+
         mode = str(image_processing_method).lower()
         if mode not in VALID_IMAGE_METHODS:
             raise ValueError(
@@ -124,8 +125,8 @@ class ObservationBuffer:
         self._latest_images: tuple[
             int,                                      # img_stamp_ns (ROS clock)
             int,                                      # img_receipt_ns (monotonic clock)
-            np.ndarray,                               # left_rgb
-            np.ndarray,                               # right_rgb
+            np.ndarray,                               # left_rgb (uint8 HWC)
+            np.ndarray,                               # right_rgb (uint8 HWC)
             tuple[np.ndarray, np.ndarray] | None,     # (left_flow, right_flow)
             float,                                    # dis_compute_ms
             float,                                    # flow_mean_intensity
@@ -162,6 +163,12 @@ class ObservationBuffer:
     def _stamp_to_ns(stamp: Any) -> int:
         return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
 
+    def reset_dis_history(self) -> None:
+        """Clear accumulated DIS frame history without disturbing active subscriptions."""
+        with self._dis_lock:
+            self._history.clear()
+            self._last_image_stamp_ns = None
+
     def _decode_rgb(self, image_msg: Any) -> np.ndarray:
         rgb = self._bridge.imgmsg_to_cv2(image_msg, desired_encoding="rgb8")
         if rgb.shape[:2] != (self._height, self._width):
@@ -190,11 +197,12 @@ class ObservationBuffer:
             dis_ms = 0.0
             flow_mean = 0.0
             with self._dis_lock:
-                if self._last_image_stamp_ns is not None and stamp_ns <= self._last_image_stamp_ns:
-                    # Only clear history on a genuine backward clock jump; ignore duplicates.
-                    if stamp_ns == self._last_image_stamp_ns:
+                if self._last_image_stamp_ns is not None:
+                    gap_ns = stamp_ns - self._last_image_stamp_ns
+                    if gap_ns == 0:
                         return
-                    self._history.clear()
+                    if gap_ns < 0 or gap_ns > self._dis_max_gap_ns:
+                        self._history.clear()
                 self._last_image_stamp_ns = stamp_ns
                 self._history.append((stamp_ns, left_rgb, right_rgb))
 
@@ -209,7 +217,6 @@ class ObservationBuffer:
                     flow_pair = (left_flow, right_flow)
 
             with self._data_lock:
-                # Never overwrite a newer camera pair with an older one.
                 if self._latest_images is None or stamp_ns >= self._latest_images[0]:
                     self._latest_images = (
                         stamp_ns,
@@ -244,8 +251,7 @@ class ObservationBuffer:
         with self._data_lock:
             image_entry = self._latest_images
             state_entry = self._latest_state
-            # Sample the ROS clock *inside* the lock so a concurrent 500 Hz /q_robot update
-            # cannot produce a timestamp newer than now_ros_ns.
+            # Sample the ROS clock inside the lock so 500 Hz /q_robot updates cannot race ahead.
             now_ros_ns = self._node.get_clock().now().nanoseconds
 
         if image_entry is None and state_entry is None:
@@ -275,7 +281,6 @@ class ObservationBuffer:
         image_age_sec = (now_ros_ns - img_stamp_ns) * 1.0e-9
         state_age_sec = (now_ros_ns - state_stamp_ns) * 1.0e-9
 
-        # Tolerate tiny inter-process ROS clock skew, but reject genuinely future stamps.
         if (
             image_age_sec < -self._clock_skew_tolerance_sec
             or state_age_sec < -self._clock_skew_tolerance_sec
@@ -297,9 +302,6 @@ class ObservationBuffer:
         left_flow, right_flow = (
             (None, None) if flow_pair is None else (flow_pair[0].copy(), flow_pair[1].copy())
         )
-
-        # Anchor plan timing to image receipt time (primary observation origin), bounded by
-        # state receipt time so source_ns stays aligned with the camera pair.
         receipt_ns = img_receipt_ns if img_receipt_ns > 0 else state_receipt_ns
 
         return ObservationSnapshot(

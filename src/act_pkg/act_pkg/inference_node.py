@@ -1,8 +1,12 @@
-"""ROS 2 AsyncACT inference node: RGB/DIS buffering, async GPU inference, smoothstep output.
+"""ROS 2 AsyncACT runtime node: RGB/DIS, AMP chunking, raw-only velocity output.
 
-This node publishes raw joint-velocity predictions to ``/learned_qdot_raw``.
-The separate ``act_command_filter_node`` owns arming, watchdogs, low-pass
-filtering, and physical joint velocity/acceleration limits.
+Safety boundary:
+  - This node publishes ONLY raw 6D joint velocities (``/learned_qdot_raw``),
+    uncertainty (``/learning_uncertainty``), and JSON diagnostics
+    (``/learning_controller/status``).
+  - The separate ``act_command_filter_node`` (``act_runner filter``) remains
+    solely responsible for arming, watchdogs, low-pass filtering, and physical
+    joint velocity/acceleration limits.
 """
 from __future__ import annotations
 
@@ -10,9 +14,11 @@ import json
 from collections.abc import Sequence
 from threading import Lock
 from time import monotonic
+from typing import Any
 
 import numpy as np
 import rclpy
+import torch
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
@@ -27,16 +33,16 @@ from .policy_adapter import AsyncACTPolicyAdapter
 
 
 class ACTInferenceNode(Node):
-    """Publishes timestamp-aligned, smoothstep-blended raw ACT velocity commands."""
+    """60 Hz asynchronous baseline ACT inference publisher."""
 
     def __init__(self) -> None:
         super().__init__("act_inference_node")
 
         # Separate mutually-exclusive groups:
         #   - _image_group: serializes /camera/synchronized_images so DIS never races out of order
-        #   - _state_group: runs 500 Hz /q_robot independently of DIS processing
-        #   - _timer_group: drives the 60 Hz AsyncDP action scheduler clock
-        #   - _service_group: handles /act_policy/reset
+        #   - _state_group: runs 500 Hz /q_robot independently of OpenCV DIS
+        #   - _timer_group: drives the 60 Hz action scheduler clock
+        #   - _service_group: handles policy reset requests
         self._image_group = MutuallyExclusiveCallbackGroup()
         self._state_group = MutuallyExclusiveCallbackGroup()
         self._timer_group = MutuallyExclusiveCallbackGroup()
@@ -49,13 +55,35 @@ class ACTInferenceNode(Node):
         if not checkpoints:
             raise ValueError("Parameter 'checkpoints' must contain at least one path")
 
+        self.policy_mode = str(self.declare_parameter("policy_mode", "baseline").value)
+        if self.policy_mode != "baseline":
+            raise ValueError(
+                f"act_pkg supports only policy_mode='baseline', got {self.policy_mode!r}; "
+                "use touch_pkg for force-conditioned or force-dreaming ACT."
+            )
+
         device = str(self.declare_parameter("device", "cuda").value)
         self.executor_threads = int(self.declare_parameter("executor_threads", 4).value)
+        torch_num_threads = int(self.declare_parameter("torch_num_threads", 2).value)
+
         rate_hz = float(self.declare_parameter("inference_rate_hz", 60.0).value)
-        prefetch_remaining = int(self.declare_parameter("prefetch_remaining", 1).value)
+        prefetch_remaining = int(self.declare_parameter("prefetch_remaining", 2).value)
+        plan_action_steps = int(self.declare_parameter("plan_action_steps", 0).value)
+        nominal_action_steps = int(self.declare_parameter("nominal_action_steps", 0).value)
+        use_amp = bool(self.declare_parameter("use_amp", True).value)
+        amp_dtype = str(self.declare_parameter("amp_dtype", "auto").value)
+        warmup_iters = int(self.declare_parameter("warmup_iters", 3).value)
+
+        expected_latency = float(
+            self.declare_parameter("expected_sampling_latency_sec", 0.02).value
+        )
+        prefetch_margin = float(self.declare_parameter("prefetch_margin_sec", 0.02).value)
+        blend_steps = int(self.declare_parameter("blend_steps", 3).value)
+        max_transition_jump = float(self.declare_parameter("max_transition_jump", 0.5).value)
         self.max_sampling_latency_sec = float(
             self.declare_parameter("maximum_sampling_latency_sec", 0.15).value
         )
+        max_plan_age = float(self.declare_parameter("maximum_plan_age_sec", 0.60).value)
         self.physically_disabled = bool(
             self.declare_parameter("physically_disabled", True).value
         )
@@ -65,6 +93,9 @@ class ACTInferenceNode(Node):
         max_image_age_sec = float(self.declare_parameter("maximum_image_age_sec", 0.10).value)
         max_state_age_sec = float(self.declare_parameter("maximum_state_age_sec", 0.05).value)
         image_mode = str(self.declare_parameter("image_processing_method", "none").value).lower()
+        reset_service_name = str(
+            self.declare_parameter("reset_service_name", "/act_policy/reset").value
+        )
 
         dis_config = DISConfig(
             enabled=(image_mode == "dis"),
@@ -75,37 +106,46 @@ class ACTInferenceNode(Node):
             ),
         )
 
-        if self.executor_threads < 2:
-            raise ValueError(f"executor_threads must be >= 2, got {self.executor_threads}")
-        if not np.isfinite(rate_hz) or rate_hz <= 0.0:
-            raise ValueError(f"inference_rate_hz must be finite and positive, got {rate_hz}")
-        if not np.isfinite(self.max_sampling_latency_sec) or self.max_sampling_latency_sec <= 0.0:
-            raise ValueError("maximum_sampling_latency_sec must be finite and positive")
+        if (
+            self.executor_threads < 2
+            or torch_num_threads < 1
+            or not np.isfinite(rate_hz)
+            or rate_hz <= 0.0
+            or not np.isfinite(self.max_sampling_latency_sec)
+            or self.max_sampling_latency_sec <= 0.0
+            or len(image_size) != 2
+            or min(image_size) <= 0
+        ):
+            raise ValueError("Invalid ACTInferenceNode runtime limits")
+
+        # Limit PyTorch CPU threads to avoid starving OpenCV DIS / 500 Hz /q_robot callbacks.
+        torch.set_num_threads(torch_num_threads)
 
         self.get_logger().info(
-            f"Initializing AsyncACT ({image_mode} mode, rate={rate_hz:.1f} Hz, device={device}) "
-            "and running CUDA warmup..."
+            f"Initializing AsyncACT ({image_mode} mode, rate={rate_hz:.1f} Hz, "
+            f"device={device}, use_amp={use_amp}/{amp_dtype}) and running warmup..."
         )
+        # Build adapter (including GPU warmup) BEFORE starting the 60 Hz timer.
         self.adapter = AsyncACTPolicyAdapter(
             checkpoints,
             device=device,
             prefetch_remaining=prefetch_remaining,
             image_processing_method=image_mode,
             action_rate_hz=rate_hz,
+            maximum_plan_age_sec=max_plan_age,
+            maximum_sampling_latency_sec=self.max_sampling_latency_sec,
+            expected_sampling_latency_sec=expected_latency,
+            prefetch_margin_sec=prefetch_margin,
+            blend_steps=blend_steps,
+            max_transition_jump=max_transition_jump,
+            plan_action_steps=plan_action_steps,
+            nominal_action_steps=nominal_action_steps,
+            use_amp=use_amp,
+            amp_dtype=amp_dtype,
+            warmup_iters=warmup_iters,
+            maximum_observation_gap_sec=max_image_age_sec,
             expected_state_dim=ACTION_DOF,
-            maximum_plan_age_sec=float(
-                self.declare_parameter("maximum_plan_age_sec", 0.25).value
-            ),
-            expected_sampling_latency_sec=float(
-                self.declare_parameter("expected_sampling_latency_sec", 0.08).value
-            ),
-            prefetch_margin_sec=float(
-                self.declare_parameter("prefetch_margin_sec", 0.02).value
-            ),
-            blend_steps=int(self.declare_parameter("blend_steps", 3).value),
-            max_transition_jump=float(
-                self.declare_parameter("max_transition_jump", 0.5).value
-            ),
+            logger=self.get_logger().info,
         )
 
         self.buffer = ObservationBuffer(
@@ -128,7 +168,7 @@ class ACTInferenceNode(Node):
 
         self.reset_srv = self.create_service(
             Trigger,
-            "/act_policy/reset",
+            reset_service_name,
             self._handle_reset,
             callback_group=self._service_group,
         )
@@ -140,16 +180,22 @@ class ACTInferenceNode(Node):
 
         self.get_logger().warning(
             "AsyncACT inference node ready (publishes raw velocities only; "
-            "arm act_command_filter_node and enable ur_driver_node to move robot)."
+            "keep act_command_filter_node disarmed during validation)."
         )
 
-    def _publish_status(self, state: str, **fields: object) -> None:
+    def _publish_status(self, state: str, **fields: Any) -> None:
+        payload = {
+            "state": state,
+            "policy_mode": self.policy_mode,
+            "ft_calibrated": True,
+            **fields,
+        }
         message = String()
-        message.data = json.dumps({"state": state, **fields}, allow_nan=False)
+        message.data = json.dumps(payload, allow_nan=False)
         self.status_pub.publish(message)
 
     @staticmethod
-    def _publish_vector(publisher: object, value: np.ndarray) -> None:
+    def _publish_vector(publisher: Any, value: np.ndarray) -> None:
         vector = np.asarray(value, dtype=np.float64)
         if vector.shape != (ACTION_DOF,) or not np.isfinite(vector).all():
             raise RuntimeError(f"Invalid 6D output vector: shape={vector.shape}")
@@ -164,7 +210,7 @@ class ACTInferenceNode(Node):
             self.adapter.reset()
             self._logged_first_action = False
         response.success = True
-        response.message = "AsyncACT plans and scheduler reset"
+        response.message = "AsyncACT plans, history, and scheduler reset"
         self._publish_status("RESET")
         return response
 
@@ -184,13 +230,14 @@ class ACTInferenceNode(Node):
             with self._adapter_lock:
                 result = self.adapter.tick(observation)
 
-            telemetry = {
+            telemetry: dict[str, Any] = {
                 key: val
                 for key, val in result.items()
                 if key not in ("action", "uncertainty")
             }
+            telemetry["obs_ready"] = observation is not None
             if obs_error is not None:
-                telemetry["observation_error"] = obs_error
+                telemetry["obs_error"] = obs_error
             elif observation is not None:
                 telemetry["image_age_ms"] = round(observation.image_age_sec * 1000.0, 2)
                 telemetry["state_age_ms"] = round(observation.state_age_sec * 1000.0, 2)
@@ -213,6 +260,8 @@ class ACTInferenceNode(Node):
                     f"First ACT action published | q_robot={q_str} | "
                     f"qdot_raw={act_str} | raw_norm={result['raw_action_l2_norm']:.4f} | "
                     f"phys_norm={result['physical_action_l2_norm']:.4f} | "
+                    f"plan={result['plan_action_steps']}/{result['max_plan_action_steps']} | "
+                    f"amp={result['amp_dtype']} | "
                     f"latency_ms={result['last_sampling_latency_sec'] * 1000.0:.1f} | "
                     f"flow_mean={telemetry.get('flow_mean_intensity', 0.0):.2f}"
                 )
@@ -220,19 +269,26 @@ class ACTInferenceNode(Node):
             self._publish_vector(self.raw_pub, result["action"])
             self._publish_vector(self.std_pub, result["uncertainty"])
 
-            if result["sampling_latency_sec"] > self.max_sampling_latency_sec:
+            if (
+                result.get("sampling_overrun", False)
+                or result["sampling_latency_sec"] > self.max_sampling_latency_sec
+            ):
                 self._publish_status("SAMPLING_OVERRUN", **telemetry)
-
-            ok_state = (
-                "INFERENCE_OK_DISABLED" if self.physically_disabled else "INFERENCE_OK_RAW_ONLY"
-            )
-            self._publish_status(ok_state, **telemetry)
+            else:
+                ok_state = (
+                    "INFERENCE_OK_DISABLED"
+                    if self.physically_disabled
+                    else "INFERENCE_OK_RAW_ONLY"
+                )
+                self._publish_status(ok_state, **telemetry)
 
         except Exception as error:
             self._publish_status("INFERENCE_BLOCKED", reason=str(error))
             self.get_logger().warning(f"ACT inference blocked: {error}")
 
     def destroy_node(self) -> bool:
+        if hasattr(self, "timer") and self.timer is not None:
+            self.timer.cancel()
         with self._adapter_lock:
             self.adapter.close()
         return super().destroy_node()

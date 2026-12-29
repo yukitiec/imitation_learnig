@@ -5,12 +5,16 @@ Design notes:
     and synchronized stereo images (``/camera/synchronized_images``).
   - Stationary F/T bias calibration runs on the incoming ``/ur_ft`` stream before
     clipping and concatenation into the 12D ``observation.state = [q_robot, cal_ft]``.
-    LeRobot's saved preprocessor then normalizes the 12D state and RGB/DIS images.
+    LeRobot's saved preprocessor (or ``FlowPolicy``'s embedded normalizer) then
+    normalizes the 12D state and RGB/DIS images.
   - Camera, joint-state, and wrench subscriptions should run in separate
     ``MutuallyExclusiveCallbackGroup`` instances with ``depth=1`` BEST_EFFORT QoS:
       * Camera frames execute strictly in arrival order (preventing DIS history wipes)
         and drop stale frames instead of queueing behind OpenCV DIS.
       * 500 Hz ``/q_robot`` and ``/ur_ft`` callbacks never wait on DIS computation.
+  - A camera blackout gap guard clears stale DIS history after extended stream pauses
+    so reconnected cameras never compute optical flow against outdated frames.
+  - Also reused directly by ``diffusion_pkg`` and ``flow_pkg`` force modes.
 """
 from __future__ import annotations
 
@@ -64,7 +68,7 @@ class ForceObservationSnapshot:
     """Immutable snapshot of synchronized stereo RGB/DIS, 6D joints, and calibrated 6D F/T.
 
     Attribute names match ``act_pkg.observation_buffer.ObservationSnapshot`` so
-    ``AsyncACTPolicyAdapter`` consumes it directly via duck typing.
+    ``AsyncACTPolicyAdapter``, ``AsyncDP``, and ``AsyncFlow`` consume it via duck typing.
     """
 
     stamp_ns: int
@@ -77,7 +81,7 @@ class ForceObservationSnapshot:
     wrench_age_sec: float = 0.0
     left_flow: np.ndarray | None = None       # Shape (H, W, 3), uint8 (DIS mode only)
     right_flow: np.ndarray | None = None      # Shape (H, W, 3), uint8 (DIS mode only)
-    receipt_ns: int | None = None             # Monotonic receipt timestamp for AsyncDP Eq. (4)
+    receipt_ns: int | None = None             # Monotonic receipt timestamp for Eq. (4)
     image_stamp_ns: int = 0
     state_stamp_ns: int = 0
     wrench_stamp_ns: int = 0
@@ -86,7 +90,7 @@ class ForceObservationSnapshot:
 
 
 class ForceObservationBuffer:
-    """Latest-state, synchronized-camera, calibrated-wrench buffer for Force ACT."""
+    """Latest-state, synchronized-camera, calibrated-wrench buffer for Force policies."""
 
     def __init__(
         self,
@@ -131,6 +135,9 @@ class ForceObservationBuffer:
         ):
             raise ValueError("Invalid image size or sensor freshness limit")
 
+        # Reset DIS history if camera timestamps pause beyond a genuine blackout gap.
+        self._dis_max_gap_ns = round(max(0.25, 2.5 * self._max_image_age_sec) * 1.0e9)
+
         mode = str(image_processing_method).lower()
         if mode not in VALID_IMAGE_METHODS:
             raise ValueError(
@@ -160,8 +167,8 @@ class ForceObservationBuffer:
         self._latest_images: tuple[
             int,                                      # img_stamp_ns (ROS clock)
             int,                                      # img_receipt_ns (monotonic clock)
-            np.ndarray,                               # left_rgb
-            np.ndarray,                               # right_rgb
+            np.ndarray,                               # left_rgb (uint8 HWC)
+            np.ndarray,                               # right_rgb (uint8 HWC)
             tuple[np.ndarray, np.ndarray] | None,     # (left_flow, right_flow)
             float,                                    # dis_compute_ms
             float,                                    # flow_mean_intensity
@@ -222,6 +229,12 @@ class ForceObservationBuffer:
         with self._data_lock:
             return None if self._bias is None else self._bias.copy()
 
+    def reset_dis_history(self) -> None:
+        """Clear accumulated DIS frame history without disturbing active subscriptions."""
+        with self._dis_lock:
+            self._history.clear()
+            self._last_image_stamp_ns = None
+
     def reset_calibration(self) -> None:
         """Clear stationary F/T bias; inference remains blocked until recalibration finishes."""
         with self._data_lock:
@@ -261,10 +274,12 @@ class ForceObservationBuffer:
             dis_ms = 0.0
             flow_mean = 0.0
             with self._dis_lock:
-                if self._last_image_stamp_ns is not None and stamp_ns <= self._last_image_stamp_ns:
-                    if stamp_ns == self._last_image_stamp_ns:
+                if self._last_image_stamp_ns is not None:
+                    gap_ns = stamp_ns - self._last_image_stamp_ns
+                    if gap_ns == 0:
                         return
-                    self._history.clear()
+                    if gap_ns < 0 or gap_ns > self._dis_max_gap_ns:
+                        self._history.clear()
                 self._last_image_stamp_ns = stamp_ns
                 self._history.append((stamp_ns, left_rgb, right_rgb))
 
