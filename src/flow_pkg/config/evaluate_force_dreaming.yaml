@@ -13,7 +13,7 @@ dataset:
 
 evaluation:
   checkpoints:
-    - /workspace/outputs/flow/force_dreaming/lambda_0.5/seed_0/checkpoints/best
+    - /workspace/outputs/flow/force_dreaming/lambda_0.1/seed_0/checkpoints/best
   device: cuda
   batch_size: 1
   # Same GELLO supervision and robot reconstruction conventions as ACT/DP.
@@ -33,6 +33,6 @@ evaluation:
   # Provide actual episode-to-position assignments, two per position.
   positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
   hit_csv: /workspace/datasets/raw/image_frame_index.csv
-  output: /workspace/outputs/flow/force_dreaming/lambda_0.5/evaluation/evaluation.json
+  output: /workspace/outputs/flow/force_dreaming/lambda_0.1/evaluation/evaluation.json
   overwrite: true
   torch_num_threads: 2

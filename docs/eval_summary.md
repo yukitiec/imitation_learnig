@@ -2,27 +2,22 @@
 ```bash
 chmod +x ~/imitation_ws/scripts/eval_all_models.sh
 # simply use "sudo" removes global variable
-cd ~/imitation_ws && sudo --preserve-env=WANDB_API_KEY,HF_TOKEN env MAX_PARALLEL=3 ./scripts/eval_all_models.sh
-```
-- Run designated model
-```bash
+chmod +x ~/imitation_ws/scripts/eval_all_models.sh
+
+# 1. Evaluate all 9 models sequentially with 2 threads (default OOM-safe settings)
 cd ~/imitation_ws && sudo --preserve-env=WANDB_API_KEY,HF_TOKEN \
-  env MODELS=force_dream_act \
   ./scripts/eval_all_models.sh
 
-# evaluate diffusion policy and flow matching.
+# 2. Evaluate selected models (including Diffusion wrench-only if desired)
 cd ~/imitation_ws && sudo --preserve-env=WANDB_API_KEY,HF_TOKEN \
-  env \
-  MODELS=baseline_cfm,force_cfm,force_dream_cfm,force_dream_act,force_dream_diffusion \
-  MAX_PARALLEL=1 \
+  env MODELS=force_dream_act,diffusion,force_diffusion,force_dream_diffusion,baseline_cfm,force_cfm,force_dream_cfm \
+  NUM_THREADS=2 \
   ./scripts/eval_all_models.sh
 
-# evaluate three models concurrently
-sudo --preserve-env=WANDB_API_KEY,HF_TOKEN \
-  env MODELS=force_act,force_dream_act,diffusion,force_diffusion,force_dream_diffusion,baseline_cfm,force_cfm,force_dream_cfm \
-  MAX_PARALLEL=1 \
+# 3. Evaluate a single model with stricter 1-thread cap if RAM is tight
+cd ~/imitation_ws && sudo --preserve-env=WANDB_API_KEY,HF_TOKEN \
+  env MODELS=force_dream_act NUM_THREADS=1 \
   ./scripts/eval_all_models.sh
-
 ```
 - model list
 ```text
@@ -121,20 +116,6 @@ diffusion_runner evaluate \
 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
 diffusion_runner wrench-evaluate \
   --config /workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml
-```
-- output
-```text
-evaluation_two_protocols/
-└── two_protocols/
-    ├── summary.json
-    ├── teacher_forced_actions.csv
-    ├── chunked_replay_actions.csv
-    ├── teacher_forced/
-    │   ├── episode_000101_joint_reconstruction.png
-    │   └── ...
-    └── chunked_replay/
-        ├── episode_000101_joint_reconstruction.png
-        └── ...
 ```
 
 - Baseline Conditional Flow Matching (CFM)
