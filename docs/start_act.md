@@ -64,7 +64,7 @@ act_runner train \
 ```bash
 cd ~/imitation_ws && python3 scripts/launch.py training -- \
   act_runner evaluate \
-  --config /workspace/src/act_pkg/config/evaluate_act_two_protocols.yaml
+  --config /workspace/src/act_pkg/config/evaluate_act_two_protocols.yamlc
 ```
 
 - **Cross-formulation & inter-model comparison (`evaluation_compare.py`)**

@@ -1,42 +1,123 @@
-"""Physical wrench forecast metrics and impact peak diagnostics.
+"""Physical wrench forecast metrics and impact-window peak diagnostics.
 
-Only compares forecasts for the same lead time (t+1). Peak timing is
-measured from the sampled prediction series, not from unobserved samples.
+Only compares predictions sharing the exact same lead time (``t + 1``).
+Force [N] and torque [Nm] are always summarized separately.
 """
 from __future__ import annotations
+
+from typing import Any
+
 import numpy as np
+from numpy.typing import ArrayLike
 
-AXES=('fx','fy','fz','tx','ty','tz')
+AXES: tuple[str, ...] = ("fx", "fy", "fz", "tx", "ty", "tz")
 
-def describe(values):
-    a=np.asarray(values,dtype=float).reshape(-1)
-    if not a.size or not np.isfinite(a).all():raise ValueError('Empty/nonfinite wrench errors')
-    return {'count':int(a.size),'q1':float(np.quantile(a,.25)),
-            'median':float(np.median(a)),'q3':float(np.quantile(a,.75)),
-            'q4_max':float(a.max()),'mean':float(a.mean()),
-            'mae':float(np.abs(a).mean()),'rmse':float(np.sqrt(np.square(a).mean()))}
 
-def evaluate_wrench(times,predicted,measured,hit_time,window=.5):
-    t=np.asarray(times,dtype=float);p=np.asarray(predicted,dtype=float);y=np.asarray(measured,dtype=float)
-    if t.ndim!=1 or p.shape!=y.shape or p.shape!=(len(t),6):raise ValueError('Expected time [T], wrench [T,6]')
-    if not np.isfinite(t).all() or not np.isfinite(p).all() or not np.isfinite(y).all() or np.any(np.diff(t)<=0):
-        raise ValueError('Invalid wrench series/timestamps')
-    results={}
-    for name,mask in [('overall',np.ones(len(t),bool)),('impact_pm0p5s',np.abs(t-hit_time)<=window)]:
-        if not mask.any():raise ValueError(f'No samples in {name}')
-        d=p[mask]-y[mask]
-        results[name]={'force_norm_error_N':describe(np.linalg.norm(d[:,:3],axis=1)),
-                       'torque_norm_error_Nm':describe(np.linalg.norm(d[:,3:],axis=1)),
-                       'components':{axis:describe(d[:,j]) for j,axis in enumerate(AXES)}}
-    mask=np.abs(t-hit_time)<=window
-    peaks={}
-    for label,sl,unit in [('force',slice(0,3),'N'),('torque',slice(3,6),'Nm')]:
-        a=np.linalg.norm(p[mask,sl],axis=1);b=np.linalg.norm(y[mask,sl],axis=1)
-        tt=t[mask];i=int(a.argmax());j=int(b.argmax())
-        peaks[label]={'predicted_magnitude':float(a[i]),'measured_magnitude':float(b[j]),
-            'signed_magnitude_error':float(a[i]-b[j]),'absolute_magnitude_error':float(abs(a[i]-b[j])),
-            'predicted_time_s':float(tt[i]),'measured_time_s':float(tt[j]),
-            'signed_timing_error_s':float(tt[i]-tt[j]),
-            'absolute_timing_error_s':float(abs(tt[i]-tt[j])),'unit':unit}
-    results['impact_peaks']=peaks
+def describe(values: ArrayLike) -> dict[str, int | float]:
+    """Compute quantile, mean, MAE, and RMSE summary statistics for wrench errors."""
+    arr = np.asarray(values, dtype=np.float64).reshape(-1)
+    if arr.size == 0 or not np.isfinite(arr).all():
+        raise ValueError("Cannot summarize empty or non-finite wrench errors")
+
+    q1, median, q3 = np.quantile(arr, [0.25, 0.50, 0.75])
+    return {
+        "count": int(arr.size),
+        "q1": float(q1),
+        "median": float(median),
+        "q3": float(q3),
+        "q4_max": float(arr.max()),
+        "mean": float(arr.mean()),
+        "mae": float(np.abs(arr).mean()),
+        "rmse": float(np.sqrt(np.mean(np.square(arr)))),
+    }
+
+
+def _summarize_window(error: np.ndarray) -> dict[str, Any]:
+    """Summarize force norm [N], torque norm [Nm], and signed per-axis errors."""
+    return {
+        "force_norm_error_N": describe(np.linalg.norm(error[:, :3], axis=1)),
+        "torque_norm_error_Nm": describe(np.linalg.norm(error[:, 3:], axis=1)),
+        "components": {
+            axis: describe(error[:, idx]) for idx, axis in enumerate(AXES)
+        },
+    }
+
+
+def _impact_peak_diagnostics(
+    window_times: np.ndarray,
+    window_pred: np.ndarray,
+    window_truth: np.ndarray,
+) -> dict[str, dict[str, float | str]]:
+    """Compare peak force/torque magnitude and peak timing within the impact window."""
+    peaks: dict[str, dict[str, float | str]] = {}
+    for label, axis_slice, unit in (
+        ("force", slice(0, 3), "N"),
+        ("torque", slice(3, 6), "Nm"),
+    ):
+        pred_norm = np.linalg.norm(window_pred[:, axis_slice], axis=1)
+        truth_norm = np.linalg.norm(window_truth[:, axis_slice], axis=1)
+        pred_peak_idx = int(pred_norm.argmax())
+        truth_peak_idx = int(truth_norm.argmax())
+
+        pred_mag = float(pred_norm[pred_peak_idx])
+        truth_mag = float(truth_norm[truth_peak_idx])
+        pred_time = float(window_times[pred_peak_idx])
+        truth_time = float(window_times[truth_peak_idx])
+
+        peaks[label] = {
+            "predicted_magnitude": pred_mag,
+            "measured_magnitude": truth_mag,
+            "signed_magnitude_error": pred_mag - truth_mag,
+            "absolute_magnitude_error": abs(pred_mag - truth_mag),
+            "predicted_time_s": pred_time,
+            "measured_time_s": truth_time,
+            "signed_timing_error_s": pred_time - truth_time,
+            "absolute_timing_error_s": abs(pred_time - truth_time),
+            "unit": unit,
+        }
+    return peaks
+
+
+def evaluate_wrench(
+    times: ArrayLike,
+    predicted: ArrayLike,
+    measured: ArrayLike,
+    hit_time: float,
+    window: float = 0.5,
+) -> dict[str, Any]:
+    """Evaluate physical 6D wrench forecasts overall and within ``hit_time +- window``."""
+    t_arr = np.asarray(times, dtype=np.float64)
+    pred = np.asarray(predicted, dtype=np.float64)
+    truth = np.asarray(measured, dtype=np.float64)
+
+    if t_arr.ndim != 1 or pred.shape != truth.shape or pred.shape != (len(t_arr), 6):
+        raise ValueError(
+            f"Expected times (T,) and wrench arrays (T, 6); got "
+            f"times={t_arr.shape}, pred={pred.shape}, truth={truth.shape}"
+        )
+    if (
+        len(t_arr) == 0
+        or not np.isfinite(t_arr).all()
+        or not np.isfinite(pred).all()
+        or not np.isfinite(truth).all()
+        or (len(t_arr) > 1 and np.any(np.diff(t_arr) <= 0.0))
+    ):
+        raise ValueError("Invalid or non-increasing wrench timestamps/series")
+
+    full_error = pred - truth
+    results: dict[str, Any] = {"overall": _summarize_window(full_error)}
+
+    impact_mask = np.abs(t_arr - float(hit_time)) <= float(window)
+    if np.any(impact_mask):
+        results["impact_pm0p5s"] = _summarize_window(full_error[impact_mask])
+        results["impact_peaks"] = _impact_peak_diagnostics(
+            t_arr[impact_mask],
+            pred[impact_mask],
+            truth[impact_mask],
+        )
+    else:
+        results["impact_pm0p5s"] = None
+        results["impact_peaks"] = None
+        results["note"] = "No replanning forecast within impact window"
+
     return results

@@ -67,7 +67,8 @@ python3 scripts/launch.py \
 ```bash
 # inside docker image
 # all the model is seed = 0
-act_runner evaluate --config /workspace/src/act_pkg/config/evaluate_act_two_protocols.yaml
+act_runner evaluate \
+  --config /workspace/src/act_pkg/config/evaluate_act_two_protocols.yamlc
 
 ## to suppress out-of-memory error
 cd /workspace && bash scripts/run_act_safe.sh /workspace/src/act_pkg/config/evaluate_act_two_protocols.yaml
@@ -80,6 +81,7 @@ MKL_NUM_THREADS=2 \
 OPENBLAS_NUM_THREADS=2 \
 touch_runner evaluate \
   --config /workspace/src/touch_pkg/config/evaluate_force_act.yaml \
+  --dataset-config /workspace/src/touch_pkg/config/dataset_force_act.yaml \
   --step7-config /workspace/src/touch_pkg/config/step7_force_act.yaml
 ```
 - Force-dreaming ACT
@@ -89,7 +91,9 @@ MKL_NUM_THREADS=2 \
 OPENBLAS_NUM_THREADS=2 \
 touch_runner dream-evaluate \
   --config /workspace/src/touch_pkg/config/evaluate_force_dreaming.yaml \
-  --dataset-config /workspace/src/touch_pkg/config/dataset_force_act.yaml
+  --dataset-config /workspace/src/touch_pkg/config/dataset_force_act.yaml \
+  --step7-config /workspace/src/touch_pkg/config/step7_force_act.yaml \
+  --wrench-mode inference_chunked
 ```
 
 - Baseline Diffusion
@@ -159,35 +163,3 @@ OPENBLAS_NUM_THREADS=2 \
 flow_runner evaluate \
   --config /workspace/src/flow_pkg/config/evaluate_force_dreaming.yaml
 ```
-
-```
-OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
-diffusion_runner evaluate \
-  --config /workspace/src/diffusion_pkg/config/evaluate_diffusion.yaml \
-&& \
-OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
-diffusion_runner evaluate \
-  --config /workspace/src/diffusion_pkg/config/evaluate_force_conditioned_diffusion.yaml \
-&& \
-OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
-diffusion_runner evaluate \
-  --config /workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml \
-&& \
-OMP_NUM_THREADS=2 \
-MKL_NUM_THREADS=2 \
-OPENBLAS_NUM_THREADS=2 \
-flow_runner evaluate \
-  --config /workspace/src/flow_pkg/config/evaluate_baseline.yaml \
-&& \
-OMP_NUM_THREADS=2 \
-MKL_NUM_THREADS=2 \
-OPENBLAS_NUM_THREADS=2 \
-flow_runner evaluate \
-  --config /workspace/src/flow_pkg/config/evaluate_force.yaml \
-&& \
-OMP_NUM_THREADS=2 \
-MKL_NUM_THREADS=2 \
-OPENBLAS_NUM_THREADS=2 \
-flow_runner evaluate \
-  --config /workspace/src/flow_pkg/config/evaluate_force_dreaming.yaml
-'''

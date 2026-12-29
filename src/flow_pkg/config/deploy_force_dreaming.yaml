@@ -2,17 +2,33 @@ flow_inference_node:
   ros__parameters:
     policy_mode: force_dreaming
     checkpoints:
-      - /workspace/outputs/flow/force_dreaming/lambda_0.1/seed_0/checkpoints/best/pretrained_model
+      - /workspace/outputs/flow/force_dreaming/lambda_0.5/seed_0/checkpoints/best/pretrained_model
     device: cuda
     executor_threads: 4
     inference_rate_hz: 60.0 # Nominal action-publication rate, not a guarantee.
+
+    # Action chunk storage mode (switchable without code changes):
+    #   0  = Holistic full horizon (horizon - n_obs_steps + 1 = 31 steps = 516.7 ms at 60 Hz).
+    #        Prefetch still triggers on the nominal checkpoint n_action_steps cadence and
+    #        smoothly replaces the old plan as soon as the new one finishes; the extra tail
+    #        is only consumed as a safety cushion during GPU latency spikes.
+    #   6 or 8 = Standard checkpoint n_action_steps mode (must be >= checkpoint n_action_steps).
+    #   n_action_steps..31 = Custom intermediate buffer length.
+    plan_action_steps: 0
+
+    num_inference_steps: 0 # 0 = checkpoint default ode_steps (e.g. 16); optionally 6-8 for lower latency.
+    use_amp: true
+    amp_dtype: auto # bfloat16 on Ampere+, float16 otherwise (auto-falls back to float32 on warmup failure).
+    warmup_iters: 3 # Discard first passes so cuDNN settles and P95 prefetch bootstraps cleanly.
+
     prefetch_remaining: 4 # Fixed minimum; measured P95 latency may trigger earlier.
     expected_sampling_latency_sec: 0.08 # Initial estimate until measured samples exist.
     prefetch_margin_sec: 0.02
     blend_steps: 3 # Smoothstep transition, nominally 50 ms at 60 Hz.
     max_transition_jump: 0.5 # 6D joint-velocity L2 difference [rad/s].
-    maximum_sampling_latency_sec: 0.15
-    maximum_plan_age_sec: 0.25
+    maximum_sampling_latency_sec: 0.45
+    maximum_plan_age_sec: 0.6
+
     # Match checkpoint and converted dataset: none = two RGB, dis = RGB + flow.
     image_processing_method: dis
     dis_baseline_frames: 3

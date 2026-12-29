@@ -141,46 +141,35 @@ ros2 run flow_pkg flow_infer \
   --params-file \
   /workspace/src/flow_pkg/config/deploy_force_dreaming.yaml
 
-# Terminal 3 : monitor the protocol
-ros2 topic echo \
-  /learning_controller/status
-
-## Important fields
-#queue_remaining=5, worker_running=false
-#queue_remaining=4, worker_running=false
-#queue_remaining=3, worker_running=false
-#queue_remaining=2, worker_running=true
-#queue_remaining=1, worker_running=true
-#queue_remaining=0, worker_running=true or false
-#queue_remaining=5, worker_running=false
-
-
-# Terminal 4: unchanged model-independent filter
-act_runner filter --ros-args --params-file /workspace/src/act_pkg/config/deploy_act.yaml
-
-# Terminal 5 : dashboard and camera handling
+#terminal 3 : Filter ACT commands
+act_runner filter \
+  --ros-args \
+  --params-file  /workspace/src/act_pkg/config/deploy_act.yaml
+  
+# Terminal 4: Dashboard, synchronized camera publishing, and logging
 ros2 launch cam_pkg \
   camera_pipeline.launch.py \
   camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml \
   consumer_config:=/workspace/src/cam_pkg/config/display_logger_qos.yaml \
   enable_logger:=true \
   enable_display:=true
+
+#terminal 5 : Safe robot enable sequence (after /learning_controller/status shows ft_calibrated=true
+#    and /learned_qdot_raw is steady at ~60 Hz)
+ros2 service call /learning_controller/reset_stop std_srvs/srv/Trigger "{}"
+ros2 service call /ur_driver/reset_software_stop std_srvs/srv/Trigger "{}"
+ros2 service call /learning_controller/arm std_srvs/srv/SetBool "{data: true}"
+ros2 service call /ur_driver/set_enabled std_srvs/srv/SetBool "{data: true}"
+ 
+# Disarm (immediately stops ur_driver_node speedJ)
+ros2 service call /learning_controller/arm std_srvs/srv/SetBool "{data: false}"
+
 ```
 
 - Terminal 6 : 
 	- Reset policy queues, and force calibration for force modes:
 ```bash
 ros2 service call /diffusion_policy/reset std_srvs/srv/Trigger "{}"
-```
-
-	- Arm only after status is healthy and raw actions are finite:
-```bash
-ros2 service call /learning_controller/reset_stop std_srvs/srv/Trigger "{}"
-ros2 service call /learning_controller/arm std_srvs/srv/SetBool "{data: true}"
-```
-	- Disarm:
-```bash
-ros2 service call /learning_controller/arm std_srvs/srv/SetBool "{data: false}"
 ```
 
 ## Known integration limitations
