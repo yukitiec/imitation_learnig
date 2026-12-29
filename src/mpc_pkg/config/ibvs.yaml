@@ -163,7 +163,7 @@ adaptive_target:
   # and measures the residual miss $\Vert{}\mathbf{d} - \mathbf{v}t\Vert{}$. 
   # The target is rejected as target_not_on_forward_motion if this miss exceeds 
   # $\max(\text{max\_arrival\_miss\_px},\; 0.15 \Vert{}\mathbf{d}\Vert{})$.
-  max_arrival_miss_px: 80 # default 12
+  max_arrival_miss_px: 80 # default 12. not used now. how straight the trajectory is.
   max_tracks: 7 # max tracks in MOT.Caps the maximum number of simultaneous MOT track histories stored and curve-fitted per camera inside adaptive_target_node.
   max_missing_frames: 5 #how many consecutive tracking frames a track ID can disappear before its sample history is pruned (in addition to the time-based
   hit_target_hold_margin_sec: 1.0 # how long to hold the target after expiration. Extra grace time added on top of the predicted ball arrival time once a flight is confirmed and the controller enters ACTIVE. Each accepted prediction updates the target and sets a commit deadline at roughly $t_{\text{arrival}} + 0.35\text{ s}$ 

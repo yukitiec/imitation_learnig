@@ -1,4 +1,4 @@
-"""Camera-selectable, prediction-gated hitting IBVS controller.
+"""Camera-selectable, prediction-gated multi-ball hitting IBVS controller.
 
 Supports `required_cam_ibvs` modes:
   - 'both'  : Requires calibrated Jacobian, racket tracking, and accepted ball
@@ -8,20 +8,27 @@ Supports `required_cam_ibvs` modes:
               with seamless fallback if one camera drops out mid-swing.
   - 'cam1' / 'cam2': Uses only the specified camera (2x6 IBVS).
 
-State machine:
-  IDLE       - Publishes no commands. Waits for /ibvs_hit/set_pre_enable(true).
-  PRE_ENABLE - Publishes zero joint velocity so the UR driver can be enabled.
-  ARMED      - Publishes zero velocity until consecutive valid ball predictions
-               confirm a flight on the required camera(s).
+Multi-ball episode state machine:
+  IDLE       - Publishes no velocity commands. Waits for /ibvs_hit/set_pre_enable(true).
+  PRE_ENABLE - Publishes zero joint velocity so the UR driver can enter VELOCITY mode.
+  ARMED      - Publishes zero joint velocity while waiting for consecutive valid ball
+               predictions on the required camera(s). Safely holds zero velocity
+               indefinitely between balls without disabling the UR driver.
   ACTIVE     - Drives the racket toward the confirmed intercept target(s).
-               Fresh predictions refine targets and extend commit deadlines;
-               brief loss of ball prediction near impact holds the committed
-               target until TARGET_REACHED or the commit deadline expires.
+               * Fresh predictions refine targets and extend commit deadlines.
+               * When TARGET_REACHED occurs, holds zero velocity at the intercept
+                 point until the ball passes (commit deadline expires).
+               * When the target commit deadline expires (or tracking/prediction
+                 drops out), transitions ACTIVE -> ARMED and publishes zero velocity
+                 so the robot stays enabled and ready for the next ball.
   STOPPING   - Publishes zero velocity and asynchronously disables the UR driver
-               until DISABLED mode is confirmed.
+               until DISABLED mode is confirmed. Executed ONLY on explicit service
+               deactivation (/ibvs_hit/set_active(false), /ibvs_hit/set_pre_enable(false)),
+               emergencies (driver/joint/Jacobian/control faults), or node shutdown.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
@@ -48,13 +55,18 @@ from mpc_pkg.ibvs.online_jacobian_estimator import JOINTS, OnlineJacobianEstimat
 
 CAMERAS = ("cam1", "cam2")
 VALID_CAMERA_MODES = ("both", "either", "cam1", "cam2")
-DRIVER_POSITIONING_MODES = ("INITIALIZING", "INITIAL_STOPPING", "WARMUP", "WARMUP_STOPPING")
+DRIVER_POSITIONING_MODES = (
+    "INITIALIZING",
+    "INITIAL_STOPPING",
+    "WARMUP",
+    "WARMUP_STOPPING",
+)
 ZERO_VELOCITY = np.zeros(6, dtype=float)
 NS_PER_SEC = 1_000_000_000
 
 
 def json_safe(value):
-    """Convert NumPy values to strict JSON-serializable Python types."""
+    """Convert NumPy scalars/arrays to strict JSON-serializable Python types."""
     if isinstance(value, np.ndarray):
         return json_safe(value.tolist())
     if isinstance(value, (bool, np.bool_)):
@@ -69,6 +81,47 @@ def json_safe(value):
     if isinstance(value, (list, tuple)):
         return [json_safe(v) for v in value]
     return value
+
+
+@dataclass
+class CameraPredictionState:
+    """Per-camera adaptive prediction and target-commitment state."""
+
+    valid_frames: int = 0
+    accepted: bool = False
+    reason: str = "NO_PREDICTION"
+    target_pixels: np.ndarray | None = None
+    arrival_sec: float | None = None
+    last_pred_mono: float | None = None
+    commit_deadline_mono: float | None = None
+
+    def reset(self) -> None:
+        self.valid_frames = 0
+        self.accepted = False
+        self.reason = "NO_PREDICTION"
+        self.target_pixels = None
+        self.arrival_sec = None
+        self.last_pred_mono = None
+        self.commit_deadline_mono = None
+
+    def clear_uncommitted(self, reason: str) -> None:
+        """Clear arming progress if this camera does not hold a committed target."""
+        self.accepted = False
+        self.reason = reason
+        if self.commit_deadline_mono is None:
+            self.valid_frames = 0
+            self.target_pixels = None
+            self.arrival_sec = None
+
+    def is_prediction_fresh(self, now_mono: float, max_age_sec: float) -> bool:
+        return self.last_pred_mono is not None and (now_mono - self.last_pred_mono) <= max_age_sec
+
+    def is_committed(self, now_mono: float) -> bool:
+        return (
+            self.target_pixels is not None
+            and self.commit_deadline_mono is not None
+            and now_mono <= self.commit_deadline_mono
+        )
 
 
 class IBVSHitControlNode(Node):
@@ -123,9 +176,6 @@ class IBVSHitControlNode(Node):
         )
 
         # Timing and safety gates.
-        # Keep end-to-end prediction latency distinct from MultiTrackPredictor's
-        # inter-frame gap (adaptive_target.max_tracking_age_sec) so normal
-        # vision + prediction processing time does not drop valid frames.
         self.control_hz = float(self.cfg["control_hz"])
         max_data_age = float(self.cfg["max_data_age_sec"])
         self.motion_image_age_sec = min(max_data_age, 0.35)
@@ -146,71 +196,72 @@ class IBVSHitControlNode(Node):
         self.prediction_tracking_lag_sec = max(self.prediction_max_age_sec, 0.25)
         self.time_min_sec = float(adaptive_cfg.get("time_min_to_target", 0.05))
         self.time_max_sec = float(adaptive_cfg.get("time_max_to_target", 2.0))
-        self.armed_timeout_sec = float(adaptive_cfg.get("hit_arm_timeout_sec", 15.0))
         self.required_prediction_frames = max(
             2, int(adaptive_cfg.get("hit_arm_valid_frames", 2))
         )
         self.target_hold_margin_sec = float(
-            adaptive_cfg.get("hit_target_hold_margin_sec", 0.35)
+            adaptive_cfg.get("hit_target_hold_margin_sec", 1.0)
         )
 
         self._validate_timing(raw_grace)
         self.tracking_loss_grace_sec = min(raw_grace, self.motion_image_age_sec)
 
-        # State machine & calibration
+        # State machine & episode counters
         self.phase = "IDLE"
         self.reason = "STARTUP"
         self.loaded_calibration = False
+        self.hit_cycle_count = 0
+        self.target_reached_in_cycle = False
 
         # UR driver state
         self.driver_enabled = False
-        self.driver_mode = None
-        self.last_driver_time_ns = None
-        self.last_mode_time_ns = None
-        self.last_joint_time_ns = None
+        self.driver_mode: str | None = None
+        self.last_driver_time_ns: int | None = None
+        self.last_mode_time_ns: int | None = None
+        self.last_joint_time_ns: int | None = None
 
-        # Racket tracking state (per frame)
-        self.last_image_time_ns = None
-        self.last_tracking_stamp_ns = None
-        self.latest_racket_pixels = None
+        # Racket tracking state
+        self.last_image_time_ns: int | None = None
+        self.last_tracking_stamp_ns: int | None = None
+        self.latest_racket_pixels: np.ndarray | None = None
         self.valid_cameras: tuple[str, ...] = ()
         self.tracking_valid = False
-        self.tracking_invalid_since = None
-        self.tracking_hold_since = None
-        self.tracking_hold_reason = None
+        self.tracking_invalid_since: float | None = None
+        self.tracking_hold_since: float | None = None
+        self.tracking_hold_reason: str | None = None
         self.consecutive_valid = 0
         self.cam1_found = False
         self.cam2_found = False
-        self.last_tracking_error = None
+        self.last_tracking_error: str | None = None
         self.detection_failures = 0
         self.tracking_parse_failures = 0
-        self.last_processing_ms = None
+        self.last_processing_ms: float | None = None
 
-        # Per-camera prediction & target commitment state.
-        # Storing state per camera allows `either` mode to arm and control on
-        # cam1 or cam2 independently without cross-camera resets.
-        self.manual_target_pixels = None
+        # Per-camera prediction & target commitment state
+        self.camera_state: dict[str, CameraPredictionState] = {
+            cam: CameraPredictionState() for cam in CAMERAS
+        }
+        self.manual_target_pixels: np.ndarray | None = None
         self.active_cameras: tuple[str, ...] = ()
-        self.prediction_stamp_ns = None
-        self.prediction_received_mono = None
+        self.prediction_stamp_ns: int | None = None
+        self.prediction_received_mono: float | None = None
         self.prediction_enabled = False
         self.prediction_reason = "NO_PREDICTION"
         self.accepted_target_updates = 0
         self.holding_committed_target = False
-        self._reset_prediction_state()
 
         # Control execution & stopping state
-        self.armed_since_mono = None
-        self.stop_started_mono = None
+        self.armed_since_mono: float | None = None
+        self.stop_started_mono: float | None = None
         self.disable_future = None
         self.disable_last_request_mono = -1e9
         self.disable_accepted = False
-        self.disable_error = None
+        self.disable_error: str | None = None
         self.last_command = ZERO_VELOCITY.copy()
-        self.last_command_ns = None
-        self.last_error_px = None
-        self.last_control_processing_ms = None
-        self.last_publish_mono = None
+        self.last_command_ns: int | None = None
+        self.last_error_px: float | None = None
+        self.last_control_processing_ms: float | None = None
+        self.last_publish_mono: float | None = None
         self.max_publish_gap_ms = 0.0
         self.last_armed_log_mono = 0.0
         self.last_disabled_pred_warn_mono = 0.0
@@ -262,14 +313,14 @@ class IBVSHitControlNode(Node):
             f"Hitting IBVS ready in IDLE | required_cam={self.required_cam_ibvs} | "
             f"calibrated_cameras={calibrated} | jacobian_ready={self._is_jacobian_ready()} | "
             f"pred_max_age={self.prediction_max_age_sec:.2f}s | "
-            f"required_pred_frames={self.required_prediction_frames}"
+            f"required_pred_frames={self.required_prediction_frames} | multi_ball=enabled"
         )
         if self.required_cam_ibvs == "either" and len(calibrated) == 1:
             missing = [c for c in CAMERAS if c not in calibrated]
             self.get_logger().warning(
                 f"required_cam_ibvs='either' but ONLY {calibrated} passed calibration thresholds "
                 f"(uncalibrated: {missing}, samples={self.estimator.camera_samples.tolist()}, "
-                f"ranks={self.estimator.camera_ranks}). Predictions on {missing} will be ignored!"
+                f"ranks={self.estimator.camera_ranks}). Predictions on {missing} will be ignored."
             )
 
     # -------------------------------------------------------------------------
@@ -277,15 +328,11 @@ class IBVSHitControlNode(Node):
     # -------------------------------------------------------------------------
 
     def _reset_prediction_state(self) -> None:
-        """Clear all per-camera prediction and target commitment state."""
-        self.camera_valid_pred_frames: dict[str, int] = {c: 0 for c in CAMERAS}
-        self.camera_pred_accepted: dict[str, bool] = {c: False for c in CAMERAS}
-        self.camera_pred_reason: dict[str, str] = {c: "NO_PREDICTION" for c in CAMERAS}
-        self.camera_target_pixels: dict[str, np.ndarray | None] = {c: None for c in CAMERAS}
-        self.camera_pred_times: dict[str, float | None] = {c: None for c in CAMERAS}
-        self.camera_last_pred_mono: dict[str, float | None] = {c: None for c in CAMERAS}
-        self.camera_target_deadlines: dict[str, float | None] = {c: None for c in CAMERAS}
+        """Clear all per-camera prediction counters and target commitments."""
+        for state in self.camera_state.values():
+            state.reset()
         self.holding_committed_target = False
+        self.prediction_reason = "NO_PREDICTION"
 
     @staticmethod
     def _parse_joint_limits(values) -> np.ndarray:
@@ -302,7 +349,6 @@ class IBVSHitControlNode(Node):
             self.prediction_max_age_sec,
             self.time_min_sec,
             self.time_max_sec,
-            self.armed_timeout_sec,
             self.target_hold_margin_sec,
         )
         if (
@@ -348,7 +394,7 @@ class IBVSHitControlNode(Node):
         max_age_sec: float,
         max_future_skew_sec: float = 0.02,
     ) -> bool:
-        """Check stamp freshness while tolerating minor inter-node clock jitter."""
+        """Check timestamp freshness while tolerating minor inter-node clock skew."""
         if stamp_ns is None:
             return False
         age_sec = (now_ns - stamp_ns) / NS_PER_SEC
@@ -376,13 +422,13 @@ class IBVSHitControlNode(Node):
         return bool(self._select_cameras_for_mode(self._calibrated_cameras()))
 
     def _select_cameras_for_mode(self, available: tuple[str, ...]) -> tuple[str, ...]:
-        """Filter an available camera tuple according to required_cam_ibvs."""
-        available = tuple(c for c in CAMERAS if c in available)
+        """Filter an available camera set according to required_cam_ibvs."""
+        ordered = tuple(c for c in CAMERAS if c in available)
         if self.required_cam_ibvs == "both":
-            return CAMERAS if len(available) == 2 else ()
+            return CAMERAS if len(ordered) == 2 else ()
         if self.required_cam_ibvs == "either":
-            return available
-        return (self.required_cam_ibvs,) if self.required_cam_ibvs in available else ()
+            return ordered
+        return (self.required_cam_ibvs,) if self.required_cam_ibvs in ordered else ()
 
     def _is_stamp_aligned_with_tracking(self, pred_stamp_ns: int) -> bool:
         if self.last_tracking_stamp_ns is None:
@@ -391,7 +437,7 @@ class IBVSHitControlNode(Node):
         return lag_sec <= self.prediction_tracking_lag_sec
 
     def _compute_commit_deadline(self, arrival_sec: float) -> float:
-        """Compute monotonic deadline until which a confirmed intercept stays valid."""
+        """Return monotonic deadline until which a confirmed intercept remains valid."""
         hold_duration = min(
             max(arrival_sec + self.target_hold_margin_sec, self.prediction_max_age_sec),
             self.time_max_sec + self.target_hold_margin_sec,
@@ -402,40 +448,45 @@ class IBVSHitControlNode(Node):
         """Return cameras ready to transition ARMED -> ACTIVE under required_cam_ibvs."""
         ready = []
         for cam in CAMERAS:
-            last_pred = self.camera_last_pred_mono[cam]
-            pred_fresh = last_pred is not None and (now_mono - last_pred) <= self.prediction_max_age_sec
+            st = self.camera_state[cam]
             if (
                 self._is_camera_calibrated(cam)
                 and cam in self.valid_cameras
-                and self.camera_target_pixels[cam] is not None
-                and self.camera_pred_times[cam] is not None
-                and pred_fresh
-                and self.camera_valid_pred_frames[cam] >= self.required_prediction_frames
+                and st.target_pixels is not None
+                and st.arrival_sec is not None
+                and st.is_prediction_fresh(now_mono, self.prediction_max_age_sec)
+                and st.valid_frames >= self.required_prediction_frames
             ):
                 ready.append(cam)
         return self._select_cameras_for_mode(tuple(ready))
 
-    def _committed_active_cameras(self, now_mono: float) -> tuple[str, ...]:
-        """Return calibrated cameras that still hold an unexpired committed target."""
-        committed = []
-        for cam in CAMERAS:
-            deadline = self.camera_target_deadlines[cam]
-            if (
-                self._is_camera_calibrated(cam)
-                and self.camera_target_pixels[cam] is not None
-                and deadline is not None
-                and now_mono <= deadline
-            ):
-                committed.append(cam)
-        return self._select_cameras_for_mode(tuple(committed))
+    def _committed_cameras(self, now_mono: float) -> tuple[str, ...]:
+        """Return calibrated cameras that currently hold an unexpired committed target."""
+        committed = tuple(
+            cam
+            for cam in CAMERAS
+            if self._is_camera_calibrated(cam) and self.camera_state[cam].is_committed(now_mono)
+        )
+        return self._select_cameras_for_mode(committed)
+
+    def _target_cameras(self, now_mono: float) -> tuple[str, ...]:
+        """Return cameras with either a committed target (ACTIVE) or fresh accepted target."""
+        if self.phase == "ACTIVE":
+            return self._committed_cameras(now_mono)
+        return tuple(
+            cam
+            for cam in CAMERAS
+            if self.camera_state[cam].target_pixels is not None
+            and self.camera_state[cam].is_prediction_fresh(now_mono, self.prediction_max_age_sec)
+        )
 
     def _assembled_target_vector(self) -> np.ndarray | None:
         """Assemble canonical 4-element [cam1_u, cam1_v, cam2_u, cam2_v] target vector."""
-        if all(self.camera_target_pixels[c] is None for c in CAMERAS):
+        if all(self.camera_state[c].target_pixels is None for c in CAMERAS):
             return None
         target_vec = np.full(4, np.nan, dtype=float)
         for cam in CAMERAS:
-            pt = self.camera_target_pixels[cam]
+            pt = self.camera_state[cam].target_pixels
             if pt is not None:
                 target_vec[rows((cam,))] = pt
         return target_vec
@@ -460,6 +511,8 @@ class IBVSHitControlNode(Node):
             self.phase = "IDLE"
             self.reason = "DRIVER_POSITIONING_OWNS_MOTION"
             self.active_cameras = ()
+            self._reset_prediction_state()
+            self.last_command[:] = 0.0
             self.last_command_ns = None
 
     def on_joint(self, msg: JointState) -> None:
@@ -550,39 +603,34 @@ class IBVSHitControlNode(Node):
                         "Call /ibvs/adaptive_target_enabled (data: true) or launch with "
                         "adaptive_target_enabled:=true."
                     )
-                self._reject_all_cameras("PREDICTION_DISABLED", fatal_in_active=True)
+                self._reject_all_cameras("PREDICTION_DISABLED", rearm_if_active=True)
                 return
 
             now_ns = self._now_ns()
             if not self._is_recent(stamp_ns, now_ns, self.prediction_max_age_sec):
                 age_ms = (now_ns - stamp_ns) / 1e6
                 self._reject_all_cameras(
-                    f"PREDICTION_STALE ({age_ms:.0f}ms > {self.prediction_max_age_sec*1000:.0f}ms)",
-                    fatal_in_active=False,
+                    f"PREDICTION_STALE ({age_ms:.0f}ms > {self.prediction_max_age_sec * 1000:.0f}ms)",
+                    rearm_if_active=False,
                 )
                 return
 
             if not self._is_stamp_aligned_with_tracking(stamp_ns):
-                self._reject_all_cameras("PREDICTION_TRACKING_MISMATCH", fatal_in_active=False)
+                self._reject_all_cameras("PREDICTION_TRACKING_MISMATCH", rearm_if_active=False)
                 return
 
             if self.phase in ("ARMED", "ACTIVE") and (
                 self.armed_since_mono is None or received_mono <= self.armed_since_mono
             ):
-                self._reject_all_cameras("PREDICTION_BEFORE_ARMING", fatal_in_active=False)
+                self._reject_all_cameras("PREDICTION_BEFORE_ARMING", rearm_if_active=False)
                 return
 
-            # Evaluate each camera independently so one camera failing never
-            # wipes out the other camera's confirmation count or committed target.
             cameras_payload = data.get("cameras", {})
             accepted_this_frame = []
             for cam in CAMERAS:
-                accepted, reason = self._evaluate_camera_prediction(
+                if self._evaluate_camera_prediction(
                     cam, cameras_payload.get(cam, {}), received_mono
-                )
-                self.camera_pred_accepted[cam] = accepted
-                self.camera_pred_reason[cam] = reason
-                if accepted:
+                ):
                     accepted_this_frame.append(cam)
 
             selected = self._select_cameras_for_mode(tuple(accepted_this_frame))
@@ -593,69 +641,68 @@ class IBVSHitControlNode(Node):
                     self.holding_committed_target = False
             else:
                 self.prediction_reason = (
-                    f"cam1={self.camera_pred_reason['cam1']}, "
-                    f"cam2={self.camera_pred_reason['cam2']}"
+                    f"cam1={self.camera_state['cam1'].reason}, "
+                    f"cam2={self.camera_state['cam2'].reason}"
                 )
                 if self.phase == "ACTIVE":
                     self.holding_committed_target = True
 
         except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
-            self._reject_all_cameras(f"PARSE_ERROR: {exc}", fatal_in_active=False)
+            self._reject_all_cameras(f"PARSE_ERROR: {exc}", rearm_if_active=False)
 
     def _evaluate_camera_prediction(
         self, camera: str, item: dict, received_mono: float
-    ) -> tuple[bool, str]:
-        """Validate and store a single camera's ball prediction."""
+    ) -> bool:
+        """Validate and store a single camera's adaptive ball prediction."""
+        st = self.camera_state[camera]
+
         if not self._is_camera_calibrated(camera):
-            self._clear_camera_uncommitted(camera)
-            return False, "UNCALIBRATED_CAMERA"
+            st.clear_uncommitted("UNCALIBRATED_CAMERA")
+            return False
 
         if not item.get("target_accepted"):
-            upstream_reason = item.get("rejection_reason") or "TARGET_NOT_ACCEPTED"
-            self._clear_camera_uncommitted(camera)
-            return False, str(upstream_reason)
+            upstream = str(item.get("rejection_reason") or "TARGET_NOT_ACCEPTED")
+            st.clear_uncommitted(upstream)
+            return False
 
         arrival = float(item["time_to_target_sec"])
         point = np.asarray(item["target"], dtype=float)
         if not math.isfinite(arrival) or not (self.time_min_sec < arrival <= self.time_max_sec):
-            self._clear_camera_uncommitted(camera)
-            return False, "ARRIVAL_OUTSIDE_WINDOW"
+            st.clear_uncommitted("ARRIVAL_OUTSIDE_WINDOW")
+            return False
 
         if point.shape != (2,) or not np.isfinite(point).all():
-            self._clear_camera_uncommitted(camera)
-            return False, "INVALID_TARGET_COORDS"
+            st.clear_uncommitted("INVALID_TARGET_COORDS")
+            return False
 
-        # Valid prediction for this camera.
-        self.camera_target_pixels[camera] = point.copy()
-        self.camera_pred_times[camera] = arrival
-        self.camera_last_pred_mono[camera] = received_mono
-        self.camera_valid_pred_frames[camera] += 1
+        st.accepted = True
+        st.reason = "ACCEPTED"
+        st.target_pixels = point.copy()
+        st.arrival_sec = arrival
+        st.last_pred_mono = received_mono
+        st.valid_frames += 1
 
-        if self.phase == "ACTIVE":
-            self.camera_target_deadlines[camera] = self._compute_commit_deadline(arrival)
+        # In ACTIVE mode, refine an already-committed camera immediately, or promote
+        # a newly confirmed camera once it meets required_prediction_frames.
+        if self.phase == "ACTIVE" and (
+            st.commit_deadline_mono is not None
+            or st.valid_frames >= self.required_prediction_frames
+        ):
+            st.commit_deadline_mono = self._compute_commit_deadline(arrival)
 
-        return True, "ACCEPTED"
+        return True
 
-    def _clear_camera_uncommitted(self, camera: str) -> None:
-        """Reset arming progress for a camera without erasing an ACTIVE committed target."""
-        if self.phase == "ACTIVE":
-            return
-        self.camera_valid_pred_frames[camera] = 0
-        self.camera_target_pixels[camera] = None
-        self.camera_pred_times[camera] = None
-
-    def _reject_all_cameras(self, reason: str, fatal_in_active: bool) -> None:
-        self.prediction_reason = reason
-        for cam in CAMERAS:
-            self.camera_pred_accepted[cam] = False
-            self.camera_pred_reason[cam] = reason
-            self._clear_camera_uncommitted(cam)
+    def _reject_all_cameras(self, reason: str, rearm_if_active: bool) -> None:
+        for st in self.camera_state.values():
+            st.clear_uncommitted(reason)
 
         if self.phase == "ACTIVE":
-            if fatal_in_active:
-                self._begin_stop(f"PREDICTION_INVALID: {reason}")
+            if rearm_if_active:
+                self._return_to_armed(f"PREDICTION_REARM: {reason}", self._now_ns())
             else:
                 self.holding_committed_target = True
+
+        self.prediction_reason = reason
 
     # -------------------------------------------------------------------------
     # Safety Gates
@@ -678,7 +725,8 @@ class IBVSHitControlNode(Node):
             return "JOINT_STATE_STALE"
         return None
 
-    def _driver_motion_failure(self, now_ns: int) -> str | None:
+    def _emergency_motion_failure(self, now_ns: int) -> str | None:
+        """Conditions that require stopping and disabling the UR driver."""
         if not self.driver_enabled:
             return "DRIVER_DISABLED"
         if not self._is_driver_fresh(now_ns):
@@ -749,28 +797,19 @@ class IBVSHitControlNode(Node):
             response.message = self.phase
             return response
 
-        failure = self._driver_motion_failure(self._now_ns())
+        now_ns = self._now_ns()
+        failure = self._emergency_motion_failure(now_ns)
         if self.phase != "PRE_ENABLE":
             failure = f"PHASE_{self.phase}"
 
         response.success = failure is None
         if response.success:
-            self.phase = "ARMED"
-            self.reason = "WAITING_FOR_VALID_FLIGHT"
-            self.armed_since_mono = monotonic()
-            self.prediction_stamp_ns = None
-            self.prediction_received_mono = None
-            self.active_cameras = ()
-            self.tracking_hold_since = None
-            self.tracking_hold_reason = None
-            self.last_command[:] = 0.0
-            self.last_command_ns = None
-            self._reset_prediction_state()
+            self.hit_cycle_count = 0
+            self._enter_armed("WAITING_FOR_VALID_FLIGHT", now_ns)
             response.message = "ARMED: holding zero velocity until confirmed ball flight"
             self.get_logger().info(
-                f"Transitioned PRE_ENABLE -> ARMED | mode={self.required_cam_ibvs} | "
-                f"calibrated={self._calibrated_cameras()} | timeout={self.armed_timeout_sec:.1f}s | "
-                f"pred_enabled={self.prediction_enabled}"
+                f"Transitioned PRE_ENABLE -> ARMED (multi-ball ready, "
+                f"pred_enabled={self.prediction_enabled})."
             )
         else:
             response.message = f"Rejected: {failure}"
@@ -783,7 +822,7 @@ class IBVSHitControlNode(Node):
         return response
 
     # -------------------------------------------------------------------------
-    # Motion Commands & Stop Handling
+    # State Transitions, Motion Commands & Emergency Stop
     # -------------------------------------------------------------------------
 
     def _publish_command(self, command: np.ndarray) -> None:
@@ -803,21 +842,42 @@ class IBVSHitControlNode(Node):
         self.last_command[:] = 0.0
         self.last_command_ns = now_ns
 
+    def _enter_armed(self, reason: str, now_ns: int) -> None:
+        """Enter ARMED state cleanly, holding zero velocity without disabling the UR driver."""
+        self.phase = "ARMED"
+        self.reason = reason
+        self.armed_since_mono = monotonic()
+        self.active_cameras = ()
+        self.target_reached_in_cycle = False
+        self.tracking_hold_since = None
+        self.tracking_hold_reason = None
+        self._reset_prediction_state()
+        self._hold_zero(now_ns)
+
+    def _return_to_armed(self, reason: str, now_ns: int) -> None:
+        """Finish or abort current intercept with zero velocity and prepare for the next ball."""
+        previous_phase = self.phase
+        self._enter_armed(reason, now_ns)
+        self.get_logger().info(
+            f"Transitioned {previous_phase} -> ARMED ({reason}) | "
+            f"holding zero velocity for next ball (completed_cycles={self.hit_cycle_count})."
+        )
+
     def _begin_stop(self, reason: str) -> None:
+        """Emergency or manual stop: command zero velocity and disable the UR driver."""
         if self.phase == "STOPPING":
             return
         self.reason = reason
         self.phase = "STOPPING"
         self.active_cameras = ()
-        for cam in CAMERAS:
-            self.camera_target_deadlines[cam] = None
-        self.holding_committed_target = False
+        self.target_reached_in_cycle = False
+        self._reset_prediction_state()
         self.last_command[:] = 0.0
         self.last_command_ns = None
         self.stop_started_mono = monotonic()
         self.disable_accepted = False
         self.disable_error = None
-        self.get_logger().warning(f"Hitting IBVS STOPPING: {reason}")
+        self.get_logger().warning(f"Hitting IBVS STOPPING (disabling driver): {reason}")
         self._request_driver_disable()
 
     def _request_driver_disable(self) -> None:
@@ -855,16 +915,19 @@ class IBVSHitControlNode(Node):
 
         self._request_driver_disable()
         if self.stop_started_mono is not None and monotonic() - self.stop_started_mono > 2.0:
-            self.get_logger().error("UR driver disable unconfirmed; retrying /ur_driver/set_enabled(false).")
+            self.get_logger().error(
+                "UR driver disable unconfirmed; retrying /ur_driver/set_enabled(false)."
+            )
             self.stop_started_mono = monotonic()
 
     def _handle_tracking_loss_grace(self, reason: str, now_ns: int) -> None:
+        """Hold zero velocity during brief marker loss; re-arm if grace window expires."""
         if self.tracking_hold_since is None:
             self.tracking_hold_since = monotonic()
             self.tracking_hold_reason = reason
         self._hold_zero(now_ns)
         if monotonic() - self.tracking_hold_since >= self.tracking_loss_grace_sec:
-            self._begin_stop(f"TRACKING_LOSS_TIMEOUT: {self.tracking_hold_reason}")
+            self._return_to_armed(f"TRACKING_LOSS_REARM: {self.tracking_hold_reason}", now_ns)
 
     # -------------------------------------------------------------------------
     # Main Control Loop
@@ -878,73 +941,84 @@ class IBVSHitControlNode(Node):
         self._hold_zero(now_ns)
 
     def _tick_armed(self, now_ns: int) -> None:
+        emergency = self._emergency_motion_failure(now_ns)
+        if emergency:
+            self._begin_stop(emergency)
+            return
+
         now_mono = monotonic()
-        driver_failure = self._driver_motion_failure(now_ns)
-        if driver_failure:
-            self._begin_stop(driver_failure)
-            return
-
-        if now_mono - self.armed_since_mono > self.armed_timeout_sec:
-            self._begin_stop("ARMED_TIMEOUT")
-            return
-
         tracking_failure = self._tracking_failure(now_ns)
+        recovery_pending = (
+            "TRACKING_RECOVERY_PENDING"
+            if self.consecutive_valid < self.valid_recovery_frames
+            else None
+        )
         pred_failure = self._prediction_arming_failure(now_mono)
         ready_cams = self._ready_arm_cameras(now_mono)
 
-        if (
-            tracking_failure is None
-            and pred_failure is None
-            and self.consecutive_valid >= self.valid_recovery_frames
-            and ready_cams
-        ):
-            # Commit per-camera target deadlines for every confirmed camera.
-            for cam in ready_cams:
-                self.camera_target_deadlines[cam] = self._compute_commit_deadline(
-                    self.camera_pred_times[cam]
-                )
+        gate_failure = (
+            tracking_failure
+            or recovery_pending
+            or pred_failure
+            or ("NO_READY_CONTROL_CAMERA" if not ready_cams else None)
+        )
+
+        if gate_failure is None:
+            self.hit_cycle_count += 1
             self.active_cameras = ready_cams
+            self.target_reached_in_cycle = False
             self.holding_committed_target = False
-            self.phase = "ACTIVE"
-            self.reason = "VALID_FLIGHT_CONFIRMED"
             self.tracking_hold_since = None
             self.tracking_hold_reason = None
+            for cam in ready_cams:
+                st = self.camera_state[cam]
+                st.commit_deadline_mono = self._compute_commit_deadline(st.arrival_sec)
 
-            committed_summary = {
-                c: {
-                    "target": np.round(self.camera_target_pixels[c], 1).tolist(),
-                    "arrival_s": round(self.camera_pred_times[c], 3),
-                }
+            self.phase = "ACTIVE"
+            self.reason = "VALID_FLIGHT_CONFIRMED"
+            arrivals = {
+                c: round(self.camera_state[c].arrival_sec, 3)
                 for c in ready_cams
+                if self.camera_state[c].arrival_sec is not None
             }
+            target_vec = self._assembled_target_vector()
+            target_log = np.round(target_vec, 1).tolist() if target_vec is not None else None
             self.get_logger().info(
-                f"Transitioned ARMED -> ACTIVE | cameras={ready_cams} | {committed_summary}"
+                f"Ball #{self.hit_cycle_count} confirmed: ARMED -> ACTIVE | "
+                f"cameras={self.active_cameras} | arrival={arrivals} | target={target_log}"
             )
             self._hold_zero(now_ns)
             return
 
-        # Periodic status so operator immediately sees why ARMED is still waiting.
-        if now_mono - self.last_armed_log_mono > 1.5:
+        # Periodic diagnostic while waiting for the next ball.
+        if now_mono - self.last_armed_log_mono > 2.0:
             self.last_armed_log_mono = now_mono
+            counts = {c: self.camera_state[c].valid_frames for c in CAMERAS}
             self.get_logger().info(
-                f"ARMED waiting | frames={self.camera_valid_pred_frames}/{self.required_prediction_frames} | "
-                f"racket_cams={self.valid_cameras} | calibrated={self._calibrated_cameras()} | "
-                f"pred_enabled={self.prediction_enabled} | "
-                f"track={tracking_failure or 'OK'} | pred={pred_failure or 'OK'}"
+                f"ARMED waiting (cycles={self.hit_cycle_count}): "
+                f"valid_pred={counts}/{self.required_prediction_frames} | "
+                f"gate={gate_failure} | pred_enabled={self.prediction_enabled} | "
+                f"racket_cams={self.valid_cameras}"
             )
         self._hold_zero(now_ns)
 
     def _tick_active(self, now_ns: int) -> None:
-        now_mono = monotonic()
-        driver_failure = self._driver_motion_failure(now_ns)
-        if driver_failure:
-            self._begin_stop(driver_failure)
+        emergency = self._emergency_motion_failure(now_ns)
+        if emergency:
+            self._begin_stop(emergency)
             return
 
-        # Determine which cameras still hold a valid committed target.
-        committed_cams = self._committed_active_cameras(now_mono)
+        now_mono = monotonic()
+
+        # Expire individual camera commitments once their flight deadline passes.
+        for st in self.camera_state.values():
+            if st.commit_deadline_mono is not None and now_mono > st.commit_deadline_mono:
+                st.commit_deadline_mono = None
+
+        committed_cams = self._committed_cameras(now_mono)
         if not committed_cams:
-            self._begin_stop("TARGET_HOLD_EXPIRED")
+            # Target expired: safely command zero velocity and re-arm for the next ball.
+            self._return_to_armed("TARGET_HOLD_EXPIRED", now_ns)
             return
 
         tracking_failure = self._tracking_failure(now_ns)
@@ -952,9 +1026,8 @@ class IBVSHitControlNode(Node):
             self._handle_tracking_loss_grace(tracking_failure, now_ns)
             return
 
-        # Intersect committed target cameras with live racket tracking cameras.
-        # In `either` mode this allows graceful fallback from ('cam1','cam2') -> ('cam2',)
-        # without aborting the swing if one camera loses the racket marker.
+        # Select cameras that have both an unexpired committed target and valid racket tracking.
+        # In 'either' mode this enables seamless fallback if one camera drops out mid-swing.
         usable_cams = self._select_cameras_for_mode(
             tuple(c for c in committed_cams if c in self.valid_cameras)
         )
@@ -968,7 +1041,7 @@ class IBVSHitControlNode(Node):
                 self.tracking_hold_since = None
                 self.tracking_hold_reason = None
             elif now_mono - self.tracking_hold_since >= self.tracking_loss_grace_sec:
-                self._begin_stop("TRACKING_RECOVERY_TIMEOUT")
+                self._return_to_armed("TRACKING_RECOVERY_REARM", now_ns)
             return
 
         if self.consecutive_valid < self.valid_recovery_frames:
@@ -977,16 +1050,20 @@ class IBVSHitControlNode(Node):
 
         if usable_cams != self.active_cameras:
             self.get_logger().info(
-                f"ACTIVE camera set updated: {self.active_cameras} -> {usable_cams}"
+                f"Active IBVS cameras updated: {self.active_cameras} -> {usable_cams}"
             )
             self.active_cameras = usable_cams
 
-        selected_rows = rows(usable_cams)
-        measured = self.latest_racket_pixels[selected_rows]
-        target = np.concatenate([self.camera_target_pixels[c] for c in usable_cams])
+        target_vec = self._assembled_target_vector()
+        if target_vec is None:
+            self._return_to_armed("TARGET_MISSING_REARM", now_ns)
+            return
 
+        selected_rows = rows(self.active_cameras)
         command, error_px, reached = self.controller.compute(
-            measured, target, self.estimator.J[selected_rows, :]
+            self.latest_racket_pixels[selected_rows],
+            target_vec[selected_rows],
+            self.estimator.J[selected_rows, :],
         )
         self.last_error_px = float(error_px) if error_px is not None else None
         command = np.asarray(command, dtype=float)
@@ -994,19 +1071,24 @@ class IBVSHitControlNode(Node):
             raise ValueError("Invalid IBVS command output")
 
         if reached:
-            self.get_logger().info(
-                f"Target reached on {usable_cams} (error={self.last_error_px:.2f} px)."
-            )
-            self._begin_stop("TARGET_REACHED")
+            # Hold zero velocity at the intercept point until this ball's commit deadline
+            # expires, then automatically re-arm for the next ball.
+            if not self.target_reached_in_cycle:
+                self.target_reached_in_cycle = True
+                self.get_logger().info(
+                    f"Ball #{self.hit_cycle_count} target reached "
+                    f"(error={self.last_error_px:.2f} px); holding position until deadline."
+                )
+            self.reason = "TARGET_REACHED_HOLDING"
+            self._hold_zero(now_ns)
             return
 
+        self.reason = "TRACKING_TARGET"
         command = np.clip(command, -self.velocity_limit, self.velocity_limit)
         if self.last_command_ns is not None:
             dt = min(max((now_ns - self.last_command_ns) / NS_PER_SEC, 0.0), 0.1)
             max_delta = self.acceleration_limit * dt
-            command = np.clip(
-                command, self.last_command - max_delta, self.last_command + max_delta
-            )
+            command = np.clip(command, self.last_command - max_delta, self.last_command + max_delta)
 
         self.last_command = command.copy()
         self.last_command_ns = now_ns
@@ -1041,43 +1123,43 @@ class IBVSHitControlNode(Node):
     def publish_status(self) -> None:
         now_ns = self._now_ns()
         now_mono = monotonic()
+
         hold_age_ms = (
             (now_mono - self.tracking_hold_since) * 1000.0
             if self.tracking_hold_since is not None
             else None
         )
-        active_deadlines = [
-            d for d in self.camera_target_deadlines.values() if d is not None
+        remaining_deadlines = [
+            max(0.0, (st.commit_deadline_mono - now_mono) * 1000.0)
+            for st in self.camera_state.values()
+            if st.commit_deadline_mono is not None and now_mono <= st.commit_deadline_mono
         ]
-        commit_remaining_ms = (
-            max(0.0, (max(active_deadlines) - now_mono) * 1000.0)
-            if active_deadlines
-            else None
-        )
-        target_cameras = tuple(
-            c for c in CAMERAS if self.camera_target_pixels[c] is not None
-        )
-        prediction_accepted = bool(
-            self._select_cameras_for_mode(
-                tuple(c for c in CAMERAS if self.camera_pred_accepted[c])
-            )
-        )
+        commit_remaining_ms = max(remaining_deadlines) if remaining_deadlines else None
+
+        accepted_cams = tuple(c for c in CAMERAS if self.camera_state[c].accepted)
+        prediction_accepted = bool(self._select_cameras_for_mode(accepted_cams))
+        pred_times = {
+            c: self.camera_state[c].arrival_sec
+            for c in CAMERAS
+            if self.camera_state[c].arrival_sec is not None
+        }
 
         report = {
             "phase": self.phase,
             "reason": self.reason,
+            "hit_cycle_count": self.hit_cycle_count,
+            "target_reached_in_cycle": self.target_reached_in_cycle,
             "driver_mode": self.driver_mode,
             "driver_enabled": self.driver_enabled,
             "driver_fresh": self._is_driver_fresh(now_ns),
             "pre_enable_failure": self._pre_enable_failure(now_ns) if self.phase == "IDLE" else None,
             "loaded_calibration": self.loaded_calibration,
-            "calibrated_cameras": self._calibrated_cameras(),
             "jacobian_ready": self._is_jacobian_ready(),
             "camera_samples": self.estimator.camera_samples,
             "camera_ranks": self.estimator.camera_ranks,
             "required_cam_ibvs": self.required_cam_ibvs,
             "valid_cameras": self.valid_cameras,
-            "target_cameras": target_cameras,
+            "target_cameras": self._target_cameras(now_mono),
             "active_cameras": self.active_cameras,
             "tracking_valid": self.tracking_valid,
             "tracking_error": self.last_tracking_error,
@@ -1094,19 +1176,18 @@ class IBVSHitControlNode(Node):
             "prediction_enabled": self.prediction_enabled,
             "prediction_accepted": prediction_accepted,
             "prediction_reason": self.prediction_reason,
-            "camera_prediction_reasons": self.camera_pred_reason,
-            "camera_valid_prediction_frames": self.camera_valid_pred_frames,
             "prediction_gate_failure": self._prediction_arming_failure(now_mono),
             "prediction_age_ms": (
                 (now_mono - self.prediction_received_mono) * 1000.0
                 if self.prediction_received_mono is not None
                 else None
             ),
-            "valid_prediction_frames": max(self.camera_valid_pred_frames.values()),
+            "camera_pred_accepted": {c: self.camera_state[c].accepted for c in CAMERAS},
+            "camera_pred_reason": {c: self.camera_state[c].reason for c in CAMERAS},
+            "camera_valid_pred_frames": {c: self.camera_state[c].valid_frames for c in CAMERAS},
+            "valid_prediction_frames": max(st.valid_frames for st in self.camera_state.values()),
             "required_prediction_frames": self.required_prediction_frames,
-            "prediction_time_to_target_sec": {
-                c: t for c, t in self.camera_pred_times.items() if t is not None
-            },
+            "prediction_time_to_target_sec": pred_times,
             "holding_committed_target": self.holding_committed_target,
             "target_commit_remaining_ms": commit_remaining_ms,
             "error_px": self.last_error_px,
@@ -1125,7 +1206,7 @@ class IBVSHitControlNode(Node):
             self.get_logger().error(f"Diagnostic serialization error: {exc}")
 
 
-# Preserve original class name alias in case any module imports IBVSControlNode.
+# Preserve alias if any external code imports IBVSControlNode.
 IBVSControlNode = IBVSHitControlNode
 
 
