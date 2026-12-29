@@ -1,7 +1,7 @@
 force_act_inference_node:
   ros__parameters:
     policy_mode: force_dreaming
-    checkpoints: [/workspace/outputs/touch/step8_force_dreaming/lambda_0.01/seed_0/checkpoints/last/pretrained_model]
+    checkpoints: [/workspace/outputs/touch/step8_force_dreaming/lambda_0.1/seed_0/checkpoints/best]
     device: cuda
     executor_threads: 4
     inference_rate_hz: 60.0

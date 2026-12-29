@@ -18,7 +18,7 @@ data_logger_node:
 
 display_node:
   ros__parameters:
-    dashboard_video: /workspace/datasets/runtime_logs/fforce_dreaming_diffusion_test_000001/dashboard.mp4
+    dashboard_video: /workspace/datasets/runtime_logs/act_force_conditioned/dashboard.mp4
     dashboard_fps: 30
     history_samples: 300
     show_window: false

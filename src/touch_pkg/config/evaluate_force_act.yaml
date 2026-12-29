@@ -26,4 +26,4 @@ evaluation:
   hit_csv: /workspace/datasets/raw/image_frame_index.csv
   positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
   output_directory: /workspace/outputs/touch/step7_force_act/evaluation_two_protocols
-  overwrite: false
+  overwrite: true

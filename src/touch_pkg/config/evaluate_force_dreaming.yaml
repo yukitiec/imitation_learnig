@@ -5,7 +5,7 @@ dataset:
   fps: 60
 evaluation:
   checkpoints:
-    - /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/seed_0/checkpoints/best
+    - /workspace/outputs/touch/step8_force_dreaming/lambda_0.1/seed_0/checkpoints/best
   training_stats_root: /workspace/datasets/lerobot/ur5e_batting_force_train
   device: cuda
   execution_steps: 8
@@ -26,6 +26,6 @@ evaluation:
   action_abs_limits: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
   hit_csv: /workspace/datasets/raw/image_frame_index.csv
   positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
-  output_directory: /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/evaluation_two_protocols
+  output_directory: /workspace/outputs/touch/step8_force_dreaming/lambda_0.1/evaluation_two_protocols
   overwrite: true
   # Wrench diagnostic uses recorded future actions in ACT VAE, not deployment inference.

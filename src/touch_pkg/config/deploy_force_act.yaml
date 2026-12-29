@@ -1,7 +1,7 @@
 force_act_inference_node:
   ros__parameters:
     policy_mode: force_conditioned
-    checkpoints: [/workspace/outputs/touch/step7_force_act/seed_0/checkpoints/last/pretrained_model]
+    checkpoints: [/workspace/outputs/touch/step7_force_act/seed_0/checkpoints/best/]
     device: cuda
     executor_threads: 4
     inference_rate_hz: 60.0

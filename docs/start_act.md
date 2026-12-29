@@ -170,7 +170,7 @@ ros2 launch cam_pkg \
   camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml \
   consumer_config:=/workspace/src/cam_pkg/config/display_logger_qos.yaml \
   enable_logger:=true \
-  enable_display:=true
+  enable_display:=false
 
 # Terminal 5: Policy reset & filter arm/disarm controls
 # Step 5a: Clear any prior latched stops
