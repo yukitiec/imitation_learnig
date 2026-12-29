@@ -2,18 +2,33 @@ diffusion_inference_node:
   ros__parameters:
     policy_mode: baseline
     checkpoints:
-      - /workspace/outputs/diffusion/baseline/seed_0/checkpoints/best/pretrained_model
+      - /workspace/outputs/diffusion/baseline/seed_0/checkpoints/best
     device: cuda
     executor_threads: 4
     inference_rate_hz: 60.0
-    prefetch_remaining: 8 # Start no later than 8 remaining actions.
+    prefetch_remaining: 4 # Start no later than 8 remaining actions.
     expected_sampling_latency_sec: 0.11 # Initial estimate, replaced by measured P95.
     prefetch_margin_sec: 0.02
+
     # Smoothstep transition from old to timestamp-aligned new action plan.
     blend_steps: 3 # 50 ms at 60 Hz; experimental starting value.
     max_transition_jump: 0.5 # Maximum 6D joint-velocity L2 difference [rad/s].
-    maximum_sampling_latency_sec: 0.15
-    maximum_plan_age_sec: 0.25
+     # Action chunk storage mode (switchable without code changes):
+    #   0  = Holistic full horizon (horizon - n_obs_steps + 1 = 31 steps = 516.7 ms at 60 Hz).
+    #        Prefetch still triggers on the nominal 8-step cadence and smoothly replaces
+    #        the old plan as soon as the new one finishes; the extra tail is only used
+    #        as a cushion during latency spikes.
+    #   8  = Standard checkpoint n_action_steps mode (8 steps = 133.3 ms at 60 Hz).
+    #   8..31 = Custom intermediate buffer length.
+    plan_action_steps: 8 # 0 = use full denoised horizon (31 steps = 516.7 ms at 60 Hz)
+
+    num_inference_steps: 0 # 0 = checkpoint default (8); optionally 4-6 if more headroom is needed.
+    use_amp: true # Automatic Mixed Precision (AMP) on CUDA during the Diffusion Policy's denoising step
+    # PyTorch automatically runs compute-heavy layers (like the ResNet18 vision encoder convolutions and U-Net linear/conv layers) in 16-bit
+    amp_dtype: auto # bfloat16 on Ampere+, float16 otherwise
+    warmup_iters: 5 # Discard first passes so cuDNN settles and P95 prefetch bootstraps cleanly.
+    maximum_sampling_latency_sec: 0.3
+    maximum_plan_age_sec: 0.5
     image_processing_method: dis # Set none for RGB-only checkpoints.
     dis_baseline_frames: 3
     dis_preset: ULTRAFAST

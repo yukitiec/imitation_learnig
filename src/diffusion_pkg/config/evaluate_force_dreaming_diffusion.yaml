@@ -10,7 +10,7 @@ dataset:
 
 evaluation:
   checkpoints:
-    - /workspace/outputs/diffusion/force_dreaming/lambda_0.5/seed_0/checkpoints/last
+    - /workspace/outputs/diffusion/force_dreaming/lambda_0.1/seed_0/checkpoints/last
   device: cuda
   batch_size: 1
   num_workers: 0
@@ -18,6 +18,9 @@ evaluation:
   plot_samples: 2000
   horizon: 32
   execution_steps: 8
+  noise_seeds: [0, 1, 2, 3, 4]
+  batched_noise_sampling: true
+  wrench_mode: chunked # "chunked", "one_step"
 
   # Evaluation	Default reference	Alternative
   # Action velocity prediction	q_gello	q_robot
@@ -34,6 +37,6 @@ evaluation:
   # hitting timing.
   hit_csv: /workspace/datasets/raw/image_frame_index.csv
   positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
-  output_directory: /workspace/outputs/diffusion/force_dreaming/lambda_0.5/evaluation_two_protocols
-  overwrite: false
+  output_directory: /workspace/outputs/diffusion/force_dreaming/lambda_0.1/evaluation_two_protocols
+  overwrite: true
   evaluate_force_head: true

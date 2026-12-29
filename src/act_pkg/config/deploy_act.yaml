@@ -9,7 +9,7 @@ act_inference_node:
     prefetch_margin_sec: 0.02
     blend_steps: 3 # Smoothstep transition, nominally 50 ms at 60 Hz.
     max_transition_jump: 0.5 # 6D joint velocity L2 difference [rad/s].
-    maximum_sampling_latency_sec: 0.15
+    maximum_sampling_latency_sec: 0.15 # 0.15 is sufficient for ACT, but not for DP
     maximum_plan_age_sec: 0.25
     image_processing_method: dis # Use none for RGB-only checkpoints.
     dis_baseline_frames: 3
@@ -23,7 +23,7 @@ act_inference_node:
 act_command_filter_node:
   ros__parameters:
     control_rate_hz: 100.0
-    command_timeout_sec: 0.50 # default : 0.25
+    command_timeout_sec: 1.0 # default : 0.25
     action_lowpass_hz: 10.0
     maximum_joint_velocity: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
     maximum_joint_acceleration: [4.71, 4.71, 4.71, 4.71, 4.71, 4.71]

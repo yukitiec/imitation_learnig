@@ -13,6 +13,8 @@ evaluation:
   torch_num_threads: 2
   plot_samples: 2000
   execution_steps: 8 # match the train settings.
+  noise_seeds: [0, 1, 2, 3, 4]
+  batched_noise_sampling: true
 
   # Evaluation	Default reference	Alternative
   # Action velocity prediction	q_gello	q_robot
@@ -28,5 +30,5 @@ evaluation:
   hit_csv: /workspace/datasets/raw/image_frame_index.csv
   positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
   output_directory: /workspace/outputs/diffusion/force_conditioned/evaluation_two_protocols
-  overwrite: false
+  overwrite: true
   evaluate_force_head: false

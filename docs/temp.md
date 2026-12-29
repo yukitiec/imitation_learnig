@@ -41,422 +41,84 @@ maximum_sampling_latency_sec: 0.15
 - **Refactoring Process**
 	- I will refactor each package one by one.
 		1. (DONE; both evaluation and deployment work well.)`act_pkg` 	: ACT-based model.
-		2. (Now we are here) `touch_pkg`	: ACT-based model.
-		3. `diffusion_pkg`	: Temporal U-net based model with DDIM sampling.
-		4. `flow_pkg`		: Temporal U-net based model with ODE sampling.
-	- I will proceed with 2. `touch_pkg` refactoring. Please follow the revision procedures of `act_pkg`
+		2. (DONE; both evaluation and deployment work well.) `touch_pkg`	: ACT-based model.
+		3. (DONE; both evaluation and deployment work well.) `diffusion_pkg`	: Temporal U-net based model with DDIM sampling.
+		4. (NOW we are here) `flow_pkg`		: Temporal U-net based model with ODE sampling.
+	- I will proceed with 4. `flow_pkg` refactoring. Please follow the revision procedures of `act_pkg`, `touch_pkg` and `diffusion_pkg`.
 
 
-## TOUCH command list
+## Conditional flow matching command list
 ```markdown
-# Start Force Dreaming ACT
-
-## Force-conditioned ACT
-- Baseline ACT:
-  - raw CSV
-  → act_runner convert
-  → observation.state=[q_robot]
-  → /datasets/lerobot/ur5e_batting_ximea_train
-
-- Force ACT:
-  - raw CSV
-  → touch_runner prepare
-  → calibrated q_robot+F/T NPZ
-  → touch_runner convert
-  → observation.state=[q_robot, calibrated F/T]
-  → /datasets/lerobot/ur5e_batting_force_train
-### Start docker image
+## Evaluate (training container)
 
 ```bash
-# runtime
-cd ~/imitation_ws && python3 scripts/launch.py \
-  runtime \
-  --name imitation_runtime_touch_build \
-  --keep
+# Baseline
+flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_baseline.yaml
 
-#training
-cd ~/imitation_ws && python3 scripts/launch.py \
-  training \
-  --name imitation_training_touch \
-  --keep
+# Force-conditioned
+flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_force.yaml
+
+# Force-dreaming
+flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_force_dreaming.yaml
+
+
+flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_baseline.yaml && flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_force.yaml && flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_force_dreaming.yaml
 ```
 
-### One-time Python package setup in the training image
-
-The updated launcher automatically runs editable installs for `act_pkg` and
-`touch_pkg`. It does not use ROS or colcon.
-
-```bash
-cd ~/imitation_ws
-python3 scripts/launch.py training -- \
-  touch_runner --help
-```
-
-To open an interactive training shell:
-
-```bash
-cd ~/imitation_ws
-python3 scripts/launch.py training \
-  --name imitation_training_touch \
-  --keep
-```
-
-### Build and source
-- No building process is necessary in training Docker image
-	- no ros
-```bash
-cd /workspace
-set +u
-source /opt/ros/humble/setup.bash
-set -u
-rm -rf build/touch_pkg install/touch_pkg
-colcon build --symlink-install --packages-select touch_pkg --event-handlers console_direct+
-set +u
-source /workspace/install/setup.bash
-set -u
-```
-
-### Prepare and validate
-
-```bash
-rm -rf /workspace/datasets/touch_step7
-
-touch_runner prepare \
-  --config /workspace/src/touch_pkg/config/step7_force_act.yaml \
-  --raw-root /workspace/datasets/raw \
-  --output-root /workspace/datasets/touch_step7 \
-  --overwrite
-
-touch_runner validate \
-  --config /workspace/src/touch_pkg/config/step7_force_act.yaml \
-  --raw-root /workspace/datasets/raw \
-  --report /workspace/outputs/touch/step7_validation.json
-```
-
-### Convert the dedicated force splits
-
-```bash
-rm -rf \
-  /workspace/datasets/lerobot/ur5e_batting_force_train \
-  /workspace/datasets/lerobot/ur5e_batting_force_validation
-
-touch_runner convert \
-  --config /workspace/src/touch_pkg/config/dataset_force_act.yaml \
-  --split all \
-  --overwrite
-```
-
-### Full ensemble from the host
-
-```bash
-touch_runner train \
-    --config /workspace/src/touch_pkg/config/step7_force_act.yaml \
-    --act-config /workspace/src/touch_pkg/config/train_force_act.yaml \
-    --seed 0 \
-    --overwrite
-
-# Select the best model
-touch_runner train \
-  --config /workspace/src/touch_pkg/config/step7_force_act.yaml \
-  --act-config /workspace/src/touch_pkg/config/train_force_act.yaml \
-  --seed 0 \
-  --select-best-only
-  
-# for seed in 0 1 2; do
-for seed in 0 1 2; do
-    touch_runner train \
-    --config /workspace/src/touch_pkg/config/step7_force_act.yaml \
-    --act-config /workspace/src/touch_pkg/config/train_force_act.yaml \
-    --seed "${seed}" \
-    --overwrite
-done
-```
-
-### Evaluate
-
-```bash
-# outside docker image
-python3 scripts/launch.py training -- \
-  touch_runner evaluate \
-  --config /workspace/src/touch_pkg/config/evaluate_force_act.yaml \
-  --step7-config \
-  /workspace/src/touch_pkg/config/step7_force_act.yaml
-
-# inside docker image
-touch_runner evaluate \
-  --config /workspace/src/touch_pkg/config/evaluate_force_act.yaml \
-  --step7-config \
-  /workspace/src/touch_pkg/config/step7_force_act.yaml
-```
-
-### Start Force-conditioned ACT
-
-```bash
-cd ~/imitation_ws && ./start_imitation_tmux.sh
-
-# terminal 1 : run UR controller
-ros2 run ur_pkg ur_driver_node \
-  --ros-args \
-  --params-file  /workspace/src/ur_pkg/config/ur_driver.yaml
-
-#terminal 2 : ACT inference
-act_runner infer \
-  --ros-args \
-  --params-file  /workspace/src/act_pkg/config/deploy_act.yaml
-
-#terminal 3 : Filter ACT commands
-act_runner filter \
-  --ros-args \
-  --params-file  /workspace/src/act_pkg/config/deploy_act.yaml
-
-#terminal 4 : Dashboard, image capturing, logging
-ros2 launch cam_pkg \
-  data_collection.launch.py \
-  config:=/workspace/src/cam_pkg/config/data_collection.yaml
-
-#terminal 5 : start gello-based ur controller if alignment is precise enough
-# Reset if required
-ros2 service call \
-  /learning_controller/reset_stop \
-  std_srvs/srv/Trigger \
-  "{}"
-
-# Arm (Start teleoperation)
-ros2 service call \
-  /learning_controller/arm \
-  std_srvs/srv/SetBool \
-  "{data: true}"
- 
-# Disarm (stop)
-ros2 service call \
-  /learning_controller/arm \
-  std_srvs/srv/SetBool \
-  "{data: false}"
-
-#terminal 6: Monitor
-ros2 topic hz /q_robot
-ros2 topic hz /camera/synchronized_images
-ros2 topic hz /learned_qdot_raw
-ros2 topic hz /robot_qdot_cmd
-```
-
-
-### Build the ROS workspace
-- Build the workspace
-```bash
-# Launch Docker image
-cd ~/imitation_ws && python3 scripts/launch.py \
-  runtime \
-  --name imitation_runtime_touch_build \
-  --keep
-
-# Inside the docker
-set +u && source /opt/ros/humble/setup.bash && set -u
-cd /workspace && colcon build \
-  --symlink-install \
-  --packages-select touch_pkg \
-  --event-handlers console_direct+
-
-# Source
-set +u && source /workspace/install/setup.bash && set -u
-
-# Verification
-touch_runner --help
-# Expected : {validate,prepare,train}
-```
-
-### Build Docker Image
-```bash
-## build both training and inference
-cd ~/imitation_ws && ./scripts/build_images.sh
-
-# Training
-cd ~/imitation_ws && docker build \
-  --progress=plain \
-  --file docker/Dockerfile.training \
-  --tag imitation-training:latest \
-  .
-
-## Runtime
-cd ~/imitation_ws && docker build \
-  --progress=plain \
-  --file docker/Dockerfile.runtime \
-  --tag imitation-runtime:latest \
-  .
-```
-
-## Force-dreaming ACT command list
-
-### Data preparation and conversion
-
-Step 8 reuses the Step 7 prepared and converted datasets. No new conversion is
-required if these already exist and `observation.state` is `[12]`.
-
-```bash
-python3 scripts/launch.py training -- \
-  touch_runner prepare \
-  --config /workspace/src/touch_pkg/config/step7_force_act.yaml \
-  --raw-root /workspace/datasets/raw \
-  --output-root /workspace/datasets/touch_step7 \
-  --overwrite
-
-python3 scripts/launch.py training -- \
-  touch_runner validate \
-  --config /workspace/src/touch_pkg/config/step7_force_act.yaml \
-  --raw-root /workspace/datasets/raw \
-  --report /workspace/outputs/touch/step7_validation.json
-
-python3 scripts/launch.py training -- \
-  touch_runner convert \
-  --config /workspace/src/touch_pkg/config/dataset_force_act.yaml \
-  --split all \
-  --overwrite
-```
-
-### Single training
-- if the norm remains above 10 for nearly every batch after 500 to 1,000 steps, consider:
-- `touch_pkg/config/step8_force_dreaming.yaml`
-	- learning_rate: 5.0e-6 instead of:	learning_rate: 1.0e-5
-```bash
-python3 scripts/launch.py training -- \
-  touch_runner dream-train \
-  --config /workspace/src/touch_pkg/config/step8_force_dreaming.yaml \
-  --seed 0 \
-  --overwrite
-```
-
-### Lambda sweep without duplicate YAML files
-
-Prefer one YAML plus a CLI override. Add `--lambda-force` to
-`train_force_dreaming.py`; the CLI value should override `model.lambda_force`.
-Then run:
-
-```bash
-cd ~/imitation_ws
-for lambda_force in 0.01 0.05 0.1; do
-  for seed in 0 1 2; do
-    python3 scripts/launch.py training -- \
-      touch_runner dream-train \
-      --config /workspace/src/touch_pkg/config/step8_force_dreaming.yaml \
-      --lambda-force "${lambda_force}" \
-      --seed "${seed}" \
-      --overwrite
-  done
-done
-
-for lambda_force in 0.01 0.05 0.1; do
-	touch_runner dream-train \
-      --config /workspace/src/touch_pkg/config/step8_force_dreaming.yaml \
-      --lambda-force "${lambda_force}" \
-      --seed 0 \
-      --overwrite
-done
-```
-
-If the trainer does not yet accept `--lambda-force`, create three YAML files as
-a temporary alternative. A CLI override is less error-prone.
-
-## Action-policy evaluation
-- Use the same `touch_runner evaluate` command and the same force validation dataset. 
-- Point the evaluation YAML at the Step 8 `pretrained_model` checkpoints.
-The auxiliary force head is not needed for action-policy metrics.
-
-```bash
-python3 scripts/launch.py training -- \
-touch_runner dream-evaluate \
-  --config /workspace/src/touch_pkg/config/evaluate_force_dreaming.yaml\
-  --dataset-config /workspace/src/touch_pkg/config/dataset_force_act.yaml \
-  --step7-config /workspace/src/touch_pkg/config/step7_force_act.yaml
-```
-
-Create `evaluate_force_dreaming.yaml` by copying `evaluate_force_act.yaml` and
-changing only checkpoint paths, plot directory, and output JSON path.
-
-## Real-time force ACT deployment
-
-### Build once in the runtime image
-
-```bash
-cd ~/imitation_ws && python3 scripts/launch.py runtime --name imitation_runtime_touch --keep
-```
-
-```bash
-set +u && source /opt/ros/humble/setup.bash && set -u
-
-cd /workspace && colcon build --symlink-install \
-  --packages-select ur_pkg cam_pkg act_pkg touch_pkg diffusion_pkg \
-  --event-handlers console_direct+
-
-set +u && source /workspace/install/setup.bash && set -u
-```
-
-- Launch Dockere Image
-```bash
-# on building
-cd ~/imitation_ws && ./run_imitation.sh
-
-# on deployment
-cd ~/imitation_ws && ./start_imitation_tmux.sh
-```
-
-## Robot-enabled deployment
-
-1. Set `physically_disabled: false` in the selected touch YAML.
-2. Start the unchanged `act_pkg` filter with its validated safety parameters.
+## Runtime pipeline
 
 ```bash
 # Terminal 1
-ros2 run ur_pkg ur_driver_node --ros-args \
-  --params-file /workspace/src/ur_pkg/config/ur_driver.yaml
+ros2 run ur_pkg ur_driver_node --ros-args --params-file /workspace/src/ur_pkg/config/ur_driver.yaml
 
-# Terminal 2, select one configuration
-# Force Conditioned ACT
-touch_runner infer --ros-args \
-  --params-file /workspace/src/touch_pkg/config/deploy_force_act.yaml
-
-# Force-Dreaming
-touch_runner infer \
+# Terminal 2: one diffusion configuration
+# Asynchronous version
+# Baseline Flow Matching (CFM)
+ros2 run flow_pkg flow_infer \
   --ros-args \
-  --params-file /workspace/src/touch_pkg/config/deploy_force_dreaming.yaml
+  --params-file \
+  /workspace/src/flow_pkg/config/deploy_baseline.yaml
 
-# Terminal 3, unchanged safety owner
-act_runner filter \
+# Force-conditioned CFM
+ros2 run flow_pkg flow_infer \
   --ros-args \
-  --params-file  /workspace/src/act_pkg/config/deploy_act.yaml
+  --params-file \
+  /workspace/src/flow_pkg/config/deploy_force.yaml
 
-# Terminal 4
+# Force Dreaming CFM
+ros2 run flow_pkg flow_infer \
+  --ros-args \
+  --params-file \
+  /workspace/src/flow_pkg/config/deploy_force_dreaming.yaml
+
+# Terminal 4: unchanged model-independent filter
+act_runner filter --ros-args --params-file /workspace/src/act_pkg/config/deploy_act.yaml
+# Terminal 4: Dashboard, synchronized camera publishing, and logging
 ros2 launch cam_pkg \
   camera_pipeline.launch.py \
   camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml \
   consumer_config:=/workspace/src/cam_pkg/config/display_logger_qos.yaml \
   enable_logger:=true \
   enable_display:=true
-```
 
-Arm only after `/q_robot`, `/ur_ft`, images, raw predictions, status, and
-uncertainty are finite and fresh:
-
-```bash
+#terminal 5 : Safe robot enable sequence (after /learning_controller/status shows ft_calibrated=true
+#    and /learned_qdot_raw is steady at ~60 Hz)
 ros2 service call /learning_controller/reset_stop std_srvs/srv/Trigger "{}"
+ros2 service call /ur_driver/reset_software_stop std_srvs/srv/Trigger "{}"
 ros2 service call /learning_controller/arm std_srvs/srv/SetBool "{data: true}"
-```
-
-Disarm:
-
-```bash
+ros2 service call /ur_driver/set_enabled std_srvs/srv/SetBool "{data: true}"
+ 
+# Disarm (immediately stops ur_driver_node speedJ)
 ros2 service call /learning_controller/arm std_srvs/srv/SetBool "{data: false}"
+
 ```
 
-Monitor:
-
+- Terminal 6 : 
+	- Reset policy queues, and force calibration for force modes:
 ```bash
-ros2 topic hz /q_robot
-ros2 topic hz /ur_ft
-ros2 topic hz /camera/synchronized_images
-ros2 topic hz /learned_qdot_raw
-ros2 topic hz /robot_qdot_cmd
-ros2 topic echo /learning_controller/status
+ros2 service call /diffusion_policy/reset std_srvs/srv/Trigger "{}"
 ```
+
 ```
 
 ## I need to elaborate on which metrics to use in evaluation of the model
@@ -742,86 +404,28 @@ This separation allows the asynchronous policy scheduler to focus on prediction 
 
 ## Reference
 
-### `touch_pkg/config/deploy_force_act.yaml`
+### `/flow_pkg/config/evaluate_baseline.yaml`
 ```yaml
-force_act_inference_node:
-  ros__parameters:
-    policy_mode: force_conditioned
-    checkpoints: [/workspace/outputs/touch/step7_force_act/seed_0/checkpoints/best/]
-    device: cuda
-    executor_threads: 4
-    inference_rate_hz: 60.0
-    prefetch_remaining: 1 # Fixed threshold; P95 latency may trigger earlier.
-    expected_sampling_latency_sec: 0.02
-    prefetch_margin_sec: 0.02
-    blend_steps: 3 # Smoothstep transition, nominally 50 ms at 60 Hz.
-    max_transition_jump: 0.5 # 6D joint velocity L2 difference [rad/s].
-    maximum_sampling_latency_sec: 0.15
-    maximum_plan_age_sec: 0.25
-    image_processing_method: dis # Use none for RGB-only checkpoints.
-    dis_baseline_frames: 3
-    dis_preset: ULTRAFAST
-    dis_max_visual_motion_px: 40.0 # Must match dataset conversion.
-    image_size: [512, 512]
-    maximum_image_age_sec: 0.10
-    maximum_state_age_sec: 0.05
-    physically_disabled: true
-    wrench_topic: /ur_ft
-    ft_calibration_samples: 60
-    calibration_max_force_std: 0.5
-    calibration_max_torque_std: 0.05
-    clip_force_newton: 200.0
-    clip_torque_newton_meter: 20.0
-
-```
-
-### `/touch_pkg/config/deploy_force_dreaming.yaml`
-```yaml
-force_act_inference_node:
-  ros__parameters:
-    policy_mode: force_dreaming
-    checkpoints: [/workspace/outputs/touch/step8_force_dreaming/lambda_0.1/seed_0/checkpoints/best]
-    device: cuda
-    executor_threads: 4
-    inference_rate_hz: 60.0
-    prefetch_remaining: 1 # Fixed threshold; P95 latency may trigger earlier.
-    expected_sampling_latency_sec: 0.02
-    prefetch_margin_sec: 0.02
-    blend_steps: 3 # Smoothstep transition, nominally 50 ms at 60 Hz.
-    max_transition_jump: 0.5 # 6D joint velocity L2 difference [rad/s].
-    maximum_sampling_latency_sec: 0.15
-    maximum_plan_age_sec: 0.25
-    image_processing_method: dis # Use none for RGB-only checkpoints.
-    dis_baseline_frames: 3
-    dis_preset: ULTRAFAST
-    dis_max_visual_motion_px: 40.0 # Must match dataset conversion.
-    image_size: [512, 512]
-    maximum_image_age_sec: 0.10
-    maximum_state_age_sec: 0.05
-    physically_disabled: true
-    wrench_topic: /ur_ft
-    ft_calibration_samples: 60
-    calibration_max_force_std: 0.5
-    calibration_max_torque_std: 0.05
-    clip_force_newton: 200.0
-    clip_torque_newton_meter: 20.0
-```
-
-### `/touch_pkg/config/evaluate_force_act.yaml`
-```yaml
+# Evaluation uses held-out episodes 101-124, never the training split.
 dataset:
-  repo_id: local/ur5e_batting_force_validation
-  root: /workspace/datasets/lerobot/ur5e_batting_force_validation
+  repo_id: local/ur5e_batting_ximea_validation
+  root: /workspace/datasets/lerobot/ur5e_batting_ximea_validation
   raw_root: /workspace/datasets/raw
   fps: 60
+  episode_ranges: [[101, 124]]
+  # Match converted image features and the saved FlowPolicy config.
+  # 2 raw imgs.
+  #image_processing: {enabled: false, method: none}
+  # 2 raw imgs + 2 optflow imgs
+  image_processing: {enabled: true, method: dis}
+
 evaluation:
   checkpoints:
-    - /workspace/outputs/touch/step7_force_act/seed_0/checkpoints/best
-  training_stats_root: /workspace/datasets/lerobot/ur5e_batting_force_train
+    - /workspace/outputs/flow/baseline/seed_0/checkpoints/best
   device: cuda
+  batch_size: 1
+  # Same GELLO supervision and robot reconstruction conventions as ACT/DP.
   execution_steps: 8
-  torch_num_threads: 2
-  plot_samples_per_group: 10000
 
   # Evaluation	Default reference	Alternative
   # Action velocity prediction	q_gello	q_robot
@@ -833,45 +437,98 @@ evaluation:
     joint_angle_reconstruction: q_robot
     acceleration: q_gello
   target_velocity_lowpass_hz: 5.0
-  action_abs_limits: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
-  hit_csv: /workspace/datasets/raw/image_frame_index.csv
+  noise_seeds: [0, 1, 2, 3, 4]
+  # Provide actual episode-to-position assignments, two per position.
   positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
-  output_directory: /workspace/outputs/touch/step7_force_act/evaluation_two_protocols
-  overwrite: false
-```
-
-### `/touch_pkg/config/evaluate_force_dreaming.yaml`
-```yaml
-dataset:
-  repo_id: local/ur5e_batting_force_validation
-  root: /workspace/datasets/lerobot/ur5e_batting_force_validation
-  raw_root: /workspace/datasets/raw
-  fps: 60
-evaluation:
-  checkpoints:
-    - /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/seed_0/checkpoints/best
-  training_stats_root: /workspace/datasets/lerobot/ur5e_batting_force_train
-  device: cuda
-  execution_steps: 8
-  torch_num_threads: 2
-  plot_samples_per_group: 10000
-  
-  
-  # Evaluation	Default reference	Alternative
-  # Action velocity prediction	q_gello	q_robot
-  # Joint-angle reconstruction	q_robot	q_gello
-  # EE position and orientation	FK of q_robot	FK of q_gello
-  # Joint acceleration	q_gello	q_robot
-  references:
-    action_prediction: q_gello
-    joint_angle_reconstruction: q_robot
-    acceleration: q_gello
-  target_velocity_lowpass_hz: 5.0
-  action_abs_limits: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
   hit_csv: /workspace/datasets/raw/image_frame_index.csv
-  positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
-  output_directory: /workspace/outputs/touch/step8_force_dreaming/lambda_0.05/evaluation_two_protocols
+  output: /workspace/outputs/flow/baseline/evaluation/evaluation.json
   overwrite: true
-  # Wrench diagnostic uses recorded future actions in ACT VAE, not deployment inference.
+  torch_num_threads: 2
+
+```
+
+### `/flow_pkg/config/evaluate_force.yaml`
+```yaml
+# Evaluation uses held-out episodes 101-124, never the training split.
+dataset:
+  repo_id: local/ur5e_batting_force_validation
+  root: /workspace/datasets/lerobot/ur5e_batting_force_validation
+  raw_root: /workspace/datasets/raw
+  fps: 60
+  episode_ranges: [[101, 124]]
+  # Match converted image features and the saved FlowPolicy config.
+  # 2 raw imgs.
+  #image_processing: {enabled: false, method: none}
+  # 2 raw imgs + 2 optflow imgs
+  image_processing: {enabled: true, method: dis}
+
+evaluation:
+  checkpoints:
+    - /workspace/outputs/flow/force/seed_0/checkpoints/best
+  device: cuda
+  batch_size: 1
+  # Same GELLO supervision and robot reconstruction conventions as ACT/DP.
+  execution_steps: 8
+
+  # Evaluation	Default reference	Alternative
+  # Action velocity prediction	q_gello	q_robot
+  # Joint-angle reconstruction	q_robot	q_gello
+  # EE position and orientation	FK of q_robot	FK of q_gello
+  # Joint acceleration	q_gello	q_robot
+  references:
+    action_prediction: q_gello
+    joint_angle_reconstruction: q_robot
+    acceleration: q_gello
+  target_velocity_lowpass_hz: 5.0
+  noise_seeds: [0, 1, 2, 3, 4]
+  # Provide actual episode-to-position assignments, two per position.
+  positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
+  hit_csv: /workspace/datasets/raw/image_frame_index.csv
+  output: /workspace/outputs/flow/force/evaluation/evaluation.json
+  overwrite: true
+  torch_num_threads: 2
+
+```
+
+### `/flow_pkg/config/evaluate_force_dreaming.yaml`
+```yaml
+# Evaluation uses held-out episodes 101-124, never the training split.
+dataset:
+  repo_id: local/ur5e_batting_force_validation
+  root: /workspace/datasets/lerobot/ur5e_batting_force_validation
+  raw_root: /workspace/datasets/raw
+  fps: 60
+  episode_ranges: [[101, 124]]
+  # Match converted image features and the saved FlowPolicy config.
+  # 2 raw imgs.
+  #image_processing: {enabled: false, method: none}
+  # 2 raw imgs + 2 optflow imgs
+  image_processing: {enabled: true, method: dis}
+
+evaluation:
+  checkpoints:
+    - /workspace/outputs/flow/force_dreaming/lambda_0.5/seed_0/checkpoints/best
+  device: cuda
+  batch_size: 1
+  # Same GELLO supervision and robot reconstruction conventions as ACT/DP.
+  execution_steps: 8
+
+  # Evaluation	Default reference	Alternative
+  # Action velocity prediction	q_gello	q_robot
+  # Joint-angle reconstruction	q_robot	q_gello
+  # EE position and orientation	FK of q_robot	FK of q_gello
+  # Joint acceleration	q_gello	q_robot
+  references:
+    action_prediction: q_gello
+    joint_angle_reconstruction: q_robot
+    acceleration: q_gello
+  target_velocity_lowpass_hz: 5.0
+  noise_seeds: [0, 1, 2, 3, 4]
+  # Provide actual episode-to-position assignments, two per position.
+  positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
+  hit_csv: /workspace/datasets/raw/image_frame_index.csv
+  output: /workspace/outputs/flow/force_dreaming/lambda_0.5/evaluation/evaluation.json
+  overwrite: true
+  torch_num_threads: 2
 
 ```

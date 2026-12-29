@@ -138,17 +138,47 @@ $$
 - This is materially different from deterministic ACT evaluation.
 
 ```bash
-# Baseline
-diffusion_runner evaluate --config /workspace/src/diffusion_pkg/config/evaluate_diffusion.yaml
+# 1. Baseline Diffusion Policy (2 protocols, 5 fixed DDIM noise seeds)
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  diffusion_runner evaluate \
+  --config /workspace/src/diffusion_pkg/config/evaluate_diffusion.yaml
 
-# Force-conditioned Diffusion
-diffusion_runner evaluate --config /workspace/src/diffusion_pkg/config/evaluate_force_conditioned_diffusion.yaml
+# 2. Force-Conditioned Diffusion Policy
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  diffusion_runner evaluate \
+  --config /workspace/src/diffusion_pkg/config/evaluate_force_conditioned_diffusion.yaml
 
-# force-dreaming Diffusion policy
-diffusion_runner evaluate --config /workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml
-# wrench evaluation for force-dreaming.
-diffusion_runner wrench-evaluate \
+# 3. Force-Dreaming Diffusion Policy (runs two-protocol action + isolated chunked wrench eval)
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  diffusion_runner evaluate \
   --config /workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml
+
+# Optional: standalone wrench evaluation (both chunked and one_step t+1)
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  diffusion_runner wrench-evaluate \
+  --config /workspace/src/diffusion_pkg/config/evaluate_force_dreaming_diffusion.yaml \
+  --wrench-mode all
+
+# 4. Formulation-level comparison within Diffusion Policy
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  diffusion_runner compare \
+  --eval-dirs \
+    /workspace/outputs/diffusion/baseline/evaluation_two_protocols \
+    /workspace/outputs/diffusion/force_conditioned/evaluation_two_protocols \
+    /workspace/outputs/diffusion/force_dreaming/lambda_0.1/evaluation_two_protocols \
+  --output-dir /workspace/outputs/comparisons/diffusion_formulations \
+  --protocol chunked_replay \
+  --level frame
+
+# 5. Cross-backbone comparison (e.g., ACT vs Diffusion baseline)
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  diffusion_runner compare \
+  --eval-dirs \
+    /workspace/outputs/act/batting_v1/evaluation_two_protocols \
+    /workspace/outputs/diffusion/baseline/evaluation_two_protocols \
+  --output-dir /workspace/outputs/comparisons/baseline_act_vs_diffusion \
+  --protocol chunked_replay \
+  --level frame
 ```
 
 ## Deployment
@@ -201,8 +231,6 @@ ros2 topic hz /camera/synchronized_images
 ros2 topic hz /ur_ft   # force variants only
 ```
 
-#### Start from HERE ##################
-
 Physically-disabled inference, select exactly one:
 ```bash
 diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_async_baseline.yaml
@@ -232,46 +260,35 @@ diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/con
 # Force Dreaming
 diffusion_runner infer --ros-args --params-file /workspace/src/diffusion_pkg/config/deploy_diffusion_async_force_dreaming.yaml
 
-# Terminal 3 : monitor the protocol
-ros2 topic echo \
-  /learning_controller/status
-
-## Important fields
-#queue_remaining=5, worker_running=false
-#queue_remaining=4, worker_running=false
-#queue_remaining=3, worker_running=false
-#queue_remaining=2, worker_running=true
-#queue_remaining=1, worker_running=true
-#queue_remaining=0, worker_running=true or false
-#queue_remaining=5, worker_running=false
-
-
-# Terminal 4: unchanged model-independent filter
-act_runner filter --ros-args --params-file /workspace/src/act_pkg/config/deploy_act.yaml
-
-# Terminal 5 : dashboard and camera handling
+#terminal 3 : Filter ACT commands
+act_runner filter \
+  --ros-args \
+  --params-file  /workspace/src/act_pkg/config/deploy_act.yaml
+  
+# Terminal 4: Dashboard, synchronized camera publishing, and logging
 ros2 launch cam_pkg \
   camera_pipeline.launch.py \
   camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml \
   consumer_config:=/workspace/src/cam_pkg/config/display_logger_qos.yaml \
   enable_logger:=true \
-  enable_display:=false
+  enable_display:=true
+
+#terminal 5 : Safe robot enable sequence (after /learning_controller/status shows ft_calibrated=true
+#    and /learned_qdot_raw is steady at ~60 Hz)
+ros2 service call /learning_controller/reset_stop std_srvs/srv/Trigger "{}"
+ros2 service call /ur_driver/reset_software_stop std_srvs/srv/Trigger "{}"
+ros2 service call /learning_controller/arm std_srvs/srv/SetBool "{data: true}"
+ros2 service call /ur_driver/set_enabled std_srvs/srv/SetBool "{data: true}"
+ 
+# Disarm (immediately stops ur_driver_node speedJ)
+ros2 service call /learning_controller/arm std_srvs/srv/SetBool "{data: false}"
+
 ```
 
 - Terminal 6 : 
 	- Reset policy queues, and force calibration for force modes:
 ```bash
 ros2 service call /diffusion_policy/reset std_srvs/srv/Trigger "{}"
-```
-
-	- Arm only after status is healthy and raw actions are finite:
-```bash
-ros2 service call /learning_controller/reset_stop std_srvs/srv/Trigger "{}"
-ros2 service call /learning_controller/arm std_srvs/srv/SetBool "{data: true}"
-```
-	- Disarm:
-```bash
-ros2 service call /learning_controller/arm std_srvs/srv/SetBool "{data: false}"
 ```
 
 ### Latency in DP inference

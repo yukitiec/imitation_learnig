@@ -174,20 +174,22 @@ ros2 run ur_pkg ur_driver_node \
   --ros-args \
   --params-file  /workspace/src/ur_pkg/config/ur_driver.yaml
 
-#terminal 2 : ACT inference
-act_runner infer \
-  --ros-args \
-  --params-file  /workspace/src/act_pkg/config/deploy_act.yaml
+#terminal 2 : Force Conditioned ACT
+touch_runner infer --ros-args \
+  --params-file /workspace/src/touch_pkg/config/deploy_force_act.yaml
 
 #terminal 3 : Filter ACT commands
 act_runner filter \
   --ros-args \
   --params-file  /workspace/src/act_pkg/config/deploy_act.yaml
 
-#terminal 4 : Dashboard, image capturing, logging
+# Terminal 4: Dashboard, synchronized camera publishing, and logging
 ros2 launch cam_pkg \
-  data_collection.launch.py \
-  config:=/workspace/src/cam_pkg/config/data_collection.yaml
+  camera_pipeline.launch.py \
+  camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml \
+  consumer_config:=/workspace/src/cam_pkg/config/display_logger_qos.yaml \
+  enable_logger:=true \
+  enable_display:=true
 
 #terminal 5 : Safe robot enable sequence (after /learning_controller/status shows ft_calibrated=true
 #    and /learned_qdot_raw is steady at ~60 Hz)
@@ -404,10 +406,6 @@ ros2 run ur_pkg ur_driver_node --ros-args \
   --params-file /workspace/src/ur_pkg/config/ur_driver.yaml
 
 # Terminal 2, select one configuration
-# Force Conditioned ACT
-touch_runner infer --ros-args \
-  --params-file /workspace/src/touch_pkg/config/deploy_force_act.yaml
-
 # Force-Dreaming
 touch_runner infer \
   --ros-args \
@@ -431,7 +429,7 @@ Arm only after `/q_robot`, `/ur_ft`, images, raw predictions, status, and
 uncertainty are finite and fresh:
 
 ```bash
-# 4. Safe robot enable sequence (after /learning_controller/status shows ft_calibrated=true
+#terminal 5 : Safe robot enable sequence (after /learning_controller/status shows ft_calibrated=true
 #    and /learned_qdot_raw is steady at ~60 Hz)
 ros2 service call /learning_controller/reset_stop std_srvs/srv/Trigger "{}"
 ros2 service call /ur_driver/reset_software_stop std_srvs/srv/Trigger "{}"
