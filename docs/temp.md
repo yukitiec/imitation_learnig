@@ -1,944 +1,533 @@
-
-## I guess I need to refactor the evaluation of touch_pkg/, diffusion_pkg/ and flow_pkg/ too, to prevent OOM error.​‌
-
-## Lastly, please fully refactor the files if I need to revise them in flow_pkg/. two-evaluation protocols and consistent evaluation methods are necessary. All files are in `flow_pkg/flow_pkg/` unless explicitly mentioned.
-
-
-- Baseline Conditional Flow Matching (CFM)
-```bash
-flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_baseline.yaml
-```
-
-- Force-conditioned CFM
-```bash
-flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_force.yaml
-```
-
-- Force-dreaming CFM
-```bash
-flow_runner evaluate --config /workspace/src/flow_pkg/config/evaluate_force_dreaming.yaml
-```
-
-## runner.py
-```python
-"""Flow Matching training, checkpoint management, and offline evaluation.
-
-The custom PyTorch loop owns its output directory. Best checkpoint selection
-uses rolling training loss at saved steps; it is NOT validation selection.
-"""
-from __future__ import annotations
-
-import argparse
-from collections import deque
-import json
-import math
-import os
-import random
-import shutil
-import time
-from pathlib import Path
-from typing import Any
-
-import numpy as np
-import torch
-import yaml
-from torch.utils.data import DataLoader
-from .data import FlowDataset
-from .model import FlowConfig, FlowPolicy
-from .statistics import fit_training_stats, write_stats
-
-
-def read_config(path: str | Path) -> dict[str, Any]:
-    path = Path(path).expanduser().resolve()
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    with path.open(encoding='utf-8') as stream:
-        value = yaml.safe_load(stream)
-    if not isinstance(value, dict):
-        raise ValueError('YAML root must be a mapping')
-    return value
-
-
-def policy_from_config(cfg: dict[str, Any]) -> FlowConfig:
-    policy = dict(cfg['policy'])
-    processing = cfg['dataset'].get('image_processing', {})
-    mode = processing.get('method', 'none') if processing.get('enabled', False) else 'none'
-    if mode not in ('none', 'dis'):
-        raise ValueError('Only none and dis are supported')
-    policy['image_processing_method'] = mode
-    shared = bool(policy.get('shared_image_encoder', not policy.get('separate_rgb_encoders', False)))
-    policy['shared_image_encoder'] = shared
-    policy['separate_rgb_encoders'] = not shared
-    config = FlowConfig(**policy)
-    config.validate()
-    return config
-
-
-def dataset_from_config(cfg, model_config):
-    data = cfg['dataset']
-    return FlowDataset(data['repo_id'], data['root'], model_config, fps=int(data.get('fps', 60)))
-
-
-def initialize_wandb(cfg, seed, root):
-    training = cfg['training']
-    enabled = training.get('wandb', False)
-    if not isinstance(enabled, bool):
-        raise ValueError('training.wandb must be boolean')
-    if not enabled:
-        return None
-    try:
-        import wandb
-    except ImportError as exc:
-        raise RuntimeError('Install wandb or set training.wandb=false') from exc
-    mode = training.get('wandb_mode', 'online')
-    if mode not in ('online', 'offline', 'disabled'):
-        raise ValueError('wandb_mode must be online/offline/disabled')
-    return wandb.init(project=training.get('wandb_project', 'ur5e_flow'),
-                      entity=training.get('wandb_entity'),
-                      name=training.get('wandb_run_name') or f'{root.parent.name}_seed_{seed}',
-                      mode=mode, dir=str(root), config={**cfg, 'seed': seed})
-
-
-def prepare_training_batch(batch, device, force_dreaming, mode):
-    keys = ('state', 'left', 'right', 'action')
-    missing = [key for key in keys if key not in batch]
-    if missing:
-        raise KeyError(f'Missing training keys: {missing}')
-    data = {key: batch[key].to(device, non_blocking=True) for key in keys}
-    if mode == 'dis':
-        for key in ('left_flow', 'right_flow'):
-            if key not in batch:
-                raise KeyError(f'Missing DIS image key: {key}')
-            data[key] = batch[key].to(device, non_blocking=True)
-    if force_dreaming:
-        if 'future_ft' not in batch:
-            raise KeyError('force_dreaming requires future_ft')
-        data['future_ft'] = batch['future_ft'].to(device, non_blocking=True)
-    for key in ('action_valid', 'force_valid'):
-        if key in batch:
-            data[key] = batch[key].to(device, non_blocking=True)
-    return data
-
-
-def checkpoint_path(root: Path, step: int) -> Path:
-    if step < 1:
-        raise ValueError('Checkpoint step must be positive')
-    return root / 'checkpoints' / f'{step:06d}'
-
-
-def save_checkpoint(model, root, step):
-    """Save a numbered checkpoint before making it eligible for selection."""
-    destination = checkpoint_path(root, step) / 'pretrained_model'
-    destination.mkdir(parents=True, exist_ok=False)
-    model.save(destination)
-    if not any(destination.iterdir()):
-        raise RuntimeError(f'Model save produced no files: {destination}')
-    print(f'[Checkpoint] {destination}', flush=True)
-
-
-def update_checkpoint_link(root: Path, name: str, step: int) -> None:
-    """Atomically repoint a symlink to an existing numbered checkpoint."""
-    if name not in ('best', 'last'):
-        raise ValueError('Only best and last checkpoint links are supported')
-    checkpoints = root / 'checkpoints'
-    numbered = checkpoint_path(root, step)
-    if not (numbered / 'pretrained_model').is_dir():
-        raise FileNotFoundError(f'Incomplete numbered checkpoint: {numbered}')
-    link = checkpoints / name
-    if link.exists() and not link.is_symlink():
-        raise FileExistsError(f'Refusing to replace non-symlink: {link}')
-    pending = checkpoints / f'{name}_pending'
-    if pending.is_symlink():
-        pending.unlink()
-    elif pending.exists():
-        raise FileExistsError(f'Unexpected pending checkpoint path: {pending}')
-    pending.symlink_to(numbered.name, target_is_directory=True)
-    os.replace(pending, link)
-
-
-def save_best_checkpoint(model, root: Path, step: int, score: float, metric: str,
-                         window_steps: int = 100) -> None:
-    """Select an existing checkpoint without saving duplicate model weights.
-
-    The model parameter is retained for compatibility with existing callers.
-    Scores are rolling training losses, not held-out validation metrics.
-    """
-    if not math.isfinite(score) or window_steps < 1:
-        raise ValueError('Invalid best checkpoint score/window')
-    update_checkpoint_link(root, 'best', step)
-    report = {'step': step, 'metric': metric, 'score': score,
-              'window_steps': window_steps,
-              'selection_source': 'rolling_training_loss',
-              'warning': 'Not a validation-selected checkpoint'}
-    checkpoints = root / 'checkpoints'
-    pending = checkpoints / 'best_metric.pending.json'
-    pending.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
-    os.replace(pending, checkpoints / 'best_metric.json')
-    print(f'[Best] step={step} {metric}={score:.6f}', flush=True)
-
-
-def prepare_output(root: Path, seed: int, overwrite: bool, dry_run: bool) -> None:
-    """Reject unsafe output paths and avoid modifying disk on dry runs."""
-    if seed < 0 or root.name != f'seed_{seed}' or root.is_symlink():
-        raise ValueError(f'Unsafe output directory: {root}')
-    if root.exists():
-        if dry_run:
-            print(f'[Dry run] Preserving {root}')
-            return
-        if not overwrite:
-            raise FileExistsError(f'{root} exists; use --overwrite')
-        if not root.is_dir():
-            raise ValueError(f'Output is not a directory: {root}')
-        shutil.rmtree(root)
-    if not dry_run:
-        root.mkdir(parents=True, exist_ok=False)
-
-
-def train(args):
-    if args.seed < 0:
-        raise ValueError('Seed must be nonnegative')
-    cfg = read_config(args.config)
-    policy_config = policy_from_config(cfg)
-    training = cfg['training']
-    steps = int(args.max_steps if args.max_steps is not None else training['steps'])
-    batch_size = int(training.get('batch_size', 16))
-    workers = int(training.get('num_workers', 2))
-    lr = float(training.get('lr', 1e-4))
-    # CLI lambda takes precedence without modifying the original YAML file.
-    weight = float(args.lambda_force if args.lambda_force is not None else
-                   training.get('lambda_force', 0.001 if policy_config.force_dreaming else 0.0))
-    if args.lambda_force is not None and not policy_config.force_dreaming:
-        raise ValueError('--lambda-force requires policy.force_dreaming=true')
-    cfg['training']['lambda_force'] = weight
-    grad_clip = float(training.get('grad_clip_norm', 1.0))
-    # Prefer primary action/flow loss over auxiliary force loss for selection.
-    best_metric = str(training.get('best_metric', 'flow_loss'))
-    if best_metric not in ('flow_loss', 'total_loss'):
-        raise ValueError('training.best_metric must be flow_loss or total_loss')
-    selection_window = int(training.get('best_window_steps', 100))
-    log_every = int(training.get('log_every_steps', 100))
-    checkpoint_every = int(training.get('checkpoint_every_steps', 5000))
-    if min(steps, batch_size, selection_window, log_every, checkpoint_every) < 1 or workers < 0:
-        raise ValueError('Invalid training counts')
-    if not all(math.isfinite(v) and v > 0 for v in (lr, grad_clip)):
-        raise ValueError('Invalid optimizer parameters')
-    if not math.isfinite(weight) or weight < 0:
-        raise ValueError('lambda_force must be finite and nonnegative')
-    device = torch.device(training.get('device', 'cuda'))
-    if device.type == 'cuda' and not torch.cuda.is_available():
-        raise RuntimeError('CUDA requested but unavailable')
-    output_base = Path(cfg['output']['directory']).expanduser().resolve()
-    # Force-dreaming lambda sweeps must never overwrite one another.
-    if policy_config.force_dreaming:
-        output_base = output_base / f'lambda_{weight:g}'
-    root = output_base / f'seed_{args.seed}'
-    # A true dry run must not initialize the dataset, train, or remove outputs.
-    if getattr(args, 'dry_run', False):
-        prepare_output(root, args.seed, args.overwrite, True)
-        print(f'[Dry run] Output: {root}; steps={steps}; batch_size={batch_size}')
-        return
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(args.seed)
-    dataset = dataset_from_config(cfg, policy_config)
-    if len(dataset) < batch_size:
-        raise ValueError('Dataset smaller than batch size')
-    prepare_output(root, args.seed, args.overwrite, False)
-    # Record effective lambda and all training settings for reproducibility.
-    with (root / 'training_config.yaml').open('w', encoding='utf-8') as stream:
-        yaml.safe_dump(cfg, stream, sort_keys=False)
-    model = FlowPolicy(policy_config)
-    if policy_config.shared_image_encoder:
-        assert model.left_image_encoder is model.right_image_encoder
-        if policy_config.image_processing_method == 'dis':
-            assert model.left_flow_encoder is model.left_image_encoder
-            assert model.right_flow_encoder is model.left_image_encoder
-    stats = fit_training_stats(model, dataset)
-    write_stats(root / 'training_normalization_stats.json', stats)
-    model = model.to(device).train()
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=workers,
-                        pin_memory=device.type == 'cuda')
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
-    loss_window = deque(maxlen=selection_window)
-    best_score = float('inf')
-    run = initialize_wandb(cfg, args.seed, root)
-    start = time.perf_counter()
-    interval = start
-    seen = 0
-    iterator = iter(loader)
-    try:
-        for step in range(1, steps + 1):
-            try:
-                batch = next(iterator)
-            except StopIteration:
-                iterator = iter(loader)
-                batch = next(iterator)
-            data = prepare_training_batch(batch, device, policy_config.force_dreaming,
-                                          policy_config.image_processing_method)
-            seen += data['state'].shape[0]
-            optimizer.zero_grad(set_to_none=True)
-            total, flow, force = model(
-                data['state'], data['left'], data['right'], data['action'],
-                left_flow=data.get('left_flow'), right_flow=data.get('right_flow'),
-                future_ft=data.get('future_ft'), force_weight=weight,
-                action_mask=data.get('action_valid'), force_mask=data.get('force_valid'))
-            if not all(bool(torch.isfinite(x).all()) for x in (total, flow, force)):
-                raise FloatingPointError(f'Nonfinite loss at step {step}')
-            total.backward()
-            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip,
-                                                  error_if_nonfinite=True)
-            optimizer.step()
-            if step == 1 or step % log_every == 0 or step == steps:
-                if device.type == 'cuda':
-                    torch.cuda.synchronize(device)
-                now = time.perf_counter()
-                weighted = float(model.last_weighted_force.item())
-                ratio = float(model.last_R_F.item())
-                metrics = {'train/loss': float(total.detach().item()),
-                    'train/flow_loss': float(flow.detach().item()),
-                    'train/force_loss': float(force.detach().item()),
-                    'loss/weighted_force': weighted, 'loss/R_F': ratio,
-                    'train/lambda_force': weight, 'train/grad_norm': float(norm.item()),
-                    'train/learning_rate': lr,
-                    'train/samples_per_second': seen / max(now - interval, 1e-9),
-                    'train/elapsed_seconds': now - start}
-                print(f'step={step}/{steps} flow={metrics["train/flow_loss"]:.6f} '
-                      f'force={metrics["train/force_loss"]:.6f} R_F={ratio:.6f} '
-                      f'grad={metrics["train/grad_norm"]:.4f}', flush=True)
-                if run is not None:
-                    run.log(metrics, step=step)
-                interval, seen = time.perf_counter(), 0
-            # Observe each minibatch but select only fully saved checkpoints.
-            score = float(flow.detach().item()) if best_metric == 'flow_loss' else float(total.detach().item())
-            if not math.isfinite(score):
-                raise FloatingPointError(f'Nonfinite selection loss at step {step}')
-            loss_window.append(score)
-            if step % checkpoint_every == 0 or step == steps:
-                save_checkpoint(model, root, step)
-                rolling_score = float(np.mean(loss_window))
-                if rolling_score < best_score:
-                    save_best_checkpoint(model, root, step, rolling_score,
-                                         best_metric, selection_window)
-                    best_score = rolling_score
-                    if run is not None:
-                        run.summary['best_step'] = step
-                        run.summary['best_score'] = best_score
-                        run.summary['best_metric'] = best_metric
-                # Update last after each complete save, including interrupted runs.
-                update_checkpoint_link(root, 'last', step)
-        if run is not None:
-            run.summary['completed_steps'] = steps
-    finally:
-        if run is not None:
-            run.finish()
-
-
-def evaluate(args):
-    from .evaluate_figures import evaluate_with_figures
-    evaluate_with_figures(args)
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(prog='flow_runner')
-    subs = parser.add_subparsers(dest='command', required=True)
-    training = subs.add_parser('train')
-    training.add_argument('--config', required=True)
-    training.add_argument('--seed', type=int, default=0)
-    training.add_argument('--max-steps', type=int)
-    training.add_argument('--lambda-force', type=float, default=None,
-                          help='Override training.lambda_force for force dreaming')
-    training.add_argument('--overwrite', action='store_true')
-    training.add_argument('--dry-run', action='store_true')
-    training.set_defaults(func=train)
-    evaluation = subs.add_parser('evaluate')
-    evaluation.add_argument('--config', required=True)
-    evaluation.set_defaults(func=evaluate)
-    args = parser.parse_args(argv)
-    args.func(args)
-
-
-if __name__ == '__main__':
-    main()
-```
-
-## evaluate_figures.py
-```python
-"""Two-protocol Flow Matching evaluation with optional force-dreaming diagnostics.
-
-Teacher-forced: independently resample each frame. Chunked replay: sample
-once per execution block and consume the same chunk. Both use recorded
-observations, so neither constitutes closed-loop robot evaluation.
-"""
-from __future__ import annotations
-import csv
-import json
-import time
-from collections import defaultdict
-from pathlib import Path
-import numpy as np
-import torch
-from .evaluation_references import References,raw_trajectories,derivative,filtered_velocity,integrate
-from .evaluation_conditions import read_mapping,condition,hit_frames
-from .evaluation_metrics import stats,fk_errors
-from .evaluation_plots import boxplot, wrench_series_plot, wrench_error_boxplots
-from .evaluation_wrench import evaluate_wrench
-
-
-def write_csv(path,rows):
-    if not rows:raise ValueError(f'No results: {path}')
-    path.parent.mkdir(parents=True,exist_ok=True)
-    with path.open('w',newline='',encoding='utf-8') as f:
-        writer=csv.DictWriter(f,fieldnames=list(rows[0]));writer.writeheader();writer.writerows(rows)
-
-def model_path(path):
-    p=Path(path).expanduser().resolve()
-    for candidate in (p,p/'pretrained_model'):
-        if (candidate/'model.pt').is_file() and (candidate/'config.json').is_file():return candidate
-    raise FileNotFoundError(f'Flow checkpoint not found: {p}')
-
-def as_observation(sample,device,mode):
-    keys=['state','left','right']+(['left_flow','right_flow'] if mode=='dis' else [])
-    missing=[k for k in keys if k not in sample]
-    if missing:raise KeyError(f'Missing observations: {missing}')
-    return {k:sample[k].unsqueeze(0).to(device) for k in keys}
-
-def sample_plan(model,obs,seed):
-    generator=torch.Generator(device=obs['state'].device).manual_seed(seed)
-    noise=torch.randn((1,model.config.horizon,6),device=obs['state'].device,generator=generator)
-    return model.sample(obs['state'],obs['left'],obs['right'],noise=noise,
-        left_flow=obs.get('left_flow'),right_flow=obs.get('right_flow'),
-        return_force=model.config.force_dreaming)
-
-def evaluate_with_figures(args):
-    from .runner import read_config,dataset_from_config
-    from .model import FlowPolicy
-    cfg=read_config(args.config);ev=cfg['evaluation'];ds=cfg['dataset']
-    references=References.from_dict(ev.get('references'))
-    paths=ev['checkpoints']
-    if len(paths)!=1:raise ValueError('Use one checkpoint per evaluation to avoid mixing policy trajectories')
-    device=torch.device(ev.get('device','cuda'))
-    if device.type=='cuda' and not torch.cuda.is_available():raise RuntimeError('CUDA unavailable')
-    model=FlowPolicy.load(model_path(paths[0]),device).eval()
-    if int(model.config.n_action_steps)<int(ev.get('execution_steps',8)):
-        raise ValueError('execution_steps exceeds checkpoint n_action_steps')
-    execution=int(ev.get('execution_steps',8));fps=float(ds.get('fps',60))
-    seeds=[int(s) for s in ev.get('noise_seeds',[0,1,2,3,4])]
-    if not seeds:raise ValueError('At least one noise seed required')
-    dataset=dataset_from_config(cfg,model.config)
-    grouped=defaultdict(list)
-    for i in range(len(dataset)):
-        item=dataset[i]
-        if 'episode_index' not in item or 'frame_index' not in item:
-            raise ValueError('FlowDataset must provide episode_index and frame_index')
-        grouped[int(torch.as_tensor(item['episode_index']).item())].append(item)
-    if len(grouped)!=24:raise ValueError(f'Expected 24 validation episodes, got {len(grouped)}')
-    mapping=read_mapping(ev['positions_csv']);hits=hit_frames(ev['hit_csv'])
-    output=Path(ev['output']).expanduser().resolve();root=output.parent
-    if output.exists() and not ev.get('overwrite',False):raise FileExistsError(output)
-    rows=[];episodes=[];distributions=defaultdict(list);episode_means=defaultdict(list)
-    force_rows=[];latencies=[];impact_times={};wrench_reports=[]
-    with torch.inference_mode():
-      for raw_episode,internal in zip(range(101,125),sorted(grouped),strict=True):
-        samples=sorted(grouped[internal],key=lambda s:int(torch.as_tensor(s['frame_index']).item()))
-        frame_ids=[int(torch.as_tensor(s['frame_index']).item()) for s in samples]
-        if frame_ids!=list(range(len(samples))):raise ValueError(f'Nonconsecutive frame indices: {raw_episode}')
-        times,sources=raw_trajectories(Path(ds['raw_root']),raw_episode)
-        if len(times)!=len(samples):raise ValueError(f'Raw/converted frame count mismatch: {raw_episode}')
-        hit=hits[raw_episode]
-        if hit not in frame_ids:raise ValueError(f'Impact frame absent: {raw_episode}')
-        t_hit=times[hit];impact_times[raw_episode]=float(t_hit);group=condition(raw_episode);sub=f'{group}_{mapping[raw_episode]}'
-        target_v=derivative(sources[references.action_prediction],times)
-        accel_v=filtered_velocity(sources[references.acceleration],times,
-                                  ev.get('target_velocity_lowpass_hz',5.0))
-        target_acc=derivative(accel_v,times)
-        for protocol in ('teacher_forced','chunked_replay'):
-          predictions=[];wrench=[];wrench_predictions=[];wrench_targets=[];wrench_times=[]
-          for i,sample in enumerate(samples):
-            obs=as_observation(sample,device,model.config.image_processing_method)
-            if protocol=='teacher_forced' or i%execution==0:
-              plans=[];force_plans=[]
-              for seed in seeds:
-                if device.type=='cuda':torch.cuda.synchronize(device)
-                start=time.perf_counter()
-                output_plan=sample_plan(model,obs,seed+raw_episode*100003+i)
-                if device.type=='cuda':torch.cuda.synchronize(device)
-                latencies.append({'episode':raw_episode,'protocol':protocol,'frame':i,'seed':seed,
-                                  'latency_ms':(time.perf_counter()-start)*1000})
-                action,ft=output_plan if isinstance(output_plan,tuple) else (output_plan,None)
-                plans.append(action[0].detach().cpu().numpy())
-                if ft is not None:force_plans.append(ft[0].detach().cpu().numpy())
-              action_plan=np.mean(plans,axis=0)
-              ft_plan=np.mean(force_plans,axis=0) if force_plans else None
-            # LeRobot-style action chunk extraction begins after observation history.
-            offset=int(model.config.n_obs_steps)-1
-            j=offset if protocol=='teacher_forced' else offset+i%execution
-            if j>=len(action_plan):raise ValueError('Action chunk index exceeds horizon')
-            predictions.append(action_plan[j])
-            if ft_plan is not None:
-              # A queued force forecast belongs to its original plan time.
-              # Only score forecasts made at the current observation.
-              wrench.append(ft_plan[0] if protocol=='teacher_forced' or i%execution==0 else None)
-          velocity=np.asarray(predictions)
-          if velocity.shape!=(len(times),6):raise ValueError('Invalid predicted velocities')
-          reconstructed=integrate(sources[references.joint_angle_reconstruction][0],velocity,times)
-          ee_pos,ee_ori=fk_errors(reconstructed,sources[references.joint_angle_reconstruction])
-          measures={
-            'action_velocity_mae_rad_s':np.mean(np.abs(velocity-target_v),axis=1),
-            'joint_angle_mae_rad':np.mean(np.abs(reconstructed-sources[references.joint_angle_reconstruction]),axis=1),
-            'ee_position_mm':ee_pos,'ee_orientation_deg':ee_ori,
-            'acceleration_mae_rad_s2':np.mean(np.abs(derivative(velocity,times)-target_acc),axis=1),
-            'gello_robot_tracking_mae_rad':np.mean(np.abs(sources['q_gello']-sources['q_robot']),axis=1)}
-          if model.config.force_dreaming:
-            if len(wrench)!=len(times):raise ValueError('Missing force forecasts')
-            # Future wrench must be aligned at t+1, never compared with current t.
-            for i in range(len(times)-1):
-              if 'future_ft' not in samples[i]:raise ValueError('Missing force-dreaming future_ft')
-              actual=torch.as_tensor(samples[i]['future_ft']).numpy()[0]
-              if wrench[i] is None:continue
-              predicted=np.asarray(wrench[i])
-              if not np.isfinite(predicted).all():raise ValueError('Nonfinite wrench forecast')
-              wrench_predictions.append(predicted)
-              wrench_targets.append(actual)
-              wrench_times.append(float(times[i+1]))
-              force_rows.append({'episode':raw_episode,'protocol':protocol,'condition':group,
-                'subsetting':sub,'target_frame':i+1,'time_s':float(times[i+1]),'hit_time_s':float(t_hit),
-                **{f'{name}_error':float(predicted[k]-actual[k]) for k,name in enumerate(('fx','fy','fz','tx','ty','tz'))},
-                'force_error_N':float(np.linalg.norm(predicted[:3]-actual[:3])),
-                'torque_error_Nm':float(np.linalg.norm(predicted[3:]-actual[3:]))})
-          if model.config.force_dreaming:
-            if not wrench_times:
-                raise ValueError(f'No valid force forecasts for {raw_episode} {protocol}')
-            wt=np.asarray(wrench_times);wp=np.asarray(wrench_predictions);wy=np.asarray(wrench_targets)
-            # Peak timing is only meaningful when the impact window is sampled.
-            # Chunked replay produces sparse fresh forecasts (every 8 frames).
-            wrench_reports.append({'episode':raw_episode,'protocol':protocol,
-                'condition':group,'subsetting':sub,
-                'metrics':evaluate_wrench(wt,wp,wy,float(t_hit))})
-            wrench_series_plot(wt,wp,wy,float(t_hit),
-                root/'figures'/'wrench'/f'episode_{raw_episode:06d}_{protocol}.png',
-                f'Episode {raw_episode}: {protocol} future wrench at t+1')
-          for window,mask in (('overall',np.ones(len(times),bool)),
-                              ('impact_pm2s',np.abs(times-t_hit)<=2)):
-            for metric,values in measures.items():
-              selected=values[mask];s=stats(selected)
-              episodes.append({'episode':raw_episode,'protocol':protocol,'condition':group,
-                  'subsetting':sub,'window':window,'metric':metric,**s})
-              for index in np.where(mask)[0]:
-                rows.append({'episode':raw_episode,'protocol':protocol,'condition':group,
-                    'subsetting':sub,'window':window,'metric':metric,'frame':int(index),
-                    'time_s':float(times[index]),'value':float(values[index])})
-              for key in ('holistic',group,sub):
-                distributions[(protocol,window,metric,key)].extend(selected.tolist())
-                episode_means[(protocol,window,metric,key)].append(float(selected.mean()))
-          print(f'[Flow evaluation] {protocol} episode={raw_episode}',flush=True)
-    write_csv(root/'frame_metrics.csv',rows);write_csv(root/'episode_metrics.csv',episodes)
-    write_csv(root/'latency.csv',latencies)
-    write_csv(root/'frame_distribution_summary.csv',[
-        {'protocol':p,'window':w,'metric':m,'group':g,**stats(v)}
-        for (p,w,m,g),v in sorted(distributions.items())])
-    write_csv(root/'episode_balanced_summary.csv',[
-        {'protocol':p,'window':w,'metric':m,'group':g,**stats(v)}
-        for (p,w,m,g),v in sorted(episode_means.items())])
-    if force_rows:
-      write_csv(root/'wrench_frame_metrics.csv',force_rows)
-      (root/'wrench_episode_metrics.json').write_text(
-          json.dumps(wrench_reports,indent=2)+'\n',encoding='utf-8')
-      wrench_error_boxplots(force_rows,root/'figures'/'wrench')
-      fgroups=defaultdict(list)
-      for r in force_rows:
-        for window,inside in [('overall',True),('impact_pm0p5s',abs(r['time_s']-impact_times[r['episode']])<=.5)]:
-          if inside:
-            for metric in ('force_error_N','torque_error_Nm'):
-              for group in ('holistic',r['condition'],r['subsetting']):fgroups[(r['protocol'],window,metric,group)].append(r[metric])
-      write_csv(root/'wrench_group_summary.csv',[{'protocol':p,'window':w,'metric':m,'group':g,**stats(v)}
-          for (p,w,m,g),v in sorted(fgroups.items())])
-    for protocol in ('teacher_forced','chunked_replay'):
-      for window in ('overall','impact_pm2s'):
-        for metric,unit in [('joint_angle_mae_rad','rad'),('ee_position_mm','mm'),('ee_orientation_deg','deg')]:
-          names=('seen_dark','unseen_normal','unseen_dark')
-          boxplot({n:distributions[(protocol,window,metric,n)] for n in names},
-                  f'{protocol} {window} {metric}',unit,root/'figures'/f'{protocol}_{window}_{metric}.png')
-          subs=[f'{c}_{p}' for c,letters in zip(names,('abcd','efgh','efgh')) for p in letters]
-          boxplot({n:distributions[(protocol,window,metric,n)] for n in subs},
-                  f'{protocol} {window} 12 subsettings',unit,
-                  root/'figures'/f'{protocol}_{window}_{metric}_12_subsettings.png')
-    report={'episodes':24,'protocols':['teacher_forced','chunked_replay'],
-       'references':vars(references),'execution_steps':execution,'noise_seeds':seeds,
-       'checkpoint':str(model_path(paths[0])),'force_dreaming':bool(model.config.force_dreaming),
-       'warning':'Offline recorded-observation evaluation, not closed-loop dynamics'}
-    output.parent.mkdir(parents=True,exist_ok=True)
-    output.write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
-    return report
-```
-
-## evaluation_conditions.py
-```python
-"""Validate 24 episodes and two observations per each of 12 subsettings."""
-import csv
-from collections import Counter
-from pathlib import Path
-
-def read_mapping(path):
-    with Path(path).open(newline='',encoding='utf-8') as f:rows=list(csv.DictReader(f))
-    if not rows:raise ValueError('Empty episode position mapping')
-    result={}
-    for r in rows:
-        i=int(r['episode']);p=r['position'].lower().strip()
-        if i in result:raise ValueError(f'Duplicate episode {i}')
-        result[i]=p
-    if set(result)!=set(range(101,125)):raise ValueError('Mapping must contain exactly episodes 101-124')
-    for start,allowed in ((101,'abcd'),(109,'efgh'),(117,'efgh')):
-        counts=Counter(result[i] for i in range(start,start+8))
-        if set(counts)!=set(allowed) or any(v!=2 for v in counts.values()):
-            raise ValueError(f'Condition {start}: expected exactly two episodes per position')
-    return result
-
-def condition(episode):
-    if 101<=episode<=108:return 'seen_dark'
-    if 109<=episode<=116:return 'unseen_normal'
-    if 117<=episode<=124:return 'unseen_dark'
-    raise ValueError(f'Unexpected episode {episode}')
-
-def hit_frames(path):
-    with Path(path).open(newline='',encoding='utf-8') as f:rows=list(csv.DictReader(f))
-    if not rows:raise ValueError('Empty hit-frame CSV')
-    fields=rows[0]
-    ek=next((k for k in ('episode','episode_index','episode_id') if k in fields),None)
-    fk=next((k for k in ('image_frame_index','hitting_frame','hit_frame','frame_index') if k in fields),None)
-    if not ek or not fk:raise ValueError(f'Unrecognized hit CSV columns: {list(fields)}')
-    result={}
-    for row in rows:
-        e=int(row[ek]);f=int(row[fk])
-        if e in result:raise ValueError(f'Duplicate hit frame {e}')
-        result[e]=f
-    if not set(range(101,125)).issubset(result):raise ValueError('Missing validation hit frames')
-    return result
-
-```
-
-## evaluation_metrics.py
-
-```python
-"""Frame-level error distributions; never mix force N and torque Nm."""
-import numpy as np
-
-def stats(x):
-    a=np.asarray(x,dtype=float).reshape(-1)
-    if not len(a) or not np.isfinite(a).all():raise ValueError('Empty/nonfinite distribution')
-    return {'count':len(a),'q1':float(np.percentile(a,25)),
-            'median':float(np.median(a)),'q3':float(np.percentile(a,75)),
-            'q4_max':float(a.max()),'mean':float(a.mean()),
-            'rmse':float(np.sqrt(np.mean(a*a)))}
-
-def fk_errors(pred,truth):
-    """UR5e FK must use the calibrated implementation in act_pkg.
-
-    A missing or incompatible FK interface is a hard error, not a zero metric.
-    """
-    from act_pkg import ur5e_fk
-    fn=next((getattr(ur5e_fk,n) for n in ('forward_kinematics','fk','ur5e_fk')
-             if callable(getattr(ur5e_fk,n,None))),None)
-    if fn is None:raise RuntimeError('No recognized callable in act_pkg.ur5e_fk; adapt FK interface')
-    pos=[];ori=[]
-    for a,b in zip(pred,truth):
-        A=np.asarray(fn(a),dtype=float);B=np.asarray(fn(b),dtype=float)
-        if A.shape!=(4,4) or B.shape!=(4,4):
-            raise ValueError('UR5e FK must return a homogeneous 4x4 matrix')
-        pos.append(np.linalg.norm(A[:3,3]-B[:3,3])*1000)
-        cosine=np.clip((np.trace(A[:3,:3].T@B[:3,:3])-1)/2,-1,1)
-        ori.append(np.degrees(np.arccos(cosine)))
-    return np.asarray(pos),np.asarray(ori)
-```
-
-## evaluation_plots.py
-
-```python
-"""Condition/subsetting boxplots; Q4 is reported as maximum, not a quartile."""
-from pathlib import Path
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
-
-def boxplot(distributions,title,unit,path):
-    names=list(distributions)
-    if any(not distributions[k] for k in names):raise ValueError('Empty plot group')
-    fig,ax=plt.subplots(figsize=(max(9,len(names)*1.15),6))
-    ax.boxplot([distributions[k] for k in names],tick_labels=names,showfliers=False)
-    ax.set_ylabel(unit);ax.set_title(title);ax.grid(axis='y',alpha=.3)
-    ax.tick_params(axis='x',rotation=45)
-    fig.tight_layout();path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
-    fig.savefig(path,dpi=180);plt.close(fig)
-
-
-def wrench_series_plot(times, predicted, measured, hit_time, destination, title):
-    """Six component traces with physical units and an impact-window marker."""
-    import numpy as np
-    t=np.asarray(times);p=np.asarray(predicted);y=np.asarray(measured)
-    if p.shape!=y.shape or p.shape!=(len(t),6):raise ValueError('Invalid wrench plot arrays')
-    labels=('Fx','Fy','Fz','Tx','Ty','Tz')
-    fig,axes=plt.subplots(3,2,figsize=(16,12),sharex=True)
-    for j,ax in enumerate(axes.flat):
-        ax.plot(t,y[:,j],label='Measured',linewidth=1.8)
-        ax.plot(t,p[:,j],label='Predicted',linewidth=1.5,alpha=.85)
-        ax.axvspan(hit_time-.5,hit_time+.5,color='orange',alpha=.12)
-        ax.axvline(hit_time,color='black',linestyle=':',linewidth=1)
-        ax.set_ylabel(f'{labels[j]} [{"N" if j<3 else "Nm"}]')
-        ax.grid(alpha=.2)
-        if j==0:ax.legend()
-    for ax in axes[-1]:ax.set_xlabel('Time [s]')
-    fig.suptitle(title);fig.tight_layout()
-    destination=Path(destination);destination.parent.mkdir(parents=True,exist_ok=True)
-    fig.savefig(destination,dpi=180);plt.close(fig)
-
-
-def wrench_error_boxplots(rows,root):
-    """Per-axis absolute error distributions, grouped by protocol and window."""
-    from collections import defaultdict
-    grouped=defaultdict(list)
-    for r in rows:
-        for window,inside in [('overall',True),('impact_pm0p5s',abs(r['time_s']-r['hit_time_s'])<=.5)]:
-            if inside:
-                for axis in ('fx','fy','fz','tx','ty','tz'):
-                    grouped[(r['protocol'],window,axis)].append(abs(r[f'{axis}_error']))
-    for (protocol,window,axis),values in grouped.items():
-        boxplot({axis:values},f'{protocol}: {axis} {window}',
-                'Absolute error [N]' if axis.startswith('f') else 'Absolute error [Nm]',
-                Path(root)/f'{protocol}_{window}_{axis}_boxplot.png')
-
-```
-
-## evaluation_references.py
-
-```python
-"""Independent GELLO/robot reference selection and trajectory derivatives."""
-from __future__ import annotations
-import csv
-from dataclasses import dataclass
-from pathlib import Path
-import numpy as np
-from scipy.signal import butter, sosfiltfilt
-
-@dataclass(frozen=True)
-class References:
-    action_prediction: str = 'q_gello'
-    joint_angle_reconstruction: str = 'q_robot'
-    acceleration: str = 'q_gello'
-
-    @classmethod
-    def from_dict(cls, raw):
-        value=cls(**(raw or {}))
-        if any(getattr(value,k) not in ('q_gello','q_robot') for k in vars(value)):
-            raise ValueError('References must be q_gello or q_robot')
-        return value
-
-def raw_trajectories(root: Path, episode: int):
-    path=Path(root)/f'episode_{episode:06d}'/'data.csv'
-    with path.open(newline='',encoding='utf-8') as stream: rows=list(csv.DictReader(stream))
-    if len(rows)<3: raise ValueError(f'Insufficient raw rows: {path}')
-    names=rows[0]
-    tk=next((k for k in ('elapsed_time','time') if k in names),None)
-    if tk is None: raise ValueError(f'Missing time column: {path}')
-    t=np.array([float(r[tk]) for r in rows])
-    sources={}
-    for name in ('q_robot','q_gello'):
-        cols=[f'{name}_{i}' for i in range(6)]
-        if not all(c in names for c in cols): raise ValueError(f'Missing {name} columns: {path}')
-        sources[name]=np.array([[float(r[c]) for c in cols] for r in rows])
-    if not np.isfinite(t).all() or np.any(np.diff(t)<=0):raise ValueError('Invalid timestamps')
-    if any(not np.isfinite(x).all() for x in sources.values()):raise ValueError('Nonfinite joints')
-    return t,sources
-
-def derivative(values,t):
-    return np.gradient(values,t,axis=0,edge_order=2)
-
-def filtered_velocity(q,t,cutoff):
-    v=derivative(q,t)
-    if cutoff is None or float(cutoff)<=0:return v
-    fs=1/np.median(np.diff(t))
-    if float(cutoff)>=fs/2:raise ValueError('Cutoff must be below Nyquist')
-    sos=butter(2,float(cutoff),btype='lowpass',fs=fs,output='sos')
-    if len(v)<16:raise ValueError('Too few frames for zero-phase filter')
-    return sosfiltfilt(sos,v,axis=0)
-
-def integrate(initial,vel,t):
-    out=np.empty_like(vel,dtype=float);out[0]=initial
-    out[1:]=initial+np.cumsum((vel[1:]+vel[:-1])*.5*np.diff(t)[:,None],axis=0)
-    return out
-
-```
-
-## evaluation_wrench.py
-```python
-"""Physical wrench forecast metrics and impact peak diagnostics.
-
-Only compares forecasts for the same lead time (t+1). Peak timing is
-measured from the sampled prediction series, not from unobserved samples.
-"""
-from __future__ import annotations
-import numpy as np
-
-AXES=('fx','fy','fz','tx','ty','tz')
-
-def describe(values):
-    a=np.asarray(values,dtype=float).reshape(-1)
-    if not a.size or not np.isfinite(a).all():raise ValueError('Empty/nonfinite wrench errors')
-    return {'count':int(a.size),'q1':float(np.quantile(a,.25)),
-            'median':float(np.median(a)),'q3':float(np.quantile(a,.75)),
-            'q4_max':float(a.max()),'mean':float(a.mean()),
-            'mae':float(np.abs(a).mean()),'rmse':float(np.sqrt(np.square(a).mean()))}
-
-def evaluate_wrench(times,predicted,measured,hit_time,window=.5):
-    t=np.asarray(times,dtype=float);p=np.asarray(predicted,dtype=float);y=np.asarray(measured,dtype=float)
-    if t.ndim!=1 or p.shape!=y.shape or p.shape!=(len(t),6):raise ValueError('Expected time [T], wrench [T,6]')
-    if not np.isfinite(t).all() or not np.isfinite(p).all() or not np.isfinite(y).all() or np.any(np.diff(t)<=0):
-        raise ValueError('Invalid wrench series/timestamps')
-    results={}
-    for name,mask in [('overall',np.ones(len(t),bool)),('impact_pm0p5s',np.abs(t-hit_time)<=window)]:
-        if not mask.any():raise ValueError(f'No samples in {name}')
-        d=p[mask]-y[mask]
-        results[name]={'force_norm_error_N':describe(np.linalg.norm(d[:,:3],axis=1)),
-                       'torque_norm_error_Nm':describe(np.linalg.norm(d[:,3:],axis=1)),
-                       'components':{axis:describe(d[:,j]) for j,axis in enumerate(AXES)}}
-    mask=np.abs(t-hit_time)<=window
-    peaks={}
-    for label,sl,unit in [('force',slice(0,3),'N'),('torque',slice(3,6),'Nm')]:
-        a=np.linalg.norm(p[mask,sl],axis=1);b=np.linalg.norm(y[mask,sl],axis=1)
-        tt=t[mask];i=int(a.argmax());j=int(b.argmax())
-        peaks[label]={'predicted_magnitude':float(a[i]),'measured_magnitude':float(b[j]),
-            'signed_magnitude_error':float(a[i]-b[j]),'absolute_magnitude_error':float(abs(a[i]-b[j])),
-            'predicted_time_s':float(tt[i]),'measured_time_s':float(tt[j]),
-            'signed_timing_error_s':float(tt[i]-tt[j]),
-            'absolute_timing_error_s':float(abs(tt[i]-tt[j])),'unit':unit}
-    results['impact_peaks']=peaks
-    return results
-
-```
-
-## config/evaluate_baseline.yaml
+# Refactoring of Imitation learning-based controller for evaluation and deployment files.
+
+- **Model architecture**
+	- `/act_pkg`, `/touch_pkg`, `/diffusion_pkg`, `/flow_pkg`
+- **Model formulation**
+	- Baseline : img + proprioception ($\bm{q}_{robot}$)
+	- Wrench(a.k.a. Force)-conditioned : img + proprioception ($\bm{q}_{robot}$) + wrench ($\bm{f}_{\mathrm{EE}}{,}\bm{\tau}_{\mathrm{EE}}$)
+	- Wrench(a.k.a. Force)-dreaming : img + proprioception ($\bm{q}_{robot}$) + wrench ($\bm{f}_{\mathrm{EE}}{,}\bm{\tau}_{\mathrm{EE}}$)
+		- Input is same as the Wrench-conditioned, but in training future wrench and action chunk are predicted and used in compuation of loss function.
+- **Image**
+	- I am training the model in either way: 2-raw image `none` in `deploy_act.yaml`, 2-raw-2-optficalflow images `dis`. If `dis` is selected, optical flow images are created in real-time and fed into the model. Thus, four images are fed to the model.
 ```yaml
-# Evaluation uses held-out episodes 101-124, never the training split.
-dataset:
-  repo_id: local/ur5e_batting_ximea_validation
-  root: /workspace/datasets/lerobot/ur5e_batting_ximea_validation
-  raw_root: /workspace/datasets/raw
-  fps: 60
-  episode_ranges: [[101, 124]]
-  # Match converted image features and the saved FlowPolicy config.
-  # 2 raw imgs.
-  #image_processing: {enabled: false, method: none}
-  # 2 raw imgs + 2 optflow imgs
-  image_processing: {enabled: true, method: dis}
-
-evaluation:
-  checkpoints:
-    - /workspace/outputs/flow/baseline/seed_0/checkpoints/best
-  device: cuda
-  batch_size: 1
-  # Same GELLO supervision and robot reconstruction conventions as ACT/DP.
-  execution_steps: 8
-
-  # Evaluation	Default reference	Alternative
-  # Action velocity prediction	q_gello	q_robot
-  # Joint-angle reconstruction	q_robot	q_gello
-  # EE position and orientation	FK of q_robot	FK of q_gello
-  # Joint acceleration	q_gello	q_robot
-  references:
-    action_prediction: q_gello
-    joint_angle_reconstruction: q_robot
-    acceleration: q_gello
-  target_velocity_lowpass_hz: 5.0
-  noise_seeds: [0, 1, 2, 3, 4]
-  # Provide actual episode-to-position assignments, two per position.
-  positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
-  hit_csv: /workspace/datasets/lerobots/image_frame_index.csv
-  output: /workspace/outputs/flow/baseline/evaluation/evaluation.json
-  overwrite: false
-
+image_processing_method: dis # Use none for RGB-only checkpoints.
+    dis_baseline_frames: 3
+    dis_preset: ULTRAFAST
+    dis_max_visual_motion_px: 40.0 # Must match dataset conversion.
+    image_size: [512, 512]
+    maximum_image_age_sec: 0.10
+    maximum_state_age_sec: 0.05
 ```
-
-## evaluate_force.yaml
-
+- **Deploymen Architecture**
+	- I am using asynchronous inference using multi-thread computation to reduce the delay caused by inference latency. : `AsyncDP_Mathematical_Description.md`
+	- The latency is computed in real-time and adaptively select `prefetch_remaining` to judge when to start the inference.
+	- When action chunks are overlapped, temporal weighting is applide across `blend_steps` using weighted function.
 ```yaml
-# Evaluation uses held-out episodes 101-124, never the training split.
-dataset:
-  repo_id: local/ur5e_batting_force_validation
-  root: /workspace/datasets/lerobot/ur5e_batting_force_validation
-  raw_root: /workspace/datasets/raw
-  fps: 60
-  episode_ranges: [[101, 124]]
-  # Match converted image features and the saved FlowPolicy config.
-  # 2 raw imgs.
-  #image_processing: {enabled: false, method: none}
-  # 2 raw imgs + 2 optflow imgs
-  image_processing: {enabled: true, method: dis}
+prefetch_remaining: 1 # Fixed threshold; P95 latency may trigger earlier.
+expected_sampling_latency_sec: 0.02
+prefetch_margin_sec: 0.02
+blend_steps: 3 # Smoothstep transition, nominally 50 ms at 60 Hz.
+max_transition_jump: 0.5 # 6D joint velocity L2 difference [rad/s].
+maximum_sampling_latency_sec: 0.15
+```
+	- keep this functionality.
+- **What to care about**
+	- In feeding input and outputing the results, preprocessing and postprocessing is essential, so please carefully check them.
+	- I have modified `ur_pkg/src/ur_driver.cpp`, so if necessary, please refactor the corresponding parts in each imitation-learning package.
+	- Please leave original functionalities unless modifications are necessary.
+	- Please fully refactor the files instead of revising partially or patch-like revisions.
+	- Please refactor in human-readable way.
+	- Please leave meaninful comments to improve readability.
+- **Refactoring Process**
+	- I will refactor each package one by one.
+		1. `act_pkg` 	: ACT-based model.
+		2. `touch_pkg`	: ACT-based model.
+		3. `diffusion_pkg`	: Temporal U-net based model with DDIM sampling.
+		4. `flow_pkg`		: Temporal U-net based model with ODE sampling.
+	- I will proceed with 1. `act_pkg` refactoring.
 
-evaluation:
-  checkpoints:
-    - /workspace/outputs/flow/force/seed_0/checkpoints/best
-  device: cuda
-  batch_size: 1
-  # Same GELLO supervision and robot reconstruction conventions as ACT/DP.
-  execution_steps: 8
 
-  # Evaluation	Default reference	Alternative
-  # Action velocity prediction	q_gello	q_robot
-  # Joint-angle reconstruction	q_robot	q_gello
-  # EE position and orientation	FK of q_robot	FK of q_gello
-  # Joint acceleration	q_gello	q_robot
-  references:
-    action_prediction: q_gello
-    joint_angle_reconstruction: q_robot
-    acceleration: q_gello
-  target_velocity_lowpass_hz: 5.0
-  noise_seeds: [0, 1, 2, 3, 4]
-  # Provide actual episode-to-position assignments, two per position.
-  positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
-  hit_csv: /workspace/datasets/lerobots/image_frame_index.csv
-  output: /workspace/outputs/flow/force/evaluation/evaluation.json
-  overwrite: false
+## ACT command list
+```markdown
+## Start ACT training
+- **convet**
+```bash
+python3 scripts/launch.py training --keep
+
+# convert all the data
+act_runner convert \
+  --config /workspace/src/act_pkg/config/dataset.yaml \
+  --split all
+  
+# convert training data
+act_runner convert \
+  --config /workspace/src/act_pkg/config/dataset.yaml \
+  --split train
+
+#convert only validation
+python3 scripts/launch.py training -- \
+  act_runner convert \
+  --config \
+  /workspace/src/act_pkg/config/dataset.yaml \
+  --split validation
+```
+- **training**
+```bash
+# if overwrite the json file
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  act_runner train \
+  --config \
+  /workspace/src/act_pkg/config/train_act.yaml \
+  --seed 2 \
+  --overwrite
+
+# Not overwrite the existing file
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  act_runner train \
+  --config \
+  /workspace/src/act_pkg/config/train_act.yaml \
+  --seed 2 
+```
+- **train five ensemble models with five seeds**
+```bash
+python3 scripts/launch.py \
+  training \
+  --name imitation_training_seeds 
+  --keep
+# inside docker image
+for seed in 0 1 2
+do
+    act_runner train \
+    --config \
+    /workspace/src/act_pkg/config/train_act.yaml \
+    --seed "${seed}" \
+	--overwrite
+done
+
+## Select the best model based on the training loss
+act_runner train \
+  --config /workspace/src/act_pkg/config/train_act.yaml \
+  --seed 0 \
+  --select-best-only
+```
+- **Offline evaluation**
+```bash
+python3 scripts/launch.py training -- \
+	act_runner evaluate \
+	--config /workspace/src/act_pkg/config/evaluate_act_two_protocols.yaml
+```
+- **Training stats by Wandb**
+```bash
+# Inspect the W&B log
+grep -R -E \
+  'View run at|View project at|wandb.ai|project|entity' \
+  ~/imitation_ws/outputs/act/batting_v1/seed_2/wandb \
+  --exclude='*.wandb' \
+  2>/dev/null
+
+# Links are usually shown at the tail
+# look for View run at: https://wandb.ai/<entity>/<project>/runs/wz5ue2j0
+# The URL printed by W&B is the easiest way to open the training dashboard.
+```
+
+## Start ACT deployment
+### AsyncACT implementations
+The adapter now:
+- Uses one GPU worker.
+- Separates inference from action publication.
+- Supports prefetch_remaining=0.
+- Supports positive prefetch thresholds.
+- Rejects temporal-ensembling checkpoints.
+- Discards stale action prefixes at chunk handoff.
+- Reports the number of discarded actions.
+- Important limitation: 
+```text
+The current handoff implementation uses processed-observation tick indices rather than a fully validated wall-clock scheduler. It is suitable for software testing, but its timing behavior must be validated before physical deployment.
+```
+
+```bash
+cd ~/imitation_ws && ./start_imitation_tmux.sh
+
+# terminal 1 : run UR controller
+ros2 run ur_pkg ur_driver_node \
+  --ros-args \
+  --params-file  /workspace/src/ur_pkg/config/ur_driver.yaml
+
+#terminal 2 : ACT inference
+act_runner infer \
+  --ros-args \
+  --params-file  /workspace/src/act_pkg/config/deploy_act.yaml
+
+#terminal 3 : Filter ACT commands
+act_runner filter \
+  --ros-args \
+  --params-file  /workspace/src/act_pkg/config/deploy_act.yaml
+
+#terminal 4 : Dashboard, image capturing, logging
+ros2 launch cam_pkg \
+  camera_pipeline.launch.py \
+  camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml \
+  consumer_config:=/workspace/src/cam_pkg/config/display_logger_qos.yaml \
+  enable_logger:=true \
+  enable_display:=true
+
+#terminal 5 : start gello-based ur controller if alignment is precise enough
+# Reset if required
+ros2 service call \
+  /learning_controller/reset_stop \
+  std_srvs/srv/Trigger \
+  "{}"
+
+# Arm (Start teleoperation)
+ros2 service call \
+  /learning_controller/arm \
+  std_srvs/srv/SetBool \
+  "{data: true}"
+ 
+# Disarm (stop)
+ros2 service call \
+  /learning_controller/arm \
+  std_srvs/srv/SetBool \
+  "{data: false}"
+
+#terminal 6: Monitor
+ros2 topic hz /q_robot
+ros2 topic hz /camera/synchronized_images
+ros2 topic hz /learned_qdot_raw
+ros2 topic hz /robot_qdot_cmd
+```
+
+## Build Docker image
+```bash
+## build both training and inference
+cd ~/imitation_ws && ./scripts/build_images.sh
+
+# Build training docker image
+cd ~/imitation_ws && docker build \
+  --progress=plain \
+  --file docker/Dockerfile.training \
+  --tag imitation-training:latest \
+  .
+
+# build runtime docker image
+cd ~/imitation_ws && docker build \
+  --progress=plain \
+  --file docker/Dockerfile.runtime \
+  --tag imitation-runtime:latest \
+  .
 
 ```
 
-## evaluate_force_dreaming.yaml
-```yaml
-# Evaluation uses held-out episodes 101-124, never the training split.
-dataset:
-  repo_id: local/ur5e_batting_force_validation
-  root: /workspace/datasets/lerobot/ur5e_batting_force_validation
-  raw_root: /workspace/datasets/raw
-  fps: 60
-  episode_ranges: [[101, 124]]
-  # Match converted image features and the saved FlowPolicy config.
-  # 2 raw imgs.
-  #image_processing: {enabled: false, method: none}
-  # 2 raw imgs + 2 optflow imgs
-  image_processing: {enabled: true, method: dis}
+## Build ROS workspace
+```bash
+cd ~/imitation_ws && python3 scripts/launch.py runtime --name imitation_runtime_build --keep
 
-evaluation:
-  checkpoints:
-    - /workspace/outputs/flow/force_dreaming/lambda_0.1/seed_0/checkpoints/best
-  device: cuda
-  batch_size: 1
-  # Same GELLO supervision and robot reconstruction conventions as ACT/DP.
-  execution_steps: 8
+set +u && source /opt/ros/humble/setup.bash && set -u
+# build
+cd /workspace 
+## Optional
+rm -rf \
+  build/act_pkg \
+  build/cam_pkg \
+  install/act_pkg \
+  install/cam_pkg
 
-  # Evaluation	Default reference	Alternative
-  # Action velocity prediction	q_gello	q_robot
-  # Joint-angle reconstruction	q_robot	q_gello
-  # EE position and orientation	FK of q_robot	FK of q_gello
-  # Joint acceleration	q_gello	q_robot
-  references:
-    action_prediction: q_gello
-    joint_angle_reconstruction: q_robot
-    acceleration: q_gello
-  target_velocity_lowpass_hz: 5.0
-  noise_seeds: [0, 1, 2, 3, 4]
-  # Provide actual episode-to-position assignments, two per position.
-  positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
-  hit_csv: /workspace/datasets/lerobots/image_frame_index.csv
-  output: /workspace/outputs/flow/force_dreaming/lambda_0.001/evaluation/evaluation.json
-  overwrite: false
-
+#build
+colcon build \
+  --symlink-install \
+  --packages-select \
+  ur_pkg \
+  cam_pkg \
+  act_pkg \
+  --event-handlers console_direct+
+# source
+cd /workspace
+set +u
+source /opt/ros/humble/setup.bash
+source /workspace/install/setup.bash
+set -u
 ```
+```
+
+## I need to elaborate on which metrics to use in evaluation of the model
+- I will use 24 episodes for evaluation.
+- 24 is composed of three settings:
+    - 1~8 (episode idx = 101~108) : same four positions (a,b,c,d) as training but darker conditions (gain = 10 vs. trainining gain = 18-20)
+    - 9~16 (episode idx = 109~116) : different four positions (e,f,g,h) from traing but the same brightness conditions (gain = 18)
+    - 17~24 (episode idx = 117~124) : different four positions (e,f,g,h) and darker conditions (gain = 10)
+- So, I wanna check the performance for 12 sub settings including two samples per setting in addition to holistic score.
+
+## Metrics
+- I consistently need 
+	- (model-formulation-level evaluation) 
+		1. reconstruction plots for each episode in EE pose, joint angle and wrench (optional only for wrench-dreaming).
+		2. boxplots for 3 conditions across 1~24.
+	- (holistic-level evaluation by using data of each formulation) 
+		3. model-formulation-level (baseline, wrench, ) comparison using boxplots.
+		- inter-model-level comparison using boxplots
+			4. different backbone with the same formulation(baseline, wrench-conditioned, wrench-dreaming)
+			5. different backbone with the best formulation within each backbone.
+
+
+### 1. Overall joint angle reconstruction error
+- Q1, median (Q2), Q3 and Q4 values for box plots using joint angle error at all time steps.
+
+### 2. Hitting-time joint angle reconstruction error.
+- Q1, median (Q2), Q3 and Q4 values for box plots using joint angle error at 2 seconds before and after hitting.
+- hitting image frame is saved in `workspace/datasets/lerobots/image_frame_index.csv`
+
+### 3. Overall end-effector (EE) pose error
+- Q1, median (Q2), Q3 and Q4 values for box plots using pose error computed from joint angle at all time steps.
+- need UR5e forward kinematics.
+    - use `act_pkg/act_pkg/ur5e_fk.py` to compute EE pose
+    - position & orientation error.
+
+### 4. Hitting-time joint angle reconstruction error.
+- Q1, median (Q2), Q3 and Q4 values for box plots using pose error computed from joint angle  at 2 seconds before and after hitting.
+- hitting image frame is saved in `workspace/datasets/lerobots/image_frame_index.csv`
+- need UR5e FK : use `act_pkg/act_pkg/ur5e_fk.py` to compute EE pose
+    - position & orientation error.
+
+### 5. (Optional) Wrench (Force/Torque) Prediction and Error
+- Force/Torque Prediction error for force-dreaming.
+- Q1, median (Q2), Q3 and Q4 values for box plots using wrench error at all time steps.
+
+### 6. (Optional) Wrench (Force/Torque) Prediction and Error at hitting frame
+- Force/Torque Prediction error for force-dreaming.
+- Q1, median (Q2), Q3 and Q4 values for box plots using pose error computed from joint angle at 0.5 seconds before and after hitting.
+- Peak value difference from the hitting timing
+
+## Description Asyncronous Deployment
+```markdown
+# 4. Publication-ready mathematical description of AsyncDP
+![Async. DP Inference (after 2nd)](async_dp_inference_2.png)
+
+## Asynchronous Diffusion Policy with Latency-Aware Replanning and Smooth Trajectory Transitions
+
+### 4.1 Overview
+
+To improve the responsiveness of diffusion-based visuomotor control in dynamic robotic manipulation, we employ an asynchronous action-generation framework that decouples observation acquisition, policy inference, and robot command publication.
+
+Unlike conventional chunk-based execution, where newly generated action sequences are applied only after the preceding chunk has been exhausted, the proposed framework supports latency-aware replanning and temporally aligned replacement of ongoing action sequences.
+
+To mitigate command discontinuities caused by replacing previously generated trajectories, a short smoothstep transition is introduced between the currently executing and newly predicted action sequences.
+
+The framework consists of three components:
+
+1. Timestamped observation-history management.
+2. Asynchronous diffusion-based action generation.
+3. Latency-aware action scheduling with smooth trajectory transitions.
+
+### 4.2 Timestamped observation history
+
+Let the robot observation at discrete timestep $t$ be:
+
+$$
+\mathbf{o}_t = \left[\mathbf{q}_t,\mathbf{F}_t,\mathbf{I}_t\right]
+$$
+
+where:
+
+- $\mathbf{q}_t\in\mathbb{R}^6$ denotes robot joint positions.
+- $\mathbf{F}_t\in\mathbb{R}^6$ denotes force/torque measurements, when available.
+- $\mathbf{I}_t$ denotes visual observations, including RGB images and optional optical-flow representations.
+
+For the baseline policy, the force/torque component is omitted.
+
+Given an observation horizon $N_o$, the policy maintains:
+
+$$
+\boxed{\mathcal{O}_t=\left\{\mathbf{o}_{t-N_o+1},\ldots,\mathbf{o}_t\right\}} \tag{1}
+$$
+
+The observation history is updated independently of the action-execution process.
+
+This separation allows the policy to construct temporally consistent observation windows even when action generation and execution proceed at different rates.
+
+### 4.3 Asynchronous diffusion-based action generation
+
+The diffusion policy generates an action sequence conditioned on the observation history:
+
+$$
+\boxed{\hat{\mathbf{A}}_t=\pi_\theta(\mathcal{O}_t)} \tag{2}
+$$
+
+where:
+
+$$
+\hat{\mathbf{A}}_t=\left[\hat{\mathbf{a}}_{t|t},\hat{\mathbf{a}}_{t+1|t},\ldots,\hat{\mathbf{a}}_{t+N_a-1|t}\right]
+$$
+
+and $N_a$ denotes the action-execution horizon.
+
+The notation $\hat{\mathbf{a}}_{t+k|t}$ represents the action intended for timestep $t+k$, predicted using observations available at timestep $t$.
+
+The diffusion model generates the sequence through iterative denoising:
+
+$$
+\mathbf{A}^{(k-1)}=\mathcal{D}_\theta\left(\mathbf{A}^{(k)},k,\mathcal{O}_t\right) \tag{3}
+$$
+
+where $\mathcal{D}_\theta$ denotes the diffusion reverse-step operator, including the learned denoising network and scheduler.
+
+Because diffusion inference involves multiple sequential denoising steps, its execution time may exceed one robot control interval.
+
+We therefore execute policy inference in a dedicated worker, while the robot command publisher continues operating independently.
+
+### 4.4 Latency-aware action alignment
+
+Let:
+
+- $t_o$ denote the timestamp associated with the observation used for inference.
+- $t_c$ denote the current command-execution time.
+- $\Delta t$ denote the nominal control interval.
+
+The number of elapsed action intervals is:
+
+$$
+\boxed{k_{\mathrm{stale}}=\left\lfloor\frac{t_c-t_o}{\Delta t}\right\rfloor} \tag{4}
+$$
+
+The first executable action from the newly generated sequence is:
+
+$$
+\boxed{\hat{\mathbf{a}}_{t_o+k_{\mathrm{stale}}|t_o}} \tag{5}
+$$
+
+Actions preceding this index are discarded because their intended execution times have already elapsed.
+
+The remaining action horizon is:
+
+$$
+\boxed{N_{\mathrm{remaining}}=\max\left(0,N_a-k_{\mathrm{stale}}\right)} \tag{6}
+$$
+
+This prevents newly generated trajectories from being executed with an additional delay corresponding to their inference latency.
+
+**Implementation qualification:** Your current runtime uses monotonic observation-receipt time as $t_o$. The mathematical formulation assumes that this timestamp represents the intended action-sequence origin. Actual camera exposure timing must be calibrated before claiming exact sensor-to-action alignment.
+
+### 4.5 Latency-aware prefetch scheduling
+
+To initiate action generation before the currently executing sequence becomes exhausted, we introduce a latency-aware prefetch condition.
+
+Let:
+
+- $N_p$ denote the configured prefetch threshold.
+- $T_{\mathrm{inf}}^{95}$ denote the estimated 95th-percentile inference latency.
+- $T_m$ denote an additional scheduling margin.
+- $f_c$ denote the nominal control frequency.
+
+The effective prefetch threshold is:
+
+$$
+\boxed{N_p^{\mathrm{eff}}=\max\left(N_p,\left\lceil f_c\left(T_{\mathrm{inf}}^{95}+T_m\right)\right\rceil\right)} \tag{7}
+$$
+
+A new inference request is initiated when:
+
+$$
+\boxed{N_{\mathrm{remaining}}\leq N_p^{\mathrm{eff}}} \tag{8}
+$$
+
+provided that no inference request is already running and no pending action sequence is awaiting activation.
+
+The latency estimate is updated using recent inference measurements.
+
+This scheduling mechanism accounts for changes in GPU sampling time and reduces dependence on a fixed prefetch threshold.
+
+### 4.6 Timestamp-aligned action replacement
+
+Let $\mathbf{A}^{\mathrm{old}}$ denote the currently executing action sequence and $\mathbf{A}^{\mathrm{new}}$ denote a newly generated sequence.
+
+When the new sequence becomes available, both trajectories are indexed according to the same intended execution time.
+
+The corresponding actions are $\mathbf{a}_{\mathrm{old}}(t)$ and $\mathbf{a}_{\mathrm{new}}(t)$.
+
+Before initiating a transition, the disagreement between the two predictions is evaluated:
+
+$$
+\boxed{d_t=\left\|\mathbf{a}_{\mathrm{new}}(t)-\mathbf{a}_{\mathrm{old}}(t)\right\|_2} \tag{9}
+$$
+
+A transition is permitted when:
+
+$$
+\boxed{d_t\leq d_{\max}} \tag{10}
+$$
+
+where $d_{\max}$ denotes the maximum admissible action disagreement.
+
+This condition prevents a newly generated sequence from abruptly replacing the current trajectory when the predicted actions differ substantially.
+
+It should be noted that $d_{\max}$ is a trajectory-transition threshold rather than a physical acceleration constraint.
+
+### 4.7 Smoothstep trajectory transition
+
+To preserve continuity during action replacement, the executed action is computed as:
+
+$$
+\boxed{\mathbf{a}_t=(1-\alpha_t)\mathbf{a}_{\mathrm{old}}(t)+\alpha_t\mathbf{a}_{\mathrm{new}}(t)} \tag{11}
+$$
+
+The transition coefficient is defined using the cubic smoothstep function:
+
+$$
+\boxed{\alpha_t=3s_t^2-2s_t^3} \tag{12}
+$$
+
+where:
+
+$$
+\boxed{s_t=\operatorname{clip}\left(\frac{t-t_s}{T_b},0,1\right)} \tag{13}
+$$
+
+Here:
+
+- $t_s$ denotes the transition initiation time.
+- $T_b$ denotes the blending duration.
+- $\alpha_t\in[0,1]$ determines the contribution of the new trajectory.
+
+The smoothstep function satisfies:
+
+$$
+\alpha(0)=0,\qquad \alpha(1)=1
+$$
+
+and:
+
+$$
+\alpha'(0)=0,\qquad \alpha'(1)=0
+$$
+
+These properties provide a gradual change in the relative contribution of the old and new predictions.
+
+Unlike simple exponential averaging, the transition has a finite, explicitly defined duration.
+
+The zero endpoint derivatives apply to the blending coefficient, not necessarily to the resulting robot velocity or acceleration. Physical motion constraints must still be enforced separately.
+
+### 4.8 Robot command publication
+
+The final action command is obtained from the blended trajectory:
+
+$$
+\boxed{\dot{\mathbf{q}}^{\,\mathrm{raw}}_t=\mathbf{a}_t} \tag{14}
+$$
+
+The raw predicted joint velocity is subsequently processed by an independent command-filtering module:
+
+$$
+\boxed{\dot{\mathbf{q}}^{\,\mathrm{cmd}}_t=\mathcal{F}\left(\dot{\mathbf{q}}^{\,\mathrm{raw}}_t\right)} \tag{15}
+$$
+
+where $\mathcal{F}$ represents the existing velocity-filtering and acceleration-limiting pipeline.
+
+This separation allows the asynchronous policy scheduler to focus on prediction freshness and temporal continuity, while the command-filtering module enforces the configured motion limits.
+
+# 5. Summary of the proposed design
+
+## Manuscript-ready paragraph
+
+**Asynchronous Diffusion Policy with Latency-Aware Action Scheduling.** To improve responsiveness in dynamic robotic manipulation, we employ an asynchronous diffusion-based action-generation framework that separates observation acquisition, policy inference, and action execution. A timestamped observation buffer maintains the most recent sensory measurements independently of the action scheduler, enabling the diffusion policy to generate action sequences conditioned on temporally consistent observation histories. To compensate for variable inference latency, newly generated sequences are aligned with the current execution timestep, and actions whose intended execution times have elapsed are discarded. Inference prefetching is initiated according to the remaining action horizon and an estimate of the upper-tail sampling latency. Rather than waiting for the current action sequence to finish, the scheduler permits timestamp-aligned replacement using a short smoothstep transition between overlapping predictions. A transition guard rejects replacements exhibiting excessive action disagreement, while an independent command-filtering module remains responsible for enforcing physical motion constraints. The resulting architecture is designed to balance prediction freshness and trajectory continuity without blocking robot command publication during diffusion inference.
+```
+
+

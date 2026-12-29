@@ -1,20 +1,36 @@
+"""Unified CLI entry point for ACT dataset conversion, training, evaluation, and runtime.
+
+Subcommands are imported lazily so training Docker images (which omit ROS 2 packages)
+can run ``convert``, ``train``, ``evaluate``, and ``compare`` cleanly while ROS runtime
+images run ``infer`` and ``filter``.
+"""
 from __future__ import annotations
 
 import argparse
 import importlib
 from collections.abc import Callable, Sequence
 
-# Store module names rather than importing every command at process startup.
-# Training images intentionally do not contain ROS 2 Python packages such as
-# rclpy, cv_bridge, or cam_pkg. Lazy importing allows convert/train/evaluate to
-# run there while infer/filter remain available in the ROS runtime image.
 COMMAND_MODULES: dict[str, str] = {
     "convert": "act_pkg.dataset_converter",
     "train": "act_pkg.train_act",
     "evaluate": "act_pkg.evaluate_act",
+    "compare": "act_pkg.evaluation_compare",
     "infer": "act_pkg.inference_node",
     "filter": "act_pkg.filter_node",
 }
+
+ROS_ONLY_COMMANDS = frozenset({"infer", "filter"})
+ROS_DEPENDENCY_ROOTS = frozenset(
+    {
+        "rclpy",
+        "cv_bridge",
+        "cam_pkg",
+        "sensor_msgs",
+        "geometry_msgs",
+        "std_msgs",
+        "std_srvs",
+    }
+)
 
 
 def load_handler(command: str) -> Callable[[Sequence[str] | None], None]:
@@ -22,27 +38,17 @@ def load_handler(command: str) -> Callable[[Sequence[str] | None], None]:
     try:
         module = importlib.import_module(module_name)
     except ModuleNotFoundError as error:
-        # Give a targeted explanation only when the selected runtime command
-        # needs ROS dependencies that are absent from the training image.
-        if command in {"infer", "filter"} and error.name in {
-            "rclpy",
-            "cv_bridge",
-            "cam_pkg",
-            "sensor_msgs",
-            "geometry_msgs",
-            "std_msgs",
-            "std_srvs",
-        }:
+        if command in ROS_ONLY_COMMANDS and error.name in ROS_DEPENDENCY_ROOTS:
             raise RuntimeError(
-                f"The '{command}' command requires the ROS runtime image; "
-                "launch with 'python3 scripts/launch.py runtime -- ...'. "
-                f"Missing module: {error.name}"
+                f"Command '{command}' requires the ROS runtime image "
+                "(launch with 'python3 scripts/launch.py runtime -- ...'). "
+                f"Missing dependency: {error.name}"
             ) from error
         raise
 
     handler = getattr(module, "main", None)
     if not callable(handler):
-        raise RuntimeError(f"{module_name} does not expose a callable main()")
+        raise RuntimeError(f"Module {module_name!r} does not expose a callable main()")
     return handler
 
 
@@ -50,8 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="act_runner",
         description=(
-            "ACT dataset conversion, training, evaluation, ROS inference, "
-            "and command filtering."
+            "ACT dataset conversion, training, two-protocol evaluation, "
+            "cross-model comparison, ROS async inference, and command filtering."
         ),
     )
     parser.add_argument("command", choices=tuple(COMMAND_MODULES))

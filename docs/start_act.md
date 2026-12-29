@@ -1,71 +1,122 @@
 ## Start ACT training
-- **convet**
+
+- **Convert**
 ```bash
 python3 scripts/launch.py training --keep
 
-# convert all the data
+# Convert all data
 act_runner convert \
   --config /workspace/src/act_pkg/config/dataset.yaml \
   --split all
-  
-# convert training data
+
+# Convert training data only
 act_runner convert \
   --config /workspace/src/act_pkg/config/dataset.yaml \
   --split train
 
-#convert only validation
+# Convert validation data only (one-shot container run)
 python3 scripts/launch.py training -- \
   act_runner convert \
-  --config \
-  /workspace/src/act_pkg/config/dataset.yaml \
+  --config /workspace/src/act_pkg/config/dataset.yaml \
   --split validation
 ```
-- **training**
+
+- **Training**
 ```bash
-# if overwrite the json file
+# Overwrite existing run directory
 cd ~/imitation_ws && python3 scripts/launch.py training -- \
   act_runner train \
-  --config \
-  /workspace/src/act_pkg/config/train_act.yaml \
+  --config /workspace/src/act_pkg/config/train_act.yaml \
   --seed 2 \
   --overwrite
 
-# Not overwrite the existing file
+# Do not overwrite existing run directory
 cd ~/imitation_ws && python3 scripts/launch.py training -- \
   act_runner train \
-  --config \
-  /workspace/src/act_pkg/config/train_act.yaml \
-  --seed 2 
+  --config /workspace/src/act_pkg/config/train_act.yaml \
+  --seed 2
 ```
-- **train five ensemble models with five seeds**
+
+- **Train ensemble models across multiple seeds**
 ```bash
 python3 scripts/launch.py \
   training \
-  --name imitation_training_seeds 
+  --name imitation_training_seeds \
   --keep
-# inside docker image
+
+# Inside Docker container (use `0 1 2 3 4` for a 5-seed ensemble)
 for seed in 0 1 2
 do
-    act_runner train \
-    --config \
-    /workspace/src/act_pkg/config/train_act.yaml \
+  act_runner train \
+    --config /workspace/src/act_pkg/config/train_act.yaml \
     --seed "${seed}" \
-	--overwrite
+    --overwrite
 done
 
-## Select the best model based on the training loss
+# Select the best checkpoint based on training loss
 act_runner train \
   --config /workspace/src/act_pkg/config/train_act.yaml \
   --seed 0 \
   --select-best-only
 ```
-- **Offline evaluation**
+
+- **Offline evaluation (single checkpoint, 24 episodes, two protocols)**
 ```bash
-python3 scripts/launch.py training -- \
-	act_runner evaluate \
-	--config /workspace/src/act_pkg/config/evaluate_act_two_protocols.yaml
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  act_runner evaluate \
+  --config /workspace/src/act_pkg/config/evaluate_act_two_protocols.yaml
 ```
-- **Training stats by Wandb**
+
+- **Cross-formulation & inter-model comparison (`evaluation_compare.py`)**
+```bash
+# 1. Model-formulation comparison within one backbone
+#    (e.g., baseline vs. wrench_conditioned vs. wrench_dreaming)
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  act_runner compare \
+  --eval-dirs \
+    /workspace/outputs/act/batting_v1_baseline/evaluation_two_protocols \
+    /workspace/outputs/touch/batting_v1_wrench_cond/evaluation_two_protocols \
+    /workspace/outputs/touch/batting_v1_wrench_dream/evaluation_two_protocols \
+  --output-dir /workspace/outputs/comparisons/act_formulations \
+  --protocol chunked_replay \
+  --level frame
+
+# 2. Full inter-model comparison across backbones (ACT, Touch, Diffusion, Flow)
+#    Generates:
+#      - formulation_comparison/          (within each backbone)
+#      - inter_model_same_formulation/    (same formulation across backbones)
+#      - inter_model_best/                (best formulation per backbone)
+#      - comparison_summary.csv
+cd ~/imitation_ws && python3 scripts/launch.py training -- \
+  act_runner compare \
+  --eval-dirs \
+    /workspace/outputs/act/batting_v1_baseline/evaluation_two_protocols \
+    /workspace/outputs/touch/batting_v1_wrench_cond/evaluation_two_protocols \
+    /workspace/outputs/touch/batting_v1_wrench_dream/evaluation_two_protocols \
+    /workspace/outputs/diffusion/batting_v1_baseline/evaluation_two_protocols \
+    /workspace/outputs/diffusion/batting_v1_wrench_cond/evaluation_two_protocols \
+    /workspace/outputs/diffusion/batting_v1_wrench_dream/evaluation_two_protocols \
+    /workspace/outputs/flow/batting_v1_baseline/evaluation_two_protocols \
+    /workspace/outputs/flow/batting_v1_wrench_cond/evaluation_two_protocols \
+    /workspace/outputs/flow/batting_v1_wrench_dream/evaluation_two_protocols \
+  --output-dir /workspace/outputs/comparisons/all_models_chunked \
+  --protocol chunked_replay \
+  --level frame \
+  --selection-metric ee_position_mm \
+  --selection-window hitting_pm2s
+
+# 3. Episode-balanced comparison for teacher_forced protocol (inside container)
+act_runner compare \
+  --eval-dirs \
+    /workspace/outputs/act/batting_v1_baseline/evaluation_two_protocols \
+    /workspace/outputs/diffusion/batting_v1_baseline/evaluation_two_protocols \
+    /workspace/outputs/flow/batting_v1_baseline/evaluation_two_protocols \
+  --output-dir /workspace/outputs/comparisons/baseline_teacher_forced_ep \
+  --protocol teacher_forced \
+  --level episode
+```
+
+- **Training stats by W&B**
 ```bash
 # Inspect the W&B log
 grep -R -E \
@@ -74,45 +125,46 @@ grep -R -E \
   --exclude='*.wandb' \
   2>/dev/null
 
-# Links are usually shown at the tail
-# look for View run at: https://wandb.ai/<entity>/<project>/runs/wz5ue2j0
-# The URL printed by W&B is the easiest way to open the training dashboard.
+# Links are usually shown at the tail:
+#   View run at: [https://wandb.ai/](https://wandb.ai/)<entity>/<project>/runs/<run_id>
 ```
 
+---
+
 ## Start ACT deployment
-### AsyncACT implementations
-The adapter now:
-- Uses one GPU worker.
-- Separates inference from action publication.
-- Supports prefetch_remaining=0.
-- Supports positive prefetch thresholds.
-- Rejects temporal-ensembling checkpoints.
-- Discards stale action prefixes at chunk handoff.
-- Reports the number of discarded actions.
-- Important limitation: 
+
+### AsyncACT implementation notes
+The refactored runtime adapter:
+- Uses a single dedicated GPU worker thread for all PyTorch/CUDA calls.
+- Separates asynchronous policy inference from nominal 60 Hz action publication.
+- Supports `prefetch_remaining = 0` as well as positive thresholds with adaptive P95 latency prefetching (`N_p^eff`).
+- Rejects temporal-ensembling checkpoints (`temporal_ensemble_coeff != None`).
+- Discards stale action prefixes (`k_stale`) at chunk handoff and reports `discarded_prefix`, `total_discarded`, and `effective_prefetch_threshold`.
+- Applies L2 transition-jump rejection (`max_transition_jump`) and cubic smoothstep blending (`blend_steps`) across overlapping chunks.
+- Important limitation:
 ```text
-The current handoff implementation uses processed-observation tick indices rather than a fully validated wall-clock scheduler. It is suitable for software testing, but its timing behavior must be validated before physical deployment.
+Plans are anchored to monotonic observation-receipt time rather than hardware-calibrated camera exposure timestamps. Timing and smoothstep handoffs must be validated in dry-run mode (physically_disabled: true, start_armed: false) before physical deployment.
 ```
 
 ```bash
 cd ~/imitation_ws && ./start_imitation_tmux.sh
 
-# terminal 1 : run UR controller
+# Terminal 1: Run UR5e driver
 ros2 run ur_pkg ur_driver_node \
   --ros-args \
-  --params-file  /workspace/src/ur_pkg/config/ur_driver.yaml
+  --params-file /workspace/src/ur_pkg/config/ur_driver.yaml
 
-#terminal 2 : ACT inference
+# Terminal 2: AsyncACT inference node (RGB or RGB+DIS optical flow)
 act_runner infer \
   --ros-args \
-  --params-file  /workspace/src/act_pkg/config/deploy_act.yaml
+  --params-file /workspace/src/act_pkg/config/deploy_act.yaml
 
-#terminal 3 : Filter ACT commands
+# Terminal 3: Command safety filter node (watchdog, LPF, vel/accel limits)
 act_runner filter \
   --ros-args \
-  --params-file  /workspace/src/act_pkg/config/deploy_act.yaml
+  --params-file /workspace/src/act_pkg/config/deploy_act.yaml
 
-#terminal 4 : Dashboard, image capturing, logging
+# Terminal 4: Dashboard, synchronized camera publishing, and logging
 ros2 launch cam_pkg \
   camera_pipeline.launch.py \
   camera_config:=/workspace/src/cam_pkg/config/cam_publish_runtime.yaml \
@@ -120,76 +172,90 @@ ros2 launch cam_pkg \
   enable_logger:=true \
   enable_display:=true
 
-#terminal 5 : start gello-based ur controller if alignment is precise enough
-# Reset if required
+# Terminal 5: Policy reset & filter arm/disarm controls
+# Reset AsyncACT plans and scheduler (optional)
+ros2 service call \
+  /act_policy/reset \
+  std_srvs/srv/Trigger \
+  "{}"
+
+# Reset latched filter stop if required
 ros2 service call \
   /learning_controller/reset_stop \
   std_srvs/srv/Trigger \
   "{}"
 
-# Arm (Start teleoperation)
+# Arm (start robot command output)
 ros2 service call \
   /learning_controller/arm \
   std_srvs/srv/SetBool \
   "{data: true}"
- 
-# Disarm (stop)
+
+# Disarm (stop robot command output)
 ros2 service call \
   /learning_controller/arm \
   std_srvs/srv/SetBool \
   "{data: false}"
 
-#terminal 6: Monitor
+# Terminal 6: Monitor topic rates and runtime telemetry
 ros2 topic hz /q_robot
 ros2 topic hz /camera/synchronized_images
 ros2 topic hz /learned_qdot_raw
 ros2 topic hz /robot_qdot_cmd
+ros2 topic echo /learning_controller/status
+ros2 topic echo /learning_controller/filter_status
 ```
 
-## Build Docker image
+---
+
+## Build Docker images
+
 ```bash
-## build both training and inference
+# Build both training and runtime images
 cd ~/imitation_ws && ./scripts/build_images.sh
 
-# Build training docker image
+# Build training Docker image
 cd ~/imitation_ws && docker build \
   --progress=plain \
   --file docker/Dockerfile.training \
   --tag imitation-training:latest \
   .
 
-# build runtime docker image
+# Build runtime Docker image
 cd ~/imitation_ws && docker build \
   --progress=plain \
   --file docker/Dockerfile.runtime \
   --tag imitation-runtime:latest \
   .
-
 ```
 
+---
+
 ## Build ROS workspace
+
 ```bash
 cd ~/imitation_ws && python3 scripts/launch.py runtime --name imitation_runtime_build --keep
 
 set +u && source /opt/ros/humble/setup.bash && set -u
-# build
-cd /workspace 
-## Optional
+cd /workspace
+
+# Optional clean rebuild
 rm -rf \
   build/act_pkg \
   build/cam_pkg \
   install/act_pkg \
   install/cam_pkg
 
-#build
+# Build packages
 colcon build \
   --symlink-install \
   --packages-select \
-  ur_pkg \
-  cam_pkg \
-  act_pkg \
+    ur_pkg \
+    cam_pkg \
+    act_pkg \
   --event-handlers console_direct+
-# source
+
+# Source workspace
 cd /workspace
 set +u
 source /opt/ros/humble/setup.bash

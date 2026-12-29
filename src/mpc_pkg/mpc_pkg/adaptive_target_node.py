@@ -185,10 +185,10 @@ class AdaptiveTargetNode(Node):
         if not math.isfinite(arrival) or not (self.time_min < arrival <= self.time_max):
             return (arrival if math.isfinite(arrival) else None), "arrival_outside_window"
 
-        miss_px = float(np.linalg.norm(displacement - velocity * arrival))
-        tolerance_px = max(self.max_arrival_miss_px, 0.15 * float(np.linalg.norm(displacement)))
-        if miss_px > tolerance_px:
-            return arrival, "target_not_on_forward_motion"
+        #miss_px = float(np.linalg.norm(displacement - velocity * arrival))
+        #tolerance_px = max(self.max_arrival_miss_px, 0.15 * float(np.linalg.norm(displacement)))
+        #if miss_px > tolerance_px:
+        #    return arrival, "target_not_on_forward_motion"
         return arrival, "accepted"
 
     @staticmethod
