@@ -1,0 +1,193 @@
+# Combined IBVS + Imitation Learning (ACT / Touch / DP / CFM) Runtime Configuration
+# Succeeds mpc_pkg/config/ibvs.yaml. Shared by:
+#   - ibvs_tracking_node
+#   - adaptive_target_node
+#   - ibvs_blend_control_node
+#   - display_blend_node
+show_img: false
+
+runtime:
+  input_topic: /camera/synchronized_images
+  tracking_topic: /ibvs/tracking_json
+  preview_topic: /ibvs/preview_json
+  output_root: /workspace/outputs/ibvs_blend_runtime
+  dashboard_fps: 15
+  max_queue: 2
+  max_pair_age_sec: 0.15
+  record_video: true
+  # XIMEA synchronized pair only; RealSense RGB/depth is not stereo.
+  require_ximea: true
+
+detection_ball: template_matching  # template_matching | circle
+circle_detection:
+  brightness_circle: 100
+  minimum_size_circle: 10
+  circularity_circle: 0.5
+
+template_matching:
+  template_root: ../mpc_pkg/ibvs/template
+  use_cropped: true
+  theta_zncc: 0.72
+  mode_detection: HOLISTIC
+  scale_search: 3.0
+  greedy: true
+  verify_interval: 15
+  frame_lost: 3 # Consecutive missing frames before restoring original cropped PNG templates.
+  search_roi_file: /workspace/src/mpc_pkg/config/search_roi.csv
+  refine_bgs: true
+  scale_refine_bgs: 2.0
+  iou_regine_bgs: 0.5
+  replace_refine_bgs: false
+  scale_refine_template_min: 0.5
+  scale_refine_template_max: 2.0
+
+mot:
+  enabled: true
+  max_distance_px: 100.0
+  max_misses: 6
+  min_hits: 2
+  frame_past_mot: 5
+  pixel_static_mot: 10.0
+
+aruco:
+  dictionary: DICT_4X4_50
+  high_contrast: true
+  clahe_clip_limit: 2.0
+  detector_parameters:
+    adaptiveThreshWinSizeMin: 3
+    adaptiveThreshWinSizeMax: 47
+    adaptiveThreshWinSizeStep: 10
+    minMarkerPerimeterRate: 0.01
+    cornerRefinementMethod: SUBPIX
+  marker_ids:
+    back: 0
+    front: 1
+    top:
+    right:
+    left:
+  min_marker_side_px: 5
+  min_axis_norm_px: 2
+  max_reference_jump_px: 0
+  camera_priority:
+    cam1:
+      - [back]
+      - [front]
+    cam2:
+      - [back]
+      - [front]
+  require_reference_calibration: false
+  reference_offset_px:
+    cam1: {}
+    cam2: {}
+
+ibvs_control:
+  # both | either (recommended) | cam1 | cam2
+  required_cam_ibvs: either
+  min_excitation_rank: 2  # 4 only for 'both', otherwise 2.
+
+  # 100 Hz control & safety-filter tick rate (matches act_command_filter_node).
+  control_hz: 100.0
+  status_publish_hz: 50.0 # Raise from 10 Hz for denser weight/similarity CSV logging.
+  joint_velocity_lowpass_hz: 10.0
+  max_data_age_sec: 0.50
+  tracking_loss_grace_sec: 0.20
+  valid_recovery_frames: 2
+  max_pair_gap_sec: 0.10
+  forgetting: 0.995
+  covariance: 100.0
+  min_joint_motion_rad: 0.002
+  min_samples: 40
+  gain: 0.85
+  damping: 9.0
+  max_joint_velocity_rad_s: 3.14
+  tolerance_px: 5.0
+  # Require calibrated Jacobian before PRE_ENABLE (set false to bootstrap online with IL only).
+  require_calibrated_jacobian_on_pre_enable: true
+
+warmup:
+  enabled: false
+  # Hitting initial pose (keep aligned with ur_pkg/config/ur_driver.yaml).
+  initial_joints_rad: [-0.523, -0.1571, -0.99, 4.381, -4.19, -1.815]
+  random_range_deg: 10.0
+  duration_sec: 30.0
+  random_seed: 42
+  movej_speed_rad_s: 1.0
+  movej_acceleration_rad_s2: 1.0
+  return_tolerance_rad: 0.01
+  require_operator_approval: true
+  skip_if_calibrated: true
+  jacobian_file: /workspace/outputs/ibvs_runtime/calibrated_jacobian.yaml
+
+# Unified safety command filter (applied to IL_ONLY, BLENDED, and IBVS_ONLY outputs).
+# Aligned with act_pkg/config/deploy_act.yaml and ur_pkg/config/ur_driver.yaml.
+safety_filter:
+  action_lowpass_hz: 10.0
+  maximum_joint_velocity: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
+  maximum_joint_acceleration: [4.71, 4.71, 4.71, 4.71, 4.71, 4.71]
+
+# Imitation Learning raw velocity input (from act_pkg, touch_pkg, diffusion_pkg, or flow_pkg).
+learning_input:
+  topic: /learned_qdot_raw
+  command_timeout_sec: 0.50         # Stale IL smoothly falls back to IBVS or HOLD_ZERO.
+  latch_stop_on_invalid_payload: true
+
+# IBVS-prioritized blending based on End-Effector motion similarity & arrival time.
+blending:
+  similarity_space: image_ee        # ee_3d (UR5e J_v*qdot) | image_ee (J_img*qdot) | joint
+  tool_offset_m: [0.0, 0.0, 0.0]    # Optional [x, y, z] racket center offset in UR5e tool0 frame.
+  arrival_near_sec: 0.30            # t_arrival <= 0.30 s -> w_time = 1.0 (pure IBVS near impact).
+  arrival_far_sec: 1.20             # t_arrival >= 1.20 s -> w_time = time_weight_min.
+  time_weight_min: 0.55             # Minimum IBVS priority even when ball is far away.
+  il_max_weight: 0.45               # Upper bound on IL weight during ACTIVE IBVS target.
+  min_cosine_similarity: 0.0        # Disagreement (cos <= 0) gives 0 similarity -> IBVS wins.
+  magnitude_weight: 0.30            # Speed-ratio penalty weight in [0, 1] (0 = direction only).
+  min_ibvs_speed: 0.001             # [m/s] (ee_3d) or [px/s] (image_ee) noise floor.
+  min_il_speed: 0.001
+  weight_lowpass_hz: 15.0           # Smooths w_ibvs transitions entering/exiting ACTIVE.
+  hold_zero_on_target_reached: true # Hold intercept point once IBVS reaches tolerance_px.
+  il_weight_when_target_reached: 0.0
+  fallback_to_il_on_tracking_loss: false # Hold zero during brief grace window before re-arming.
+
+# Online RLS Jacobian adaptation J(q) using per-camera (dq, racket pixel ds) pairs.
+online_jacobian_update:
+  enabled: true
+  update_only_in_il_only: false      # false: continuously update per camera across ARMED & ACTIVE.
+  forgetting: 0.995                  # Online RLS forgetting factor (tracks configuration-dependent J(q)).
+  initial_covariance_after_load: 1.0 # Conservative warm-start P after loading calibrated YAML.
+  min_covariance: 0.01               # Floor on P eigenvalues so J(q) never freezes during long runs.
+  max_covariance: 25.0               # Cap on P eigenvalues to prevent windup in unexcited joints.
+  process_noise: 0.001               # Small random-walk Q added per update to track J(q) drift.
+  min_il_command_norm_rad_s: 0.02    # Only enforced when update_only_in_il_only: true.
+  max_pair_gap_sec: 0.10             # Max accumulation window between anchor and current frame.
+  max_joint_sync_gap_sec: 0.05       # Max time gap when aligning /q_robot to image timestamp.
+  max_joint_step_rad: 0.314          # Reject discontinuous joint jumps.
+  max_pixel_step_px: 80.0            # Reject marker ID swaps / detection outliers.
+  max_residual_px: 35.0              # Reject innovations exceeding |ds - J*dq| > 35 px.
+  autosave_on_shutdown: false        # Call /ibvs_blend/save_jacobian explicitly to persist.
+
+# Image-space flight prediction (reduced hit_target_hold_margin_sec: 2.0 -> 0.25 s).
+adaptive_target:
+  trajectory_prediction: parabolic
+  num_parabolic: 5
+  max_fit_rmse_px: 50.0
+  min_fit_samples: 4
+  max_tracking_age_sec: 0.15
+  min_downward_velocity_px_s: 0.0
+  time_min_to_target: 0.001
+  time_max_to_target: 2.0
+  hit_arm_valid_frames: 2
+  hit_arm_timeout_sec: 100.0
+  max_arrival_miss_px: 80.0
+  max_tracks: 7
+  max_missing_frames: 5
+  hit_target_hold_margin_sec: 0.25  # Reduced from 2.0 s for rapid handback to IL after impact.
+
+# Decoupled dashboard rendering & CSV logging owned by mpc_pkg/display_blend_node.py.
+blend_dashboard:
+  record_video: true
+  video_filename: blend_dashboard.mp4
+  dashboard_fps: 15
+  history_samples: 300
+  show_window: false
+  image_timeout_sec: 0.5
+  create_timestamped_run_dir: false # Set true to store each run in run_YYYYMMDD_HHMMSS/.

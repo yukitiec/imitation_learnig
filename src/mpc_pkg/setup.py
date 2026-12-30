@@ -86,6 +86,8 @@ setup(
             'ibvs_hit_control_node = mpc_pkg.ibvs_hit_control_node:main',
             'display_target_reach_node = mpc_pkg.display_target_reach_node:main',
 			"display_hit_node = mpc_pkg.display_hit_node:main",
+			"ibvs_blend_control_node = mpc_pkg.ibvs_blend_control_node:main",
+			"display_blend_node = mpc_pkg.display_blend_node:main",
             #"flow_runner = mpc_pkg.runner:main",
             #"flow_infer = mpc_pkg.inference_node:main",
         ],
