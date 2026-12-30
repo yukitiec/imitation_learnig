@@ -1,34 +1,35 @@
+# Fallback dataset settings. When a sibling dataset.yaml defines 'splits',
+# train_act.py automatically uses dataset.yaml's training split and
+# image_processing settings instead of these flat fields.
 dataset:
   repo_id: local/ur5e_batting_ximea
   root: /workspace/datasets/lerobot/ur5e_batting_ximea
   fps: 60
-  
+
 policy:
   type: act
-  observation_horizon: 1
-  # chunksize, horizon describes how far the policy predicts into the future.
-  # n_action_steps describes how many predicted actions are actually executed before switching to another prediction.
-  # This is conceptually similar to receding-horizon model predictive control.
-  chunk_size: 32 # 0.5 s for dynamic task.
-  execution_horizon: 8 # execute 0.133-sec action
+  observation_horizon: 1  # Standard LeRobot ACT uses 1 observation frame
+  # Receding-horizon control parameters at 60 Hz:
+  chunk_size: 32          # Predict 32 steps (~0.53 s) ahead for dynamic batting
+  execution_horizon: 8    # Execute 8 steps (~0.133 s) before re-querying
 
 training:
   batch_size: 8
   steps: 100000
   log_every_steps: 1000
-  checkpoint_every_steps: 25000 # checkpoints are so heavy.
-  seed: 0
+  checkpoint_every_steps: 25000
+  seed: 1
   device: cuda
-  # BF16 useful for deep learning, where avoiding numerical overflow is important.
-  precision: bf16 
-  wandb: true # Wandb log registration 
+  # Requested mixed precision (mapped to --policy.use_amp=true in lerobot-train).
+  precision: bf16
+  wandb: true
 
-  # for saving of best checkpoints
+  # Select best checkpoint post-training using logged training loss.
   best_checkpoint:
     enabled: true
     metric: train_loss
     selection_mode: min
-    
+
 output:
   directory: /workspace/outputs/act/batting_v1
   job_name: ur5e_batting_act

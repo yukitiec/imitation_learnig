@@ -1,4 +1,5 @@
 dataset:
+  # --- Raw & Output Dataset Paths ---
   raw_root: /workspace/datasets/raw
   episode_glob: "episode_*"
   output_root: /workspace/datasets/lerobot/ur5e_batting_ximea
@@ -8,29 +9,36 @@ dataset:
   image_size: [512, 512]
   use_videos: true
   overwrite: true
+
+  # --- Optional End-Effector / Force-Torque Modalities ---
+  # Disabled in baseline ACT (enabled in wrench-conditioned / wrench-dreaming).
   use_ee_pose: false
   use_ee_twist: false
   use_ft: false
 
-  # Keep measured UR joint angles as proprioceptive observations.
+  # --- Proprioception & Action Preprocessing ---
+  # Measured UR5e joint angles (rad) as proprioceptive state q_robot.
   observation_source: q_robot
-  
-  # Choose q_gello_velocity (leader intent) or q_robot_velocity (executed motion).
-  # Both are derivatives of joint POSITIONS using synchronized CSV timestamps.
-  # This is NOT a GELLO position command and must not be sent to a position controller.
-  # test command (visualize which is better.)
-  # Launch docker : cd ~/imitation_ws && python3 scripts/launch.py runtime --name imitation_runtime_touch_build --keep
-  # python3 -m act_pkg.compare_gello_robot --csv /workspace/datasets/raw/episode_000002/data.csv --output-dir /workspace/outputs/gello_robot_comparison --lowpass-hz 20.0
+
+  # Joint velocity target: 'q_gello_velocity' (leader intent) or
+  # 'q_robot_velocity' (executed motion), differentiated from joint positions
+  # using synchronized CSV timestamps. Do NOT send to a position controller.
+  # Diagnostic comparison command (inside ROS runtime container):
+  #   python3 -m act_pkg.compare_gello_robot \
+  #     --csv /workspace/datasets/raw/episode_000002/data.csv \
+  #     --output-dir /workspace/outputs/gello_robot_comparison --lowpass-hz 20.0
   action_source: q_gello_velocity
-  
-  # Preserve relatively fast human motion.
-  # Fourth-order Butterworth, zero-phase filtering.
-  action_lowpass_hz: 5.0 # 1.0 Hz: 159 ms, 2.0 Hz : 80 ms, 5.0 Hz : 32 ms.  
-  # to Preserves faster intended motion. 
-  # Most voluntary human movements operate at ~0.5 to 5 Hz for whole-body or limb cycles : https://ieeexplore.ieee.org/document/6290939, https://arxiv.org/html/2511.06796v1 
-  # Per-joint velocity clipping in rad/s; use validated operational limits, not just motor specs.
-  
+
+  # 4th-order zero-phase Butterworth low-pass filter on action velocities.
+  # 5.0 Hz (~32 ms characteristic window) preserves voluntary human motion
+  # (~0.5-5 Hz) while suppressing differentiation noise.
+  action_lowpass_hz: 5.0
+
+  # Per-joint velocity clipping bounds (rad/s) validated for safe operation.
   action_abs_limits: [3.14, 3.14, 3.14, 3.14, 3.14, 3.14]
+
+  # --- Train / Validation Episode Splits ---
+  # Automatically inherited by sibling train_act.yaml unless force_specific=true.
   splits:
     train:
       ranges: [[1, 100]]
@@ -40,7 +48,8 @@ dataset:
       ranges: [[101, 124]]
       output_root: /workspace/datasets/lerobot/ur5e_batting_ximea_validation
       repo_id: local/ur5e_batting_ximea_validation
-      
+
+  # --- Offline Training-Split Augmentation ---
   augment:
     enabled: true
     augmentation_factor: 1.5
@@ -55,24 +64,25 @@ dataset:
       enabled: true
       max_degrees: 2.5
 
-  # ACT uses the standard LeRobot shared RGB backbone for all four image keys.
-  # No custom architecture fork; feature tokens remain separate by camera key.
+  # --- Image Processing (2-RGB vs. 2-RGB + 2-DIS Optical Flow) ---
+  # Standard LeRobot ACT applies a shared RGB backbone across all image keys
+  # while keeping camera/flow feature tokens separate.
   image_processing:
-    enabled: true       # false means original two RGB cameras only
+    enabled: true       # false -> 2 raw RGB cameras only; true -> +2 flow streams
     method: dis         # none | dis
     dis:
       enabled: true
-      baseline_frames: 3  # 0.05 s at 60 Hz
+      baseline_frames: 3         # 0.05 s temporal baseline at 60 Hz
       preset: ULTRAFAST
-      max_visual_motion_px: 40.0 # 10.0 < 20.0=30.0 = 40.0
+      max_visual_motion_px: 40.0 # Saturation scale for flow-to-RGB encoding
 
-    # valid only at test_img_process.py
-    bgs: # a bit noisy.
+    # Legacy background-subtraction settings (used only by test_img_process.py).
+    bgs:
       enabled: false
-      baseline_frames: 30  # 0.5 s at 60 fps
-      n_overlay: 3       # 3: 50 fps. comparisons at offsets 10, 20, 30
+      baseline_frames: 30        # 0.5 s at 60 fps
+      n_overlay: 3               # Comparisons at offsets 10, 20, 30
       threshold: 15
       morph_kernel: 3
       dilation_iterations: 2
-      min_bbox_size: 15 # length (width, height)
-      max_bbox_size: 100 # length (width, height)
+      min_bbox_size: 15          # Pixels (width, height)
+      max_bbox_size: 100         # Pixels (width, height)
