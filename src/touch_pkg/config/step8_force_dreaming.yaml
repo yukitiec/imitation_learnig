@@ -7,7 +7,7 @@ dataset:
   split_config: /workspace/src/touch_pkg/config/dataset_force_act.yaml
 
   # include augmented data.
-  include_augmented_training: true
+  include_augmented_training: false  # match dataset.yaml in act_pkg/config.
 
   fps: 60
   episode_ranges: [[1, 100]]
@@ -25,7 +25,7 @@ dataset:
 
 model:
   # Start from the successfully trained Step 7 force-conditioned ACT policy.
-  initial_policy: /workspace/outputs/touch/step7_force_act/seed_0/checkpoints/best
+  initial_policy: /workspace/outputs/touch/step7_force_act/seed_1/checkpoints/best
   horizon: 32 # actin chunk horizon
   execution_horizon: 8 # actually executed horizon : 0.133 seconds
   force_dim: 6 

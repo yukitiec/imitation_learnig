@@ -10,13 +10,13 @@ set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LAUNCHER="${ROOT}/scripts/launch.py"
-SEED="${SEED:-0}"
+SEED="${SEED:-2}"
 OVERWRITE="${OVERWRITE:-1}"
 KEEP_CONTAINER="${KEEP_CONTAINER:-0}"
 CONTAINER_NAME="${CONTAINER_NAME:-imitation_training_all_models}"
 MAX_STEPS="${MAX_STEPS:-}"
 MODELS="${MODELS:-act,force_act,force_dream_act,diffusion,force_diffusion,force_dream_diffusion,flow,force_flow,force_dream_flow}"
-LAMBDAS="${LAMBDAS:-0.1 0.5}"
+LAMBDAS="${LAMBDAS:-0.05 0.01}"
 
 [[ -f "${LAUNCHER}" ]] || { echo "Missing launcher: ${LAUNCHER}" >&2; exit 2; }
 [[ "${SEED}" =~ ^[0-9]+$ ]] || { echo 'SEED must be nonnegative integer' >&2; exit 2; }

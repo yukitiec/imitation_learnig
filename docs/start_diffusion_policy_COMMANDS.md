@@ -46,7 +46,7 @@ Baseline DP smoke/full:
 # if do not want to overwrite the model, remove --overwrite, but should not use the same seed.
 
 # smoke test
-diffusion_runner train --config /workspace/src/diffusion_pkg/config/train_diffusion.yaml --seed 0 --max-steps 10 --overwrite
+diffusion_runner train --config /workspace/src/diffusion_pkg/config/train_diffusion.yaml --seed 1 --max-steps 10 --overwrite
 
 # full test.
 diffusion_runner train --config /workspace/src/diffusion_pkg/config/train_diffusion.yaml --seed 0 --overwrite

@@ -55,7 +55,7 @@ training:
   checkpoint_every_steps: 25000
 
   wandb: true
-  wandb_project: ur5e-baseline-diffusion
+  wandb_project: ur5e-baseline-diffusion-1230
 
   # Training-log proxy checkpoint selection (does not use held-out validation).
   best_checkpoint:

@@ -62,7 +62,7 @@ training:
 
   # Weights & Biases configuration
   wandb: true
-  wandb_project: ur5e_flow_baseline_batting
+  wandb_project: ur5e_flow_baseline_batting_1230
   wandb_entity: null
   wandb_run_name: null
   wandb_mode: online

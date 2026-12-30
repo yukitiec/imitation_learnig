@@ -16,7 +16,7 @@ policy:
 training:
   batch_size: 8
   steps: 100000
-  log_every_steps: 1000
+  log_every_steps: 5000
   checkpoint_every_steps: 25000
   seed: 1
   device: cuda

@@ -40,6 +40,20 @@ cd ~/imitation_ws && sudo --preserve-env=WANDB_API_KEY,HF_TOKEN \
   env MODELS=flow,force_flow,force_dream_flow \
   ./scripts/train_all_models.sh
 ```
+- **Run training inside training docker image**
+```bash
+chmod +x /workspace/scripts/train_all_models_docker.sh
+
+# Dry-run all 9 model families first
+DRY_RUN=1 SEED=0 /workspace/scripts/train_all_models_docker.sh
+
+# Full run with custom seed and lambda sweep
+SEED=0 LAMBDAS="0.001 0.002" /workspace/scripts/train_all_models_docker.sh
+
+# Run a subset of models
+SEED=0 MODELS=diffusion,force_diffusion,force_dream_diffusion LAMBDAS="0.002" \
+  /workspace/scripts/train_all_models_docker.sh
+```
 - **Update lambda_force**
 	- update values in `scripts/train_all_models.sh`
 ```sh

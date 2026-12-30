@@ -50,19 +50,19 @@ dataset:
       repo_id: local/ur5e_batting_ximea_validation
 
   # --- Offline Training-Split Augmentation ---
-  augment:
-    enabled: true
-    augmentation_factor: 1.5
+  augment: # small amount of data augmentation.
+    enabled: false
+    augmentation_factor: 1.2
     seed: 42
     index_start: 100000
     overwrite: true
     brightness:
-      enabled: true
-      min_factor: 0.8
-      max_factor: 1.25
+      enabled: false
+      min_factor: 0.5
+      max_factor: 0.6
     rotation:
-      enabled: true
-      max_degrees: 2.5
+      enabled: false
+      max_degrees: 0.1 # degree
 
   # --- Image Processing (2-RGB vs. 2-RGB + 2-DIS Optical Flow) ---
   # Standard LeRobot ACT applies a shared RGB backbone across all image keys

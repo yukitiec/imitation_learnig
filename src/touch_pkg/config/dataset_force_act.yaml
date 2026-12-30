@@ -4,7 +4,7 @@ dataset:
   fps: 60
   image_size: [512, 512]
   summary: /workspace/datasets/lerobot/force_conversion_summary.json
-  include_augmented_training: true
+  include_augmented_training: false # match dataset.yaml in act_pkg/config.
   # Shared ACT DIS processor. none = two RGB; dis = two RGB plus two flow RGB.
   # ACT uses a shared visual backbone, not four independently trained CNNs.
   image_processing:
