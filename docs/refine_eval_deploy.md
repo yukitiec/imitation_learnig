@@ -45,6 +45,7 @@ maximum_sampling_latency_sec: 0.15
 		3. (DONE; both evaluation and deployment work well.) `diffusion_pkg`	: Temporal U-net based model with DDIM sampling.
 		4. (NOW we are here) `flow_pkg`		: Temporal U-net based model with ODE sampling.
 	- I will proceed with 4. `flow_pkg` refactoring. Please follow the revision procedures of `act_pkg`, `touch_pkg` and `diffusion_pkg`.
+	- Next please fully refactor deployment pipeline.
 
 
 ## Conditional flow matching command list
@@ -404,131 +405,111 @@ This separation allows the asynchronous policy scheduler to focus on prediction 
 
 ## Reference
 
-### `/flow_pkg/config/evaluate_baseline.yaml`
+### `/flow_pkg/config/deploy_baseline.yaml`
 ```yaml
-# Evaluation uses held-out episodes 101-124, never the training split.
-dataset:
-  repo_id: local/ur5e_batting_ximea_validation
-  root: /workspace/datasets/lerobot/ur5e_batting_ximea_validation
-  raw_root: /workspace/datasets/raw
-  fps: 60
-  episode_ranges: [[101, 124]]
-  # Match converted image features and the saved FlowPolicy config.
-  # 2 raw imgs.
-  #image_processing: {enabled: false, method: none}
-  # 2 raw imgs + 2 optflow imgs
-  image_processing: {enabled: true, method: dis}
-
-evaluation:
-  checkpoints:
-    - /workspace/outputs/flow/baseline/seed_0/checkpoints/best
-  device: cuda
-  batch_size: 1
-  # Same GELLO supervision and robot reconstruction conventions as ACT/DP.
-  execution_steps: 8
-
-  # Evaluation	Default reference	Alternative
-  # Action velocity prediction	q_gello	q_robot
-  # Joint-angle reconstruction	q_robot	q_gello
-  # EE position and orientation	FK of q_robot	FK of q_gello
-  # Joint acceleration	q_gello	q_robot
-  references:
-    action_prediction: q_gello
-    joint_angle_reconstruction: q_robot
-    acceleration: q_gello
-  target_velocity_lowpass_hz: 5.0
-  noise_seeds: [0, 1, 2, 3, 4]
-  # Provide actual episode-to-position assignments, two per position.
-  positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
-  hit_csv: /workspace/datasets/raw/image_frame_index.csv
-  output: /workspace/outputs/flow/baseline/evaluation/evaluation.json
-  overwrite: true
-  torch_num_threads: 2
+flow_inference_node:
+  ros__parameters:
+    policy_mode: baseline
+    checkpoints:
+      - /workspace/outputs/flow/baseline/seed_0/checkpoints/best/pretrained_model
+    device: cuda
+    executor_threads: 4
+    inference_rate_hz: 60.0 # Nominal action-publication rate, not a guarantee.
+    prefetch_remaining: 4 # Fixed minimum; measured P95 latency may trigger earlier.
+    expected_sampling_latency_sec: 0.08 # Initial estimate until measured samples exist.
+    prefetch_margin_sec: 0.02
+    blend_steps: 3 # Smoothstep transition, nominally 50 ms at 60 Hz.
+    max_transition_jump: 0.5 # 6D joint-velocity L2 difference [rad/s].
+    maximum_sampling_latency_sec: 0.15
+    maximum_plan_age_sec: 0.25
+    # Match checkpoint and converted dataset: none = two RGB, dis = RGB + flow.
+    image_processing_method: dis
+    dis_baseline_frames: 3
+    dis_preset: ULTRAFAST
+    dis_max_visual_motion_px: 40.0 # Replace with actual conversion setting.
+    image_size: [512, 512] # [width, height]
+    maximum_image_age_sec: 0.10
+    maximum_state_age_sec: 0.05
+    physically_disabled: true
+    # Force modes use the calibrated Touch 12D observation buffer.
+    wrench_topic: /ur_ft
+    ft_calibration_samples: 60
+    calibration_max_force_std: 0.5
+    calibration_max_torque_std: 0.05
+    clip_force_newton: 200.0
+    clip_torque_newton_meter: 20.0
 
 ```
 
-### `/flow_pkg/config/evaluate_force.yaml`
+### `/flow_pkg/config/deploy_force.yaml`
+
 ```yaml
-# Evaluation uses held-out episodes 101-124, never the training split.
-dataset:
-  repo_id: local/ur5e_batting_force_validation
-  root: /workspace/datasets/lerobot/ur5e_batting_force_validation
-  raw_root: /workspace/datasets/raw
-  fps: 60
-  episode_ranges: [[101, 124]]
-  # Match converted image features and the saved FlowPolicy config.
-  # 2 raw imgs.
-  #image_processing: {enabled: false, method: none}
-  # 2 raw imgs + 2 optflow imgs
-  image_processing: {enabled: true, method: dis}
-
-evaluation:
-  checkpoints:
-    - /workspace/outputs/flow/force/seed_0/checkpoints/best
-  device: cuda
-  batch_size: 1
-  # Same GELLO supervision and robot reconstruction conventions as ACT/DP.
-  execution_steps: 8
-
-  # Evaluation	Default reference	Alternative
-  # Action velocity prediction	q_gello	q_robot
-  # Joint-angle reconstruction	q_robot	q_gello
-  # EE position and orientation	FK of q_robot	FK of q_gello
-  # Joint acceleration	q_gello	q_robot
-  references:
-    action_prediction: q_gello
-    joint_angle_reconstruction: q_robot
-    acceleration: q_gello
-  target_velocity_lowpass_hz: 5.0
-  noise_seeds: [0, 1, 2, 3, 4]
-  # Provide actual episode-to-position assignments, two per position.
-  positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
-  hit_csv: /workspace/datasets/raw/image_frame_index.csv
-  output: /workspace/outputs/flow/force/evaluation/evaluation.json
-  overwrite: true
-  torch_num_threads: 2
+flow_inference_node:
+  ros__parameters:
+    policy_mode: force_conditioned
+    checkpoints:
+      - /workspace/outputs/flow/force/seed_0/checkpoints/best/pretrained_model
+    device: cuda
+    executor_threads: 4
+    inference_rate_hz: 60.0 # Nominal action-publication rate, not a guarantee.
+    prefetch_remaining: 4 # Fixed minimum; measured P95 latency may trigger earlier.
+    expected_sampling_latency_sec: 0.08 # Initial estimate until measured samples exist.
+    prefetch_margin_sec: 0.02
+    blend_steps: 3 # Smoothstep transition, nominally 50 ms at 60 Hz.
+    max_transition_jump: 0.5 # 6D joint-velocity L2 difference [rad/s].
+    maximum_sampling_latency_sec: 0.15
+    maximum_plan_age_sec: 0.25
+    # Match checkpoint and converted dataset: none = two RGB, dis = RGB + flow.
+    image_processing_method: dis
+    dis_baseline_frames: 3
+    dis_preset: ULTRAFAST
+    dis_max_visual_motion_px: 40.0 # Replace with actual conversion setting.
+    image_size: [512, 512] # [width, height]
+    maximum_image_age_sec: 0.10
+    maximum_state_age_sec: 0.05
+    physically_disabled: true
+    # Force modes use the calibrated Touch 12D observation buffer.
+    wrench_topic: /ur_ft
+    ft_calibration_samples: 60
+    calibration_max_force_std: 0.5
+    calibration_max_torque_std: 0.05
+    clip_force_newton: 200.0
+    clip_torque_newton_meter: 20.0
 
 ```
 
-### `/flow_pkg/config/evaluate_force_dreaming.yaml`
+### `/flow_pkg/config/deploy_force_dreaming.yaml`
 ```yaml
-# Evaluation uses held-out episodes 101-124, never the training split.
-dataset:
-  repo_id: local/ur5e_batting_force_validation
-  root: /workspace/datasets/lerobot/ur5e_batting_force_validation
-  raw_root: /workspace/datasets/raw
-  fps: 60
-  episode_ranges: [[101, 124]]
-  # Match converted image features and the saved FlowPolicy config.
-  # 2 raw imgs.
-  #image_processing: {enabled: false, method: none}
-  # 2 raw imgs + 2 optflow imgs
-  image_processing: {enabled: true, method: dis}
-
-evaluation:
-  checkpoints:
-    - /workspace/outputs/flow/force_dreaming/lambda_0.5/seed_0/checkpoints/best
-  device: cuda
-  batch_size: 1
-  # Same GELLO supervision and robot reconstruction conventions as ACT/DP.
-  execution_steps: 8
-
-  # Evaluation	Default reference	Alternative
-  # Action velocity prediction	q_gello	q_robot
-  # Joint-angle reconstruction	q_robot	q_gello
-  # EE position and orientation	FK of q_robot	FK of q_gello
-  # Joint acceleration	q_gello	q_robot
-  references:
-    action_prediction: q_gello
-    joint_angle_reconstruction: q_robot
-    acceleration: q_gello
-  target_velocity_lowpass_hz: 5.0
-  noise_seeds: [0, 1, 2, 3, 4]
-  # Provide actual episode-to-position assignments, two per position.
-  positions_csv: /workspace/src/act_pkg/config/evaluation_episode_positions.csv
-  hit_csv: /workspace/datasets/raw/image_frame_index.csv
-  output: /workspace/outputs/flow/force_dreaming/lambda_0.5/evaluation/evaluation.json
-  overwrite: true
-  torch_num_threads: 2
+flow_inference_node:
+  ros__parameters:
+    policy_mode: force_dreaming
+    checkpoints:
+      - /workspace/outputs/flow/force_dreaming/lambda_0.1/seed_0/checkpoints/best/pretrained_model
+    device: cuda
+    executor_threads: 4
+    inference_rate_hz: 60.0 # Nominal action-publication rate, not a guarantee.
+    prefetch_remaining: 4 # Fixed minimum; measured P95 latency may trigger earlier.
+    expected_sampling_latency_sec: 0.08 # Initial estimate until measured samples exist.
+    prefetch_margin_sec: 0.02
+    blend_steps: 3 # Smoothstep transition, nominally 50 ms at 60 Hz.
+    max_transition_jump: 0.5 # 6D joint-velocity L2 difference [rad/s].
+    maximum_sampling_latency_sec: 0.15
+    maximum_plan_age_sec: 0.25
+    # Match checkpoint and converted dataset: none = two RGB, dis = RGB + flow.
+    image_processing_method: dis
+    dis_baseline_frames: 3
+    dis_preset: ULTRAFAST
+    dis_max_visual_motion_px: 40.0 # Replace with actual conversion setting.
+    image_size: [512, 512] # [width, height]
+    maximum_image_age_sec: 0.10
+    maximum_state_age_sec: 0.05
+    physically_disabled: true
+    # Force modes use the calibrated Touch 12D observation buffer.
+    wrench_topic: /ur_ft
+    ft_calibration_samples: 60
+    calibration_max_force_std: 0.5
+    calibration_max_torque_std: 0.05
+    clip_force_newton: 200.0
+    clip_torque_newton_meter: 20.0
 
 ```

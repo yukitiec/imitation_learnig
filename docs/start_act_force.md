@@ -308,7 +308,12 @@ python3 scripts/launch.py training -- \
 python3 scripts/launch.py training -- \
   touch_runner dream-train \
   --config /workspace/src/touch_pkg/config/step8_force_dreaming.yaml \
-  --seed 0 \
+  --seed 1 \
+  --overwrite
+
+touch_runner dream-train \
+  --config /workspace/src/touch_pkg/config/step8_force_dreaming.yaml \
+  --seed 1 \
   --overwrite
 ```
 

@@ -329,7 +329,7 @@ Trajectory overlay/CSV integration was not completed in the Step 4 prototype. Do
 ## plot result
 ```bash
 # Default: reads /workspace/outputs/ibvs_runtime and writes to /workspace/outputs/ibvs_runtime/evaluation_plots
-python3 evaluate_ibvs_hit.py
+python3 src/mpc_pkg/scripts/evaluate_ibvs_hit.py
 
 # Custom time window or full recording, PDF vector export
 python3 evaluate_ibvs_hit.py /workspace/outputs/ibvs_runtime --t-start 46.8 --t-end 48.2 --format pdf

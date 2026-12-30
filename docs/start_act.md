@@ -74,9 +74,9 @@ cd ~/imitation_ws && python3 scripts/launch.py training -- \
 cd ~/imitation_ws && python3 scripts/launch.py training -- \
   act_runner compare \
   --eval-dirs \
-    /workspace/outputs/act/batting_v1_baseline/evaluation_two_protocols \
-    /workspace/outputs/touch/batting_v1_wrench_cond/evaluation_two_protocols \
-    /workspace/outputs/touch/batting_v1_wrench_dream/evaluation_two_protocols \
+    /workspace/outputs/act/batting_v1/evaluation_two_protocols \
+    /workspace/outputs/touch/step7_force_act/evaluation_two_protocols \
+    /workspace/outputs/touch/step8_force_dreaming/lambda_0.1/evaluation_two_protocols \
   --output-dir /workspace/outputs/comparisons/act_formulations \
   --protocol chunked_replay \
   --level frame
@@ -90,13 +90,13 @@ cd ~/imitation_ws && python3 scripts/launch.py training -- \
 cd ~/imitation_ws && python3 scripts/launch.py training -- \
   act_runner compare \
   --eval-dirs \
-    /workspace/outputs/act/batting_v1_baseline/evaluation_two_protocols \
-    /workspace/outputs/touch/batting_v1_wrench_cond/evaluation_two_protocols \
-    /workspace/outputs/touch/batting_v1_wrench_dream/evaluation_two_protocols \
-    /workspace/outputs/diffusion/batting_v1_baseline/evaluation_two_protocols \
-    /workspace/outputs/diffusion/batting_v1_wrench_cond/evaluation_two_protocols \
-    /workspace/outputs/diffusion/batting_v1_wrench_dream/evaluation_two_protocols \
-    /workspace/outputs/flow/batting_v1_baseline/evaluation_two_protocols \
+    /workspace/outputs/act/batting_v1/evaluation_two_protocols \
+    /workspace/outputs/touch/step7_force_act/evaluation_two_protocols \
+    /workspace/outputs/touch/step8_force_dreaming/lambda_0.1/evaluation_two_protocols \
+    /workspace/outputs/diffusion/baseline/evaluation_two_protocols \
+    /workspace/outputs/diffusion/force_conditioned/evaluation_two_protocols \
+    /workspace/outputs/diffusion/force_dreaming/lambda_0.1/evaluation_two_protocols \
+    /workspace/outputs/flow/baseline/evaluation \
     /workspace/outputs/flow/batting_v1_wrench_cond/evaluation_two_protocols \
     /workspace/outputs/flow/batting_v1_wrench_dream/evaluation_two_protocols \
   --output-dir /workspace/outputs/comparisons/all_models_chunked \
@@ -245,6 +245,10 @@ colcon build \
     ur_pkg \
     cam_pkg \
     act_pkg \
+	touch_pkg \
+	diffusion_pkg \
+	flow_pkg \
+	mpc_pkg \
   --event-handlers console_direct+
 
 # Source workspace
