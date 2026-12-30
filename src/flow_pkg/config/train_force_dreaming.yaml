@@ -1,9 +1,19 @@
+# ==============================================================================
+# Force-Dreaming Conditional Flow Matching Policy (Temporal U-Net + Euler ODE)
+# Formulation : Same 12-D observation input as Force-Conditioned Flow Matching;
+#               jointly optimizes CFM velocity loss + auxiliary Smooth-L1 loss
+#               on strictly future calibrated wrench chunks (t+1 .. t+horizon).
+# Converter   : touch_pkg.dataset_converter
+# ==============================================================================
+
 dataset:
   repo_id: local/ur5e_batting_force_train
   root: /workspace/datasets/lerobot/ur5e_batting_force_train
   fps: 60
-  # {false, none} : two raw images
-  # {true, dis}   : two raw images + two optical flow images.
+
+  # Must match the converted dataset's meta/info.json and initial_policy features:
+  #   - 2 raw RGB cameras only     : {enabled: false, method: none}
+  #   - 2 raw RGB + 2 DIS flow     : {enabled: true,  method: dis}
   image_processing:
     enabled: true
     method: dis
@@ -11,76 +21,73 @@ dataset:
 policy:
   state_dim: 12
   action_dim: 6
-  horizon: 32 # effective horizon. ~ action chunk. should be multiple of 2^3
+  # Must match the loaded initial_policy architecture exactly.
+  horizon: 32
   n_obs_steps: 2
-  n_action_steps: 8 # actually executed action sequences
+  n_action_steps: 8 # 0.133 s at 60 Hz
   hidden_dim: 256
-  image_dim: 128
-  layers: 4
-  ode_steps: 8 # ODE steps : {4 (fast, low-quality), 8, 16 (slow, high-quality)}
-  force_dreaming: true
-  separate_rgb_encoders: false # separate encoder for different cameras.
-  shared_image_encoder: true 
+  image_dim: 128 # legacy compatibility
+  layers: 4      # legacy compatibility
 
-  normalization_mode: MIN_MAX # How to normalize action: MIN_MAX (recommended) or MEAN_STD
+  # Euler ODE integration steps during inference:
+  #   4 (fast, lower fidelity) | 8 (balanced) | 16 (slower, higher fidelity)
+  ode_steps: 6
+  force_dreaming: true
+
+  # Must match initial_policy encoder sharing and normalization settings.
+  separate_rgb_encoders: false
+  shared_image_encoder: true
+  normalization_mode: MIN_MAX
+  image_normalization: imagenet
 
 model:
-  # Start from the successfully trained model
-  initial_policy: /workspace/outputs/flow/force_conditioned/seed_0/checkpoints/best
-  
+  # Warm-start from the trained Force-Conditioned Flow Matching checkpoint
+  # (matches output.directory in train_force.yaml). Set to null to train from scratch.
+  initial_policy: /workspace/outputs/flow/force/seed_0/checkpoints/best
 
 training:
   device: cuda
+  precision: fp32 # fp32 | bf16 | fp16
   batch_size: 8
   num_workers: 2
   steps: 100000
   lr: 0.0001
-  grad_clip_norm: 1.0 # 1–5
+  weight_decay: 0.0001
+  grad_clip_norm: 1.0 # Recommended range: 1.0 - 5.0
+  log_every_steps: 1000
   checkpoint_every_steps: 25000
+
+  # Auxiliary future-wrench loss weight (total_loss = L_flow + lambda_force * L_force).
+  # Future wrench targets (t+1 .. t+horizon) are standardized using training-set
+  # MEAN_STD F/T statistics. Smaller values prioritize action imitation.
+  #
+  # Recommended sweep: (0.0005, 0.001, 0.002, 0.005, 0.01, 0.05, 0.1)
+  #   0.0005 : Very conservative auxiliary learning
+  #   0.001  : Recommended starting point
+  #   0.002  : Moderate alternative
+  #   0.005  : Higher-priority force learning
+  #   0.01   : Previously prone to action-loss interference
+  #
+  # Diagnostic scalar loss contribution ratio (NOT gradient-norm ratio):
+  #   R_F = lambda_force * L_force / max(abs(L_flow), 1e-8)
+  #   R_F < 0.01       : Very small auxiliary contribution
+  #   R_F = 0.01-0.05  : Conservative contribution
+  #   R_F = 0.05-0.10  : Moderate contribution
+  #   R_F = 0.10-0.30  : Increasing influence; monitor flow loss closely
+  #   R_F > 0.30       : Investigate possible action-imitation interference
   lambda_force: 0.002
-  # select from (0.0005,0.001,0.002,0.003,0.004,0.005,0.006,0.007,0.008,0.009,0.01, 0.05, 0.1)
-  # 0.0005 : 	Very conservative auxiliary learning
-  # 0.001 : Recommended starting point
-  # 0.002 : Moderate alternative
-  # 0.005 : Higher-priority force learning
-  # 0.01  : 	Previously problematic
-  # Weight of auxiliary future F/T prediction loss.
-  # Force targets are standardized using training-set F/T statistics.
-  # Smaller values prioritize action imitation.
-  # Compare 0.0005, 0.001, 0.002 and 0.005.
-  # Weight of auxiliary future F/T prediction loss.
-  # Force targets are standardized using training-set F/T statistics.
-  # Smaller values prioritize action imitation.
-  # Compare 0.0005, 0.001, 0.002 and 0.005.
 
-  # Force-loss contribution ratio:
-  #
-  # R_F = lambda_force * L_force / (abs(L_ACT) + epsilon)
-  #
-  # This measures relative scalar loss contributions,
-  # not the ratio of gradient magnitudes.
-  #
-  # Suggested initial diagnostic:
-  # R_F < 0.01       Very small auxiliary contribution
-  # R_F = 0.01-0.05  Conservative contribution
-  # R_F = 0.05-0.10  Moderate contribution
-  # R_F = 0.10-0.30  Increasing influence; monitor ACT loss
-  # R_F > 0.30       Investigate possible interference
-
-  # Recommended for force dreaming.
-  # flow_loss 
-  # because primary objective is reproducing the demonstrated robot trajectory. 
-  # The auxiliary force loss should not determine which action policy is selected.
+  # Select checkpoints by primary flow_loss so the auxiliary wrench head never
+  # overrides trajectory reproduction quality.
   best_metric: flow_loss
   best_window_steps: 100
 
-  # W&B configuration
+  # Weights & Biases configuration
   wandb: true
   wandb_project: ur5e_flow_force_dreaming_batting
   wandb_entity: null
   wandb_run_name: null
   wandb_mode: online
-  log_every_steps: 1000
 
 output:
   directory: /workspace/outputs/flow/force_dreaming

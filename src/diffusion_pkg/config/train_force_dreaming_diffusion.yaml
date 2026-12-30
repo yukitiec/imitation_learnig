@@ -1,3 +1,11 @@
+# ==============================================================================
+# Force-Dreaming Diffusion Policy (Temporal U-Net + DDIM + Auxiliary Wrench Head)
+# Formulation : Same 12-D observation input as Force-Conditioned Diffusion;
+#               jointly optimizes diffusion denoising loss + auxiliary Smooth-L1
+#               loss on future calibrated wrench chunks (t+1 .. t+horizon).
+# Converter   : touch_pkg.dataset_converter (or `diffusion_runner force-convert`)
+# ==============================================================================
+
 dataset:
   repo_id: local/ur5e_batting_force_train
   root: /workspace/datasets/lerobot/ur5e_batting_force_train
@@ -7,72 +15,67 @@ dataset:
   include_augmented_training: true
   fps: 60
 
-  # Converted by act_pkg.dataset_converter: two RGB + two DIS flow images.
-  # if two original images      >> {enabled: false, method: none}
-  # If use optical flow images  >> {enabled: true, method: dis}
-  image_processing: {enabled: true, method: dis}
+  # Must match the converted dataset's meta/info.json and initial_policy features:
+  #   - 2 raw RGB cameras only     : {enabled: false, method: none}
+  #   - 2 raw RGB + 2 DIS flow     : {enabled: true,  method: dis}
+  image_processing:
+    enabled: true
+    method: dis
 
 model:
+  # Pretrained Force-Conditioned Diffusion Policy checkpoint to fine-tune.
   initial_policy: /workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/best
-  horizon: 32 # effective horizon to predict.
+
+  # Must match the loaded initial_policy architecture exactly.
+  horizon: 32
   n_obs_steps: 2
-  n_action_steps: 8 # 0.133 seconds. actually executed number of action sequence
-
-  # For wrench-dreaming
-  lambda_force: 0.002 
-  # select from (0.0005,0.001,0.002,0.003,0.004,0.005,0.006,0.007,0.008,0.009,0.01, 0.05, 0.1)
-  # 0.0005 : 	Very conservative auxiliary learning
-  # 0.001 : Recommended starting point
-  # 0.002 : Moderate alternative
-  # 0.005 : Higher-priority force learning
-  # 0.01  : 	Previously problematic
-  # Weight of auxiliary future F/T prediction loss.
-  # Force targets are standardized using training-set F/T statistics.
-  # Smaller values prioritize action imitation.
-  # Compare 0.0005, 0.001, 0.002 and 0.005.
-  # Weight of auxiliary future F/T prediction loss.
-  # Force targets are standardized using training-set F/T statistics.
-  # Smaller values prioritize action imitation.
-  # Compare 0.0005, 0.001, 0.002 and 0.005.
-  # Force-loss contribution ratio:
-  #
-  # R_F = lambda_force * L_force / (abs(L_ACT) + epsilon)
-  #
-  # This measures relative scalar loss contributions,
-  # not the ratio of gradient magnitudes.
-  #
-  # Suggested initial diagnostic:
-  # R_F < 0.01       Very small auxiliary contribution
-  # R_F = 0.01-0.05  Conservative contribution
-  # R_F = 0.05-0.10  Moderate contribution
-  # R_F = 0.10-0.30  Increasing influence; monitor ACT loss
-  # R_F > 0.30       Investigate possible interference
-
-  num_inference_steps: 8 # number of inference steps for sampling
+  n_action_steps: 8 # 0.133 s at 60 Hz
+  #   4 (fast, lower fidelity) | 8 (balanced) | 16 (slower, higher fidelity)
+  num_inference_steps: 6
   noise_scheduler_type: DDIM
   down_dims: [512, 1024, 2048]
-  shared_image_encoder: true # validation-only flag; not forwarded to LeRobot CLI
-  # It was a choice for simple over complicated, mostly for speed of development. : https://github.com/huggingface/lerobot/issues/483
-  # The LeRobot Diffusion implementation has historically used a shared RGB encoder across camera images. 
-  # This was explicitly discussed by LeRobot maintainers
-  
+  # Validation-only guard; LeRobot Diffusion shares one RGB encoder across streams
+  # (see https://github.com/huggingface/lerobot/issues/483).
+  shared_image_encoder: true
+
+  # Auxiliary future-wrench loss weight (total_loss = L_diffusion + lambda_force * L_force).
+  # Future wrench targets (t+1 .. t+horizon) are standardized with training-set
+  # observation.state[-6:] MEAN_STD statistics. Smaller weights prioritize action imitation.
+  #
+  # Allowed values : 0.0005, 0.001..0.01 (0.001 step), 0.05, 0.1..1.0 (0.1 step)
+  # Recommended sweep:
+  #   0.0005 : Very conservative auxiliary learning
+  #   0.001  : Recommended starting point
+  #   0.002  : Moderate alternative
+  #   0.005  : Higher-priority force learning
+  #   0.01   : Previously prone to action-loss interference
+  #
+  # Diagnostic scalar loss contribution ratio (NOT gradient-norm ratio):
+  #   R_F = lambda_force * L_force / max(abs(L_diffusion), 1e-8)
+  #   R_F < 0.01       : Very small auxiliary contribution
+  #   R_F = 0.01-0.05  : Conservative contribution
+  #   R_F = 0.05-0.10  : Moderate contribution
+  #   R_F = 0.10-0.30  : Increasing influence; monitor diffusion loss closely
+  #   R_F > 0.30       : Investigate possible action-imitation interference
+  lambda_force: 0.002
+
 training:
   output_root: /workspace/outputs/diffusion/force_dreaming
   device: cuda
+  precision: fp32 # fp32 | bf16 | fp16
   batch_size: 8
   num_workers: 4
   steps: 100000
   learning_rate: 0.00001
   weight_decay: 0.0001
-  max_grad_norm: 1.0 # 1–5
+  max_grad_norm: 2.5 # Recommended range: 1.0 - 5.0
   log_every_steps: 1000
-
-  # Average the diffusion loss over the latest 100 steps.
-  best_window_steps: 100
-
   checkpoint_every_steps: 25000
 
+  # Rolling window over primary diffusion loss used to update checkpoints/best.
+  best_window_steps: 100
+
+  # Logs loss/total, loss/diffusion, loss/force, loss/weighted_force, and loss/R_F
+  # at step 1, every log_every_steps, and the final step.
   wandb: true
   wandb_project: ur5e-force-dreaming-diffusion
-  # Logs loss/R_F = lambda_force * loss_force / max(abs(loss_diffusion), 1e-8)
-  # Logged at step 1, every log_every_steps, and final step.

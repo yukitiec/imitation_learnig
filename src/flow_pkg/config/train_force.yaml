@@ -1,9 +1,18 @@
+# ==============================================================================
+# Force-Conditioned Conditional Flow Matching Policy (Temporal U-Net + Euler ODE)
+# Formulation : Visual streams + 12-D state [q_robot (6), calibrated F/T (6)]
+#               -> 6-D joint velocity action chunk (rad/s)
+# Converter   : touch_pkg.dataset_converter
+# ==============================================================================
+
 dataset:
   repo_id: local/ur5e_batting_force_train
   root: /workspace/datasets/lerobot/ur5e_batting_force_train
   fps: 60
-  # {false, none} : two raw images
-  # {true, dis}   : two raw images + two optical flow images.
+
+  # Must match the converted dataset's meta/info.json image features:
+  #   - 2 raw RGB cameras only     : {enabled: false, method: none}
+  #   - 2 raw RGB + 2 DIS flow     : {enabled: true,  method: dis}
   image_processing:
     enabled: true
     method: dis
@@ -11,39 +20,51 @@ dataset:
 policy:
   state_dim: 12
   action_dim: 6
-  horizon: 32 # effective horizon. ~ action chunk. should be multiple of 2^3
+  # Effective prediction horizon; must be divisible by 2 ** len(unet_down_dims) (= 8).
+  horizon: 32
   n_obs_steps: 2
-  n_action_steps: 8 # actually executed action sequences
+  # Executed action chunk length (8 frames = 0.133 s at 60 Hz).
+  n_action_steps: 8
   hidden_dim: 256
-  image_dim: 128
-  layers: 4
-  ode_steps: 8 # ODE steps : {4 (fast, low-quality), 8, 16 (slow, high-quality)}
-  force_dreaming: false
-  separate_rgb_encoders: false # separate encoder for different cameras.
-  shared_image_encoder: true # same encoder for (raw, img)
+  image_dim: 128 # legacy compatibility
+  layers: 4      # legacy compatibility
 
-  normalization_mode: MIN_MAX # How to normalize action: MIN_MAX (recommended) or MEAN_STD
+  # Euler ODE integration steps during inference:
+  #   4 (fast, lower fidelity) | 8 (balanced) | 16 (slower, higher fidelity)
+  ode_steps: 6
+  force_dreaming: false
+
+  # Exactly one of shared_image_encoder / separate_rgb_encoders must be true.
+  separate_rgb_encoders: false
+  shared_image_encoder: true
+
+  # State/action normalization: MIN_MAX ([-1, 1], recommended) or MEAN_STD.
+  normalization_mode: MIN_MAX
+  # Visual input normalization applied inside LeRobotVisionEncoder before ResNet18.
+  image_normalization: imagenet
 
 training:
   device: cuda
+  precision: fp32 # fp32 | bf16 | fp16
   batch_size: 8
   num_workers: 2
   steps: 100000
   lr: 0.0001
-  grad_clip_norm: 1.0 # 1-5
+  weight_decay: 0.0001
+  grad_clip_norm: 2.5 # Recommended range: 1.0 - 5.0
+  log_every_steps: 1000
   checkpoint_every_steps: 25000
 
-  # how to determine the best model.
+  # Rolling training-loss selection (not held-out validation).
   best_metric: flow_loss
   best_window_steps: 100
-  
-  # W&B configuration
+
+  # Weights & Biases configuration
   wandb: true
   wandb_project: ur5e_flow_force_batting
   wandb_entity: null
   wandb_run_name: null
   wandb_mode: online
-  log_every_steps: 1000
-  
+
 output:
   directory: /workspace/outputs/flow/force

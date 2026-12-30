@@ -1,43 +1,68 @@
+# ==============================================================================
+# Baseline Diffusion Policy (Temporal U-Net + DDIM)
+# Formulation : Visual streams + 6-D proprioception (q_robot) -> 6-D velocity chunk
+# Converter   : act_pkg.dataset_converter (or `diffusion_runner convert`)
+# ==============================================================================
+
 dataset:
   repo_id: local/ur5e_batting_ximea_train
   root: /workspace/datasets/lerobot/ur5e_batting_ximea_train
 
-  # Converted by act_pkg.dataset_converter: two RGB + two DIS flow images.
-  # if two original images      >> {enabled: false, method: none}
-  # If use optical flow images  >> {enabled: true, method: dis}
-  image_processing: {enabled: true, method: dis}
+  # Must match the converted dataset's meta/info.json image features:
+  #   - 2 raw RGB cameras only     : {enabled: false, method: none}
+  #   - 2 raw RGB + 2 DIS flow     : {enabled: true,  method: dis}
+  image_processing:
+    enabled: true
+    method: dis
 
 policy:
-  horizon: 32 # effective horizon to predict. should be multiple of 2^3
-  n_obs_steps: 2 
-  n_action_steps: 8 # 0.133 seconds. actually executed number of action sequence
-  num_inference_steps: 8 # number of inference steps for sampling
+  # Effective prediction horizon; must be divisible by 2 ** len(down_dims) (= 8).
+  horizon: 32
+  # Number of consecutive observation frames conditioned on by the U-Net.
+  n_obs_steps: 2
+  # Executed action chunk length (8 frames = 0.133 s at 60 Hz).
+  # Must satisfy: n_action_steps <= horizon - n_obs_steps + 1.
+  n_action_steps: 8
+  # DDIM denoising iterations per inference call.
+  #   4 (fast, lower fidelity) | 8 (balanced) | 16 (slower, higher fidelity)
+  num_inference_steps: 6
   noise_scheduler_type: DDIM
+  # Temporal U-Net channel schedule (3 stages -> downsampling factor 2^3 = 8).
   down_dims: [512, 1024, 2048]
-  shared_image_encoder: true # validation-only flag; not forwarded to LeRobot CLI
-  # It was a choice for simple over complicated, mostly for speed of development. : https://github.com/huggingface/lerobot/issues/483
-  # The LeRobot Diffusion implementation has historically used a shared RGB encoder across camera images. 
-  # This was explicitly discussed by LeRobot maintainers
-  
+  # Validation-only guard (not forwarded to lerobot-train).
+  # LeRobot Diffusion uses a single shared RGB encoder across all camera/flow streams
+  # (see https://github.com/huggingface/lerobot/issues/483).
+  shared_image_encoder: true
+
 training:
   device: cuda
+  precision: fp32 # fp32 | bf16 | fp16
   batch_size: 8
-  #learning_rate: 0.00001
-  #weight_decay: 0.0001
-  #max_grad_norm: 15.0
+  num_workers: 4
   steps: 100000
-  log_every_steps: 1000
-  checkpoint_every_steps: 25000
-  
-  wandb: true
-  #wandb_project: ur5e-baseline-diffusion
 
-  # for saving of best checkpoints
+  # Explicit optimizer & scheduler matching train_force_dreaming_diffusion.yaml.
+  # Forwarded to lerobot-train with --use_policy_training_preset=false.
+  optimizer_type: adamw
+  learning_rate: 0.00001
+  weight_decay: 0.0001
+  max_grad_norm: 2.5 # Recommended range: 1.0 - 5.0
+  scheduler_name: cosine # constant | constant_with_warmup | cosine | linear
+  scheduler_warmup_steps: 5000
+
+  log_every_steps: 1000
+  best_window_steps: 100
+  checkpoint_every_steps: 25000
+
+  wandb: true
+  wandb_project: ur5e-baseline-diffusion
+
+  # Training-log proxy checkpoint selection (does not use held-out validation).
   best_checkpoint:
     enabled: true
     metric: train_loss
     selection_mode: min
-  
+
 output:
   directory: /workspace/outputs/diffusion/baseline
   job_name: ur5e_batting_diffusion

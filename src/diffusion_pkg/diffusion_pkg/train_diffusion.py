@@ -4,11 +4,16 @@ Handles both:
   * Baseline Diffusion Policy (6-D ``observation.state`` = ``q_robot``)
   * Force-Conditioned Diffusion Policy (12-D ``observation.state`` = ``[q_robot, ft]``)
 
-LeRobot owns creation of ``output_dir`` (it refuses to launch if ``output_dir``
-already exists). Training logs and pending manifests therefore live beside
-``output_dir`` until training succeeds, after which they are moved inside and
-a best-effort training-loss ``checkpoints/best`` symlink is selected without
-ever invalidating a completed run.
+Aligned with ``train_force_dreaming.py`` specifications:
+  * Optimizer: AdamW with explicit ``learning_rate``, ``weight_decay``, and
+    ``max_grad_norm`` forwarded via ``--use_policy_training_preset=false`` +
+    ``--optimizer.*`` + ``--scheduler.type=diffuser`` (constant LR by default).
+  * Preprocessing & modality validation: checks ``meta/info.json`` and
+    ``meta/stats.json`` (6-D/12-D state, 6-D velocity action, finite stats,
+    and 2-RGB vs. 2-RGB+2-DIS flow parity) before launching ``lerobot-train``.
+  * Non-destructive execution: LeRobot owns creation of ``output_dir``. Logs and
+    pending manifests live beside ``output_dir`` until training succeeds, then
+    move inside before best-effort training-loss ``checkpoints/best`` selection.
 """
 from __future__ import annotations
 
@@ -22,12 +27,25 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+import torch
 
 from .common import atomic_symlink, load_yaml, write_json
 from .image_features import resolve_image_mode, validate_dataset_images
 
+Precision = Literal["fp32", "bf16", "fp16"]
+
 DEFAULT_DOWN_DIMS: tuple[int, ...] = (512, 1024, 2048)
+DEFAULT_OPTIMIZER_TYPE = "adamw"
+DEFAULT_SCHEDULER_NAME = "constant"
+SUPPORTED_OPTIMIZERS: tuple[str, ...] = ("adamw", "adam", "sgd")
+SUPPORTED_DIFFUSER_SCHEDULERS: tuple[str, ...] = (
+    "constant",
+    "constant_with_warmup",
+    "cosine",
+    "linear",
+)
 WEIGHT_FILES: tuple[str, ...] = (
     "model.safetensors",
     "pytorch_model.bin",
@@ -53,7 +71,21 @@ class ResolvedTraining:
     dataset_root: Path
     output_dir: Path
     seed: int
+    device: str
+    precision: Precision
     steps: int
+    batch_size: int
+    num_workers: int
+    log_every_steps: int
+    checkpoint_every_steps: int
+    best_window_steps: int
+    use_policy_training_preset: bool
+    optimizer_type: str
+    learning_rate: float | None
+    weight_decay: float | None
+    max_grad_norm: float | None
+    scheduler_name: str
+    scheduler_warmup_steps: int
     horizon: int
     n_obs_steps: int
     n_action_steps: int
@@ -89,6 +121,50 @@ def positive_int(mapping: dict[str, Any], key: str, section: str) -> int:
         raise ValueError(f"{section}.{key} must be a positive integer") from exc
     if parsed < 1:
         raise ValueError(f"{section}.{key} must be positive, got {parsed}")
+    return parsed
+
+
+def nonnegative_int(mapping: dict[str, Any], key: str, section: str, default: int) -> int:
+    value = mapping.get(key, default)
+    if isinstance(value, bool):
+        raise ValueError(f"{section}.{key} must be a nonnegative integer, got bool")
+    try:
+        parsed = int(value)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"{section}.{key} must be a nonnegative integer") from exc
+    if parsed < 0:
+        raise ValueError(f"{section}.{key} must be nonnegative, got {parsed}")
+    return parsed
+
+
+def positive_float(mapping: dict[str, Any], key: str, section: str) -> float:
+    value = mapping.get(key)
+    if isinstance(value, bool):
+        raise ValueError(f"{section}.{key} must be finite and positive, got bool")
+    try:
+        parsed = float(value)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"{section}.{key} must be finite and positive") from exc
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        raise ValueError(f"{section}.{key} must be finite and positive, got {parsed}")
+    return parsed
+
+
+def nonnegative_float(
+    mapping: dict[str, Any],
+    key: str,
+    section: str,
+    default: float,
+) -> float:
+    value = mapping.get(key, default)
+    if isinstance(value, bool):
+        raise ValueError(f"{section}.{key} must be finite and nonnegative, got bool")
+    try:
+        parsed = float(value)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"{section}.{key} must be finite and nonnegative") from exc
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise ValueError(f"{section}.{key} must be finite and nonnegative, got {parsed}")
     return parsed
 
 
@@ -138,9 +214,28 @@ def validate_policy_shape(
         )
 
 
-def _validate_state_and_action_schema(dataset_root: Path) -> tuple[int, int]:
-    """Verify LeRobot ``meta/info.json`` declares 6-D/12-D state and 6-D action."""
+def resolve_precision(
+    training: dict[str, Any],
+    override: str | None,
+    device_str: str,
+) -> Precision:
+    """Match ``train_force_dreaming.py`` precision semantics (default ``fp32``)."""
+    requested = str(override or training.get("precision", "fp32")).strip().lower()
+    if requested not in ("fp32", "bf16", "fp16"):
+        raise ValueError(f"precision must be fp32, bf16, or fp16, got {requested!r}")
+    if not device_str.startswith("cuda"):
+        return "fp32"
+    if requested == "bf16" and torch.cuda.is_available() and not torch.cuda.is_bf16_supported():
+        print("[train_diffusion] BF16 unsupported on this GPU; falling back to FP32", flush=True)
+        return "fp32"
+    return requested  # type: ignore[return-value]
+
+
+def _validate_dataset_schema_and_stats(dataset_root: Path) -> tuple[int, int]:
+    """Verify ``meta/info.json`` and ``meta/stats.json`` shapes and finiteness."""
     info_path = dataset_root / "meta" / "info.json"
+    if not info_path.is_file():
+        raise FileNotFoundError(f"Dataset metadata not found: {info_path}")
     metadata = json.loads(info_path.read_text(encoding="utf-8"))
     features = metadata.get("features", {})
 
@@ -158,13 +253,35 @@ def _validate_state_and_action_schema(dataset_root: Path) -> tuple[int, int]:
         raise ValueError(
             f"Diffusion dataset must expose 6-D velocity action; got {action_shape}"
         )
-    return int(state_shape[0]), int(action_shape[0])
+    state_dim, action_dim = int(state_shape[0]), int(action_shape[0])
+
+    # Verify dataset statistics exist and are finite before launching lerobot-train.
+    stats_path = dataset_root / "meta" / "stats.json"
+    if not stats_path.is_file():
+        raise FileNotFoundError(f"Dataset statistics not found: {stats_path}")
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    for feature, expected_dim in (("observation.state", state_dim), ("action", action_dim)):
+        entry = stats.get(feature)
+        if not isinstance(entry, dict):
+            raise ValueError(f"Missing '{feature}' statistics in {stats_path}")
+        for field in ("min", "max", "mean", "std"):
+            if field not in entry:
+                raise ValueError(f"Missing {feature}.{field} in {stats_path}")
+            tensor = torch.as_tensor(entry[field], dtype=torch.float32).reshape(-1)
+            if tensor.numel() != expected_dim or not torch.isfinite(tensor).all():
+                raise ValueError(
+                    f"Invalid or non-finite {feature}.{field} in {stats_path} "
+                    f"(expected {expected_dim} finite values)"
+                )
+
+    return state_dim, action_dim
 
 
 def resolve(
     config_path: str,
     seed: int,
     max_steps: int | None,
+    precision_override: str | None = None,
 ) -> tuple[dict[str, Any], ResolvedTraining]:
     """Load and validate a Diffusion Policy YAML config and its target dataset."""
     if isinstance(seed, bool) or seed < 0:
@@ -177,19 +294,17 @@ def resolve(
     output = require_mapping(config, "output")
 
     dataset_root = Path(dataset["root"]).expanduser().resolve()
-    if not (dataset_root / "meta" / "info.json").is_file():
-        raise FileNotFoundError(dataset_root / "meta" / "info.json")
-
     image_mode = resolve_image_mode(dataset)
     if policy.get("shared_image_encoder", True) is not True:
         raise ValueError(
-            "policy.shared_image_encoder must be true (LeRobot Diffusion uses a shared RGB encoder)"
+            "policy.shared_image_encoder must be true "
+            "(LeRobot Diffusion uses a shared RGB encoder across image streams)"
         )
 
     image_info = validate_dataset_images(
         dataset_root, expected_mode=image_mode, shared_encoder=True
     )
-    state_dim, action_dim = _validate_state_and_action_schema(dataset_root)
+    state_dim, action_dim = _validate_dataset_schema_and_stats(dataset_root)
 
     horizon = positive_int(policy, "horizon", "policy")
     n_obs_steps = positive_int(policy, "n_obs_steps", "policy")
@@ -203,17 +318,84 @@ def resolve(
         down_dims=down_dims,
     )
 
-    scheduler = str(policy.get("noise_scheduler_type", "DDIM")).strip().upper()
-    if scheduler not in ("DDIM", "DDPM"):
+    scheduler_type = str(policy.get("noise_scheduler_type", "DDIM")).strip().upper()
+    if scheduler_type not in ("DDIM", "DDPM"):
         raise ValueError(
-            f"policy.noise_scheduler_type must be DDIM or DDPM, got {scheduler!r}"
+            f"policy.noise_scheduler_type must be DDIM or DDPM, got {scheduler_type!r}"
         )
 
+    device_str = str(training.get("device", "cuda")).strip()
+    precision = resolve_precision(training, precision_override, device_str)
+    batch_size = positive_int(training, "batch_size", "training")
+    num_workers = nonnegative_int(training, "num_workers", "training", default=4)
     steps = positive_int(
         {"steps": max_steps if max_steps is not None else training.get("steps")},
         "steps",
         "training",
     )
+    log_every_steps = positive_int(training, "log_every_steps", "training")
+    checkpoint_every_steps = positive_int(training, "checkpoint_every_steps", "training")
+    best_window_steps = positive_int(
+        {"best_window_steps": training.get("best_window_steps", 100)},
+        "best_window_steps",
+        "training",
+    )
+
+    # Determine whether explicit optimizer hyperparameters (matching train_force_dreaming.py)
+    # should replace LeRobot's built-in Diffusion optimizer preset.
+    explicit_opt_keys = ("learning_rate", "weight_decay", "max_grad_norm", "optimizer_type")
+    has_explicit_opt = any(key in training for key in explicit_opt_keys)
+    raw_use_preset = training.get("use_policy_training_preset", not has_explicit_opt)
+    if not isinstance(raw_use_preset, bool):
+        raise ValueError("training.use_policy_training_preset must be boolean")
+
+    if raw_use_preset and has_explicit_opt:
+        raise ValueError(
+            "training.use_policy_training_preset=true cannot be combined with explicit "
+            "learning_rate / weight_decay / max_grad_norm / optimizer_type overrides"
+        )
+
+    optimizer_type = str(
+        training.get("optimizer_type", DEFAULT_OPTIMIZER_TYPE)
+    ).strip().lower()
+    if optimizer_type not in SUPPORTED_OPTIMIZERS:
+        raise ValueError(
+            f"training.optimizer_type must be one of {SUPPORTED_OPTIMIZERS}, "
+            f"got {optimizer_type!r}"
+        )
+
+    scheduler_name = str(
+        training.get("scheduler_name", DEFAULT_SCHEDULER_NAME)
+    ).strip().lower()
+    if scheduler_name not in SUPPORTED_DIFFUSER_SCHEDULERS:
+        raise ValueError(
+            f"training.scheduler_name must be one of {SUPPORTED_DIFFUSER_SCHEDULERS}, "
+            f"got {scheduler_name!r}"
+        )
+    scheduler_warmup_steps = nonnegative_int(
+        training, "scheduler_warmup_steps", "training", default=0
+    )
+
+    if not raw_use_preset:
+        # Match train_force_dreaming.py defaults whenever explicit control is enabled.
+        learning_rate: float | None = positive_float(
+            {"learning_rate": training.get("learning_rate", 1.0e-5)},
+            "learning_rate",
+            "training",
+        )
+        weight_decay: float | None = nonnegative_float(
+            training, "weight_decay", "training", default=1.0e-4
+        )
+        max_grad_norm: float | None = positive_float(
+            {"max_grad_norm": training.get("max_grad_norm", 1.0)},
+            "max_grad_norm",
+            "training",
+        )
+    else:
+        learning_rate = None
+        weight_decay = None
+        max_grad_norm = None
+
     output_dir = Path(output["directory"]).expanduser().resolve() / f"seed_{seed}"
 
     resolved = ResolvedTraining(
@@ -221,12 +403,26 @@ def resolve(
         dataset_root=dataset_root,
         output_dir=output_dir,
         seed=int(seed),
+        device=device_str,
+        precision=precision,
         steps=steps,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        log_every_steps=log_every_steps,
+        checkpoint_every_steps=checkpoint_every_steps,
+        best_window_steps=best_window_steps,
+        use_policy_training_preset=raw_use_preset,
+        optimizer_type=optimizer_type,
+        learning_rate=learning_rate,
+        weight_decay=weight_decay,
+        max_grad_norm=max_grad_norm,
+        scheduler_name=scheduler_name,
+        scheduler_warmup_steps=scheduler_warmup_steps,
         horizon=horizon,
         n_obs_steps=n_obs_steps,
         n_action_steps=n_action_steps,
         num_inference_steps=num_inference_steps,
-        noise_scheduler_type=scheduler,
+        noise_scheduler_type=scheduler_type,
         down_dims=down_dims,
         image_mode=image_mode,
         image_features=tuple(image_info["image_features"]),
@@ -242,22 +438,26 @@ def build_command(config: dict[str, Any], resolved: ResolvedTraining) -> list[st
     output = config["output"]
 
     wandb_enabled = bool(training.get("wandb", False))
+    use_amp = resolved.precision != "fp32"
+
     command = [
         "lerobot-train",
         cli_flag("dataset.repo_id", resolved.dataset_repo_id),
         cli_flag("dataset.root", resolved.dataset_root),
         cli_flag("policy.type", "diffusion"),
-        cli_flag("policy.device", training.get("device", "cuda")),
+        cli_flag("policy.device", resolved.device),
+        cli_flag("policy.use_amp", use_amp),
         cli_flag("policy.push_to_hub", False),
         cli_flag("policy.horizon", resolved.horizon),
         cli_flag("policy.n_obs_steps", resolved.n_obs_steps),
         cli_flag("policy.n_action_steps", resolved.n_action_steps),
         cli_flag("policy.num_inference_steps", resolved.num_inference_steps),
         cli_flag("policy.noise_scheduler_type", resolved.noise_scheduler_type),
-        cli_flag("batch_size", positive_int(training, "batch_size", "training")),
+        cli_flag("batch_size", resolved.batch_size),
+        cli_flag("num_workers", resolved.num_workers),
         cli_flag("steps", resolved.steps),
-        cli_flag("log_freq", positive_int(training, "log_every_steps", "training")),
-        cli_flag("save_freq", positive_int(training, "checkpoint_every_steps", "training")),
+        cli_flag("log_freq", resolved.log_every_steps),
+        cli_flag("save_freq", resolved.checkpoint_every_steps),
         cli_flag("output_dir", resolved.output_dir),
         cli_flag(
             "job_name",
@@ -267,28 +467,34 @@ def build_command(config: dict[str, Any], resolved: ResolvedTraining) -> list[st
         cli_flag("wandb.enable", wandb_enabled),
     ]
 
-    wandb_project = training.get("wandb_project")
-    if wandb_enabled and isinstance(wandb_project, str) and wandb_project.strip():
-        command.append(cli_flag("wandb.project", wandb_project.strip()))
-
     if resolved.down_dims != DEFAULT_DOWN_DIMS:
         formatted_dims = "[" + ",".join(str(dim) for dim in resolved.down_dims) + "]"
         command.append(cli_flag("policy.down_dims", formatted_dims))
 
-    # Surface a clear note if optimizer keys are uncommented in YAML, since
-    # LeRobot Diffusion uses its internal optimizer preset unless forwarded.
-    ignored_opt_keys = [
-        key
-        for key in ("learning_rate", "weight_decay", "max_grad_norm")
-        if key in training
-    ]
-    if ignored_opt_keys:
-        print(
-            "[train_diffusion] Note: training keys "
-            f"{ignored_opt_keys} are not forwarded to lerobot-train "
-            "(LeRobot Diffusion uses its built-in optimizer schedule).",
-            flush=True,
+    # Forward explicit optimizer + scheduler matching train_force_dreaming.py.
+    # LeRobot ignores --optimizer.* unless --use_policy_training_preset=false,
+    # and requires --scheduler.* whenever the policy preset is disabled.
+    if not resolved.use_policy_training_preset:
+        assert resolved.learning_rate is not None
+        assert resolved.weight_decay is not None
+        assert resolved.max_grad_norm is not None
+        command.extend(
+            [
+                cli_flag("use_policy_training_preset", False),
+                cli_flag("optimizer.type", resolved.optimizer_type),
+                cli_flag("optimizer.lr", resolved.learning_rate),
+                cli_flag("optimizer.weight_decay", resolved.weight_decay),
+                cli_flag("optimizer.grad_clip_norm", resolved.max_grad_norm),
+                cli_flag("scheduler.type", "diffuser"),
+                cli_flag("scheduler.name", resolved.scheduler_name),
+                cli_flag("scheduler.num_warmup_steps", resolved.scheduler_warmup_steps),
+            ]
         )
+
+    wandb_project = training.get("wandb_project")
+    if wandb_enabled and isinstance(wandb_project, str) and wandb_project.strip():
+        command.append(cli_flag("wandb.project", wandb_project.strip()))
+
     return command
 
 
@@ -406,32 +612,54 @@ def select_best_checkpoint(
     config: dict[str, Any],
     output_dir: Path,
 ) -> dict[str, Any] | None:
-    """Best-effort training-log proxy checkpoint selection (never a validation claim)."""
+    """Select ``checkpoints/best`` from logged training losses (training-log proxy)."""
     settings = _validate_best_checkpoint_cfg(config)
     if not settings.get("enabled", False):
         return None
 
     losses = parse_training_losses(output_dir / "lerobot_training.log")
     saved = find_saved_checkpoints(output_dir)
-    interval = positive_int(config["training"], "log_every_steps", "training")
+    log_interval = positive_int(config["training"], "log_every_steps", "training")
+    best_window = positive_int(
+        {"best_window_steps": config["training"].get("best_window_steps", 100)},
+        "best_window_steps",
+        "training",
+    )
+    # Match train_force_dreaming.py's rolling window when multiple log entries fall
+    # inside best_window_steps; widen to log_interval so sparse logs still align.
+    lookback = max(best_window, log_interval)
 
     candidates: list[dict[str, Any]] = []
     for checkpoint_step, pretrained_path in saved:
-        eligible = [step for step in losses if 0 <= checkpoint_step - step <= interval]
-        if eligible:
+        window_steps = sorted(
+            step for step in losses if 0 <= checkpoint_step - step <= best_window
+        )
+        if window_steps:
+            score = sum(losses[step] for step in window_steps) / len(window_steps)
+            loss_step = window_steps[-1]
+            averaged_count = len(window_steps)
+        else:
+            eligible = [step for step in losses if 0 <= checkpoint_step - step <= lookback]
+            if not eligible:
+                continue
             loss_step = max(eligible)
-            candidates.append(
-                {
-                    "checkpoint_step": checkpoint_step,
-                    "loss_step": loss_step,
-                    "score": losses[loss_step],
-                    "path": str(pretrained_path),
-                }
-            )
+            score = losses[loss_step]
+            averaged_count = 1
+
+        candidates.append(
+            {
+                "checkpoint_step": checkpoint_step,
+                "loss_step": loss_step,
+                "averaged_log_count": averaged_count,
+                "score": score,
+                "path": str(pretrained_path),
+            }
+        )
 
     report: dict[str, Any] = {
         "metric": "train_loss",
         "selection_mode": "min",
+        "best_window_steps": best_window,
         "logged_loss_count": len(losses),
         "saved_checkpoint_count": len(saved),
         "candidates": candidates,
@@ -469,9 +697,10 @@ def train(
     overwrite: bool,
     max_steps: int | None,
     select_best_only: bool = False,
+    precision_override: str | None = None,
 ) -> None:
     """Validate configuration, launch ``lerobot-train``, and select best checkpoint."""
-    config, resolved = resolve(config_path, seed, max_steps)
+    config, resolved = resolve(config_path, seed, max_steps, precision_override)
     selection = _validate_best_checkpoint_cfg(config)
 
     if select_best_only:
@@ -485,12 +714,25 @@ def train(
         )
         return
 
+    if resolved.device.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested, but torch.cuda.is_available() is false")
+
     command = build_command(config, resolved)
+    opt_summary = (
+        "policy_preset"
+        if resolved.use_policy_training_preset
+        else (
+            f"{resolved.optimizer_type}(lr={resolved.learning_rate:g}, "
+            f"wd={resolved.weight_decay:g}, clip={resolved.max_grad_norm:g}, "
+            f"sched={resolved.scheduler_name})"
+        )
+    )
     print(
         f"Diffusion preflight: state_dim={resolved.state_dim}, "
         f"action_dim={resolved.action_dim}, image_mode={resolved.image_mode}, "
         f"features={list(resolved.image_features)}, "
-        f"horizon_multiple={downsampling_factor(resolved.down_dims)}",
+        f"horizon_multiple={downsampling_factor(resolved.down_dims)}, "
+        f"precision={resolved.precision}, optimizer={opt_summary}",
         flush=True,
     )
     print("Executing:", shlex.join(command), flush=True)
@@ -507,11 +749,23 @@ def train(
         "dataset_root": str(resolved.dataset_root),
         "output_dir": str(resolved.output_dir),
         "seed": resolved.seed,
+        "device": resolved.device,
+        "precision": resolved.precision,
         "steps": resolved.steps,
+        "batch_size": resolved.batch_size,
+        "num_workers": resolved.num_workers,
+        "use_policy_training_preset": resolved.use_policy_training_preset,
+        "optimizer_type": resolved.optimizer_type,
+        "learning_rate": resolved.learning_rate,
+        "weight_decay": resolved.weight_decay,
+        "max_grad_norm": resolved.max_grad_norm,
+        "scheduler_name": resolved.scheduler_name,
+        "scheduler_warmup_steps": resolved.scheduler_warmup_steps,
         "state_dim": resolved.state_dim,
         "action_dim": resolved.action_dim,
         "image_mode": resolved.image_mode,
         "image_features": list(resolved.image_features),
+        "best_window_steps": resolved.best_window_steps,
         "command": command,
         "best_checkpoint": selection,
     }
@@ -537,6 +791,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--config", required=True, help="Path to train_*diffusion.yaml")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--max-steps", type=int)
+    parser.add_argument("--precision", choices=("fp32", "bf16", "fp16"))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument(
@@ -547,10 +802,14 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     if args.select_best_only and (
-        args.overwrite or args.dry_run or args.max_steps is not None
+        args.overwrite
+        or args.dry_run
+        or args.max_steps is not None
+        or args.precision is not None
     ):
         parser.error(
-            "--select-best-only cannot be combined with --overwrite, --dry-run, or --max-steps"
+            "--select-best-only cannot be combined with --overwrite, --dry-run, "
+            "--max-steps, or --precision"
         )
 
     train(
@@ -560,6 +819,7 @@ def main(argv: list[str] | None = None) -> None:
         overwrite=args.overwrite,
         max_steps=args.max_steps,
         select_best_only=args.select_best_only,
+        precision_override=args.precision,
     )
 
 

@@ -29,131 +29,160 @@ image_processing:
 	- I will refactor each package one by one.
 		1. (DONE) `act_pkg` 	: ACT-based model.
 		2. (DONE) `touch_pkg`	: ACT-based model (Wrench-conditioned & Wrench-dreaming). 
-		3. (Now we are here) `diffusion_pkg`	: Temporal U-net based model with DDIM sampling.
-		4. `flow_pkg`		: Temporal U-net based model with ODE sampling.
-	- I will proceed with 3. `diffusion_pkg` refactoring.
+		3. (DONE) `diffusion_pkg`	: Temporal U-net based model with DDIM sampling.
+		4. (Now we are here)`flow_pkg`		: Temporal U-net based model with ODE sampling.
+	- I will proceed with 4. `flow_pkg` refactoring.
 
 
 ## Reference 
 
-### `/diffusion_pkg/config/train_diffusion.yaml`
+### `/flow_pkg/config/train_baseline.yaml`
 ```yaml
 dataset:
   repo_id: local/ur5e_batting_ximea_train
   root: /workspace/datasets/lerobot/ur5e_batting_ximea_train
-
-  # Converted by act_pkg.dataset_converter: two RGB + two DIS flow images.
-  # if two original images      >> {enabled: false, method: none}
-  # If use optical flow images  >> {enabled: true, method: dis}
-  image_processing: {enabled: true, method: dis}
-
-policy:
-  horizon: 32 # effective horizon to predict. should be multiple of 2^3
-  n_obs_steps: 2 
-  n_action_steps: 8 # 0.133 seconds. actually executed number of action sequence
-  num_inference_steps: 8 # number of inference steps for sampling
-  noise_scheduler_type: DDIM
-  down_dims: [512, 1024, 2048]
-  shared_image_encoder: true # validation-only flag; not forwarded to LeRobot CLI
-  # It was a choice for simple over complicated, mostly for speed of development. : https://github.com/huggingface/lerobot/issues/483
-  # The LeRobot Diffusion implementation has historically used a shared RGB encoder across camera images. 
-  # This was explicitly discussed by LeRobot maintainers
-  
-training:
-  device: cuda
-  batch_size: 8
-  #learning_rate: 0.00001
-  #weight_decay: 0.0001
-  #max_grad_norm: 15.0
-  steps: 100000
-  log_every_steps: 1000
-  checkpoint_every_steps: 25000
-  
-  wandb: true
-  #wandb_project: ur5e-baseline-diffusion
-
-  # for saving of best checkpoints
-  best_checkpoint:
-    enabled: true
-    metric: train_loss
-    selection_mode: min
-  
-output:
-  directory: /workspace/outputs/diffusion/baseline
-  job_name: ur5e_batting_diffusion
-```
-
-### `/diffusion_pkg/config/train_force_diffusion.yaml`
-```yaml
-dataset:
-  repo_id: local/ur5e_batting_force_train
-  root: /workspace/datasets/lerobot/ur5e_batting_force_train
-  
-  # Converted by act_pkg.dataset_converter: two RGB + two DIS flow images.
-  # if two original images      >> {enabled: false, method: none}
-  # If use optical flow images  >> {enabled: true, method: dis}
-  image_processing: {enabled: true, method: dis}
-
-policy:
-  horizon: 32 # effective horizon to predict. should be multiple of 2^3
-  n_obs_steps: 2
-  n_action_steps: 8 # 0.133 seconds. actually executed number of action sequence
-  num_inference_steps: 8 # number of inference steps for sampling
-  noise_scheduler_type: DDIM
-  down_dims: [512, 1024, 2048]
-  shared_image_encoder: true # validation-only flag; not forwarded to LeRobot CLI
-  # It was a choice for simple over complicated, mostly for speed of development. : https://github.com/huggingface/lerobot/issues/483
-  # The LeRobot Diffusion implementation has historically used a shared RGB encoder across camera images. 
-  # This was explicitly discussed by LeRobot maintainers
-
-training:
-  device: cuda
-  batch_size: 8
-  #learning_rate: 0.00001
-  #weight_decay: 0.0001
-  #max_grad_norm: 15.0
-  steps: 100000
-  log_every_steps: 1000
-  checkpoint_every_steps: 25000
-
-  wandb: true
-  #wandb_project: ur5e-force-diffusion
-
-  # for saving of best checkpoints
-  best_checkpoint:
-    enabled: true
-    metric: train_loss
-    selection_mode: min
-  
-output:
-  directory: /workspace/outputs/diffusion/force_conditioned
-  job_name: ur5e_batting_force_diffusion
-```
-
-### `/diffusion_pkg/config/train_force_dreaming_diffusion.yaml`
-```yaml
-dataset:
-  repo_id: local/ur5e_batting_force_train
-  root: /workspace/datasets/lerobot/ur5e_batting_force_train
-  raw_root: /workspace/datasets/raw
-  prepared_root: /workspace/datasets/touch_step7
-  split_config: /workspace/src/touch_pkg/config/dataset_force_act.yaml
-  include_augmented_training: true
   fps: 60
+  # {false, none} : two raw images
+  # {true, dis}   : two raw images + two optical flow images.
+  image_processing:
+    enabled: true
+    method: dis
 
-  # Converted by act_pkg.dataset_converter: two RGB + two DIS flow images.
-  # if two original images      >> {enabled: false, method: none}
-  # If use optical flow images  >> {enabled: true, method: dis}
-  image_processing: {enabled: true, method: dis}
+policy:
+  state_dim: 6
+  action_dim: 6
+  horizon: 32 # effective horizon. ~ action chunk. should be multiple of 2^3
+  n_obs_steps: 2
+  n_action_steps: 8 # 0.133 sec. actually executed action sequences
+  hidden_dim: 256
+  image_dim: 128
+  layers: 4
+  ode_steps: 8 # ODE steps : {4 (fast, low-quality), 8, 16 (slow, high-quality)}
+  force_dreaming: false 
+  separate_rgb_encoders: false  # separate encoder for different cameras.
+  shared_image_encoder: true # same encoder for (raw, img)
+
+  normalization_mode: MIN_MAX # How to normalize action: MIN_MAX (recommended) or MEAN_STD
+
+training:
+  device: cuda
+  batch_size: 8
+  num_workers: 2 
+  steps: 100000 # training steps
+  lr: 0.0001
+  grad_clip_norm: 1.0 # 1-5
+  checkpoint_every_steps: 25000 # periodicity for the trained model to save.
+
+  # how to determine the best model.
+  best_metric: flow_loss
+  best_window_steps: 100
+
+  # W&B configuration
+  wandb: true
+  wandb_project: ur5e_flow_baseline_batting
+  wandb_entity: null
+  wandb_run_name: null
+  wandb_mode: online
+  log_every_steps: 1000
+
+output:
+  directory: /workspace/outputs/flow/baseline
+```
+
+### `/flow_pkg/config/train_force.yaml`
+```yaml
+dataset:
+  repo_id: local/ur5e_batting_force_train
+  root: /workspace/datasets/lerobot/ur5e_batting_force_train
+  fps: 60
+  # {false, none} : two raw images
+  # {true, dis}   : two raw images + two optical flow images.
+  image_processing:
+    enabled: true
+    method: dis
+
+policy:
+  state_dim: 12
+  action_dim: 6
+  horizon: 32 # effective horizon. ~ action chunk. should be multiple of 2^3
+  n_obs_steps: 2
+  n_action_steps: 8 # actually executed action sequences
+  hidden_dim: 256
+  image_dim: 128
+  layers: 4
+  ode_steps: 8 # ODE steps : {4 (fast, low-quality), 8, 16 (slow, high-quality)}
+  force_dreaming: false
+  separate_rgb_encoders: false # separate encoder for different cameras.
+  shared_image_encoder: true # same encoder for (raw, img)
+
+  normalization_mode: MIN_MAX # How to normalize action: MIN_MAX (recommended) or MEAN_STD
+
+training:
+  device: cuda
+  batch_size: 8
+  num_workers: 2
+  steps: 100000
+  lr: 0.0001
+  grad_clip_norm: 1.0 # 1-5
+  checkpoint_every_steps: 25000
+
+  # how to determine the best model.
+  best_metric: flow_loss
+  best_window_steps: 100
+  
+  # W&B configuration
+  wandb: true
+  wandb_project: ur5e_flow_force_batting
+  wandb_entity: null
+  wandb_run_name: null
+  wandb_mode: online
+  log_every_steps: 1000
+  
+output:
+  directory: /workspace/outputs/flow/force
+```
+### `/flow_pkg/config/train_force_dreaming.yaml`
+```yaml
+dataset:
+  repo_id: local/ur5e_batting_force_train
+  root: /workspace/datasets/lerobot/ur5e_batting_force_train
+  fps: 60
+  # {false, none} : two raw images
+  # {true, dis}   : two raw images + two optical flow images.
+  image_processing:
+    enabled: true
+    method: dis
+
+policy:
+  state_dim: 12
+  action_dim: 6
+  horizon: 32 # effective horizon. ~ action chunk. should be multiple of 2^3
+  n_obs_steps: 2
+  n_action_steps: 8 # actually executed action sequences
+  hidden_dim: 256
+  image_dim: 128
+  layers: 4
+  ode_steps: 8 # ODE steps : {4 (fast, low-quality), 8, 16 (slow, high-quality)}
+  force_dreaming: true
+  separate_rgb_encoders: false # separate encoder for different cameras.
+  shared_image_encoder: true 
+
+  normalization_mode: MIN_MAX # How to normalize action: MIN_MAX (recommended) or MEAN_STD
 
 model:
-  initial_policy: /workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/best
-  horizon: 32 # effective horizon to predict.
-  n_obs_steps: 2
-  n_action_steps: 8 # 0.133 seconds. actually executed number of action sequence
+  # Start from the successfully trained model
+  initial_policy: /workspace/outputs/flow/force_conditioned/seed_0/checkpoints/best
+  
 
-  # For wrench-dreaming
-  lambda_force: 0.002 
+training:
+  device: cuda
+  batch_size: 8
+  num_workers: 2
+  steps: 100000
+  lr: 0.0001
+  grad_clip_norm: 1.0 # 1–5
+  checkpoint_every_steps: 25000
+  lambda_force: 0.002
   # select from (0.0005,0.001,0.002,0.003,0.004,0.005,0.006,0.007,0.008,0.009,0.01, 0.05, 0.1)
   # 0.0005 : 	Very conservative auxiliary learning
   # 0.001 : Recommended starting point
@@ -168,6 +197,7 @@ model:
   # Force targets are standardized using training-set F/T statistics.
   # Smaller values prioritize action imitation.
   # Compare 0.0005, 0.001, 0.002 and 0.005.
+
   # Force-loss contribution ratio:
   #
   # R_F = lambda_force * L_force / (abs(L_ACT) + epsilon)
@@ -182,32 +212,22 @@ model:
   # R_F = 0.10-0.30  Increasing influence; monitor ACT loss
   # R_F > 0.30       Investigate possible interference
 
-  num_inference_steps: 8 # number of inference steps for sampling
-  noise_scheduler_type: DDIM
-  down_dims: [512, 1024, 2048]
-  shared_image_encoder: true # validation-only flag; not forwarded to LeRobot CLI
-  # It was a choice for simple over complicated, mostly for speed of development. : https://github.com/huggingface/lerobot/issues/483
-  # The LeRobot Diffusion implementation has historically used a shared RGB encoder across camera images. 
-  # This was explicitly discussed by LeRobot maintainers
-  
-training:
-  output_root: /workspace/outputs/diffusion/force_dreaming
-  device: cuda
-  batch_size: 8
-  num_workers: 4
-  steps: 100000
-  learning_rate: 0.00001
-  weight_decay: 0.0001
-  max_grad_norm: 1.0 # 1–5
-  log_every_steps: 1000
-
-  # Average the diffusion loss over the latest 100 steps.
+  # Recommended for force dreaming.
+  # flow_loss 
+  # because primary objective is reproducing the demonstrated robot trajectory. 
+  # The auxiliary force loss should not determine which action policy is selected.
+  best_metric: flow_loss
   best_window_steps: 100
 
-  checkpoint_every_steps: 25000
-
+  # W&B configuration
   wandb: true
-  wandb_project: ur5e-force-dreaming-diffusion
-  # Logs loss/R_F = lambda_force * loss_force / max(abs(loss_diffusion), 1e-8)
-  # Logged at step 1, every log_every_steps, and final step.
+  wandb_project: ur5e_flow_force_dreaming_batting
+  wandb_entity: null
+  wandb_run_name: null
+  wandb_mode: online
+  log_every_steps: 1000
+
+output:
+  directory: /workspace/outputs/flow/force_dreaming
+
 ```
