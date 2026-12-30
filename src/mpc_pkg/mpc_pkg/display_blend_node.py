@@ -1,12 +1,12 @@
 """Timestamped telemetry logger and dashboard video recorder for IBVS + IL blending.
 
-Succeeds ``display_hit_node.py`` and replaces ``cam_pkg``'s display/logger nodes
-during blended hitting runs so ``cam_pkg/launch/camera_pipeline.launch.py`` does
-not need to be launched or modified.
+Replaces standalone ``display_hit_node.py`` and ``display_node.py`` during hybrid
+IBVS + Imitation Learning runs so ``cam_pkg`` display/logger nodes do not need to
+be launched.
 
-Persists inside ``runtime.output_root`` (or a timestamped subfolder if enabled):
+Persists inside ``runtime.output_root`` (or a timestamped run subfolder):
   - ``blend_diagnostics.csv``    : ``/ibvs_blend/control_status`` (phases, modes,
-                                   w_ibvs/w_il/w_time, EE similarity, arrival time,
+                                   blend weights, EE similarity, arrival time,
                                    pixel errors, online Jacobian update counts)
   - ``joint_transition.csv``     : ``/q_robot`` canonical 6-DOF joint angles & velocities
   - ``ee_pose_transition.csv``   : ``/robot_ee_pose`` Cartesian end-effector pose
@@ -15,9 +15,10 @@ Persists inside ``runtime.output_root`` (or a timestamped subfolder if enabled):
   - ``qdot_cmd_transition.csv``  : ``/robot_qdot_cmd`` final safety-filtered command
   - ``learned_qdot_raw.csv``     : ``/learned_qdot_raw`` Imitation Learning raw velocity
   - ``ibvs_qdot_raw.csv``        : ``/ibvs_qdot_raw`` IBVS raw velocity (active target only)
-  - ``blend_dashboard.mp4``      : Stereo camera overlays (racket, ball, parabola,
-                                   target, HUD) + blending weight strip-chart +
-                                   joint velocity comparison plot
+  - ``blend_dashboard.mp4``      : Stereo camera overlays (racket, ball/tracks,
+                                   valid fitted trajectory curves, yellow-star
+                                   accepted targets) + blend-weight strip-chart +
+                                   joint-velocity comparison strip-chart
 
 This node is strictly read-only and never commands robot motion.
 """
@@ -25,11 +26,14 @@ from __future__ import annotations
 
 from collections import deque
 import csv
+from dataclasses import dataclass
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 from threading import Lock
 import time
+from time import monotonic
 from typing import Any
 
 from cam_pkg.msg import SynchronizedImages
@@ -44,6 +48,7 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import Float64MultiArray, String
 import yaml
 
+CAMERAS = ("cam1", "cam2")
 JOINTS = (
     "shoulder_pan_joint",
     "shoulder_lift_joint",
@@ -53,12 +58,23 @@ JOINTS = (
     "wrist_3_joint",
 )
 
-# Dashboard layout geometry
+# Dashboard layout geometry (pixels)
 DASH_W = 1280
+PANEL_W = DASH_W // 2
 IMG_H = 360
 WEIGHT_PLOT_H = 220
 VEL_PLOT_H = 240
 DASH_H = IMG_H + WEIGHT_PLOT_H + VEL_PLOT_H
+
+# BGR colors
+COLOR_SELECTED_TRAJ = (255, 0, 255)      # Magenta for active/selected ball trajectory
+COLOR_CANDIDATE_TRAJ = (255, 180, 0)     # Cyan-blue for non-selected candidate tracks
+COLOR_STAR_FILL = (0, 255, 255)          # Yellow fill for valid accepted target star
+COLOR_STAR_OUTLINE = (0, 100, 120)       # Dark olive outline for target star contrast
+COLOR_COMMITTED_TARGET = (0, 200, 255)   # Amber-yellow for held committed target
+COLOR_RACKET = (0, 255, 0)               # Green for racket center
+COLOR_BALL = (0, 255, 255)               # Yellow for detected ball / track centers
+COLOR_TRACK_BBOX = (180, 180, 0)         # Teal for multi-track bounding boxes
 
 JOINT_COLORS = (
     (0, 0, 255),
@@ -68,6 +84,10 @@ JOINT_COLORS = (
     (255, 0, 255),
     (255, 255, 0),
 )
+
+# -----------------------------------------------------------------------------
+# CSV Schemas (Preserved for Downstream Analysis Scripts)
+# -----------------------------------------------------------------------------
 
 BLEND_DIAGNOSTIC_FIELDS = [
     "time_ns",
@@ -157,6 +177,47 @@ LEARNED_QDOT_FIELDS = ["receive_ns"] + [f"learned_qdot{i + 1}_rad_s" for i in ra
 IBVS_QDOT_FIELDS = ["receive_ns"] + [f"ibvs_qdot{i + 1}_rad_s" for i in range(6)]
 
 
+# -----------------------------------------------------------------------------
+# Configuration & Immutable Overlay Snapshots
+# -----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DashboardConfig:
+    """Immutable runtime and rendering settings parsed from ibvs_blend.yaml."""
+
+    output_dir: Path
+    input_topic: str
+    tracking_topic: str
+    il_topic: str
+    record_video: bool
+    video_path: Path
+    dashboard_fps: int
+    history_limit: int
+    show_window: bool
+    image_timeout_sec: float
+    overlay_max_age_sec: float
+    curve_samples: int
+    max_extrapolation_px: float
+    star_radius_px: int
+
+
+@dataclass(frozen=True)
+class CameraPredictionOverlay:
+    """Immutable per-camera prediction state replaced atomically on new messages."""
+
+    stamp_ns: int
+    received_mono: float
+    enabled: bool
+    tracks: tuple[dict[str, Any], ...]
+    selected_track_id: Any
+
+
+# -----------------------------------------------------------------------------
+# Pure Geometry, Image & Drawing Helpers
+# -----------------------------------------------------------------------------
+
+
 def _pair_error_px(point_u: Any, point_v: Any, target_u: Any, target_v: Any) -> float | None:
     vals = (point_u, point_v, target_u, target_v)
     if any(v is None for v in vals):
@@ -168,6 +229,7 @@ def _pair_error_px(point_u: Any, point_v: Any, target_u: Any, target_v: Any) -> 
 
 
 def _to_bgr(bridge: CvBridge, image_msg: Any) -> np.ndarray:
+    """Convert a ROS Image message into a writable 3-channel BGR OpenCV array."""
     img = bridge.imgmsg_to_cv2(image_msg, desired_encoding="passthrough")
     if img.ndim == 2:
         return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
@@ -180,8 +242,159 @@ def _to_bgr(bridge: CvBridge, image_msg: Any) -> np.ndarray:
     raise ValueError(f"Unsupported image shape: {img.shape}")
 
 
+def _is_highgui_available() -> tuple[bool, list[str]]:
+    """Detect whether OpenCV was built with a working HighGUI backend."""
+    gui_lines = [
+        line.strip()
+        for line in cv2.getBuildInformation().splitlines()
+        if line.strip().startswith("GUI:")
+    ]
+    available = bool(gui_lines) and not any("NONE" in line for line in gui_lines)
+    return available, gui_lines
+
+
+def _sample_trajectory_curve(
+    model: Any,
+    width: int,
+    height: int,
+    racket_u: float | None = None,
+    n_samples: int = 250,
+    max_extrapolation_px: float = 400.0,
+) -> list[np.ndarray]:
+    """Sample a fitted trajectory model into native image coordinates (u, v).
+
+    Returns an empty list whenever the model parameters are missing, malformed,
+    non-finite, or degenerate, ensuring only valid trajectories are overlaid.
+    """
+    if not isinstance(model, dict):
+        return []
+    try:
+        kind = model.get("kind")
+        origin = np.asarray(model["origin"], dtype=float)
+        scale = np.asarray(model["scale"], dtype=float)
+        coeff = np.asarray(model["coefficients"], dtype=float)
+        range_u = model["range_u"]
+        if len(range_u) != 2:
+            return []
+        lo, hi = float(range_u[0]), float(range_u[1])
+
+        # Validate all model parameters before evaluating.
+        if (
+            origin.shape != (2,)
+            or scale.shape != (2,)
+            or not np.isfinite(origin).all()
+            or not np.isfinite(scale).all()
+            or np.any(scale <= 0.0)
+            or not np.isfinite(coeff).all()
+            or not np.isfinite([lo, hi]).all()
+            or hi <= lo
+        ):
+            return []
+
+        margin = min(40.0, max(5.0, (hi - lo) * 0.2))
+        u_min = lo - margin
+        u_max = hi + margin
+        if racket_u is not None and np.isfinite(racket_u):
+            if racket_u < u_min:
+                u_min = max(lo - max_extrapolation_px, racket_u - margin)
+            elif racket_u > u_max:
+                u_max = min(hi + max_extrapolation_px, racket_u + margin)
+
+        u_min = max(0.0, u_min)
+        u_max = min(float(width - 1), u_max)
+        if u_max <= u_min:
+            return []
+
+        if kind == "parabolic" and coeff.shape == (3,):
+            u = np.linspace(u_min, u_max, n_samples)
+            x = (u - origin[0]) / scale[0]
+            v = (coeff[0] * x * x + coeff[1] * x + coeff[2]) * scale[1] + origin[1]
+            return [np.column_stack((u, v))]
+
+        if kind == "conic" and coeff.shape == (6,):
+            stride = max(1, int(np.ceil(max(width, height) / 700)))
+            xs = np.arange(0, width, stride, dtype=float)
+            ys = np.arange(0, height, stride, dtype=float)
+            xx, yy = np.meshgrid((xs - origin[0]) / scale[0], (ys - origin[1]) / scale[1])
+            a, b, c, d, e, f = coeff
+            z = a * xx * xx + b * xx * yy + c * yy * yy + d * xx + e * yy + f
+            if not np.isfinite(z).all():
+                return []
+            mask = np.uint8(z >= 0) * 255
+            contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+            paths: list[np.ndarray] = []
+            for contour in contours:
+                if len(contour) < 5:
+                    continue
+                points = contour.reshape(-1, 2).astype(float) * stride
+                valid = (points[:, 0] >= u_min) & (points[:, 0] <= u_max)
+                if valid.any():
+                    indices = np.flatnonzero(valid)
+                    for group in np.split(indices, np.where(np.diff(indices) > 1)[0] + 1):
+                        if len(group) >= 3:
+                            paths.append(points[group])
+            return paths
+    except (ValueError, TypeError, KeyError, cv2.error):
+        return []
+    return []
+
+
+def _draw_yellow_star(
+    canvas: np.ndarray,
+    center: tuple[int, int],
+    radius: int = 12,
+    fill_color: tuple[int, int, int] = COLOR_STAR_FILL,
+    outline_color: tuple[int, int, int] = COLOR_STAR_OUTLINE,
+) -> None:
+    """Draw a 5-pointed filled yellow star centered at ``center``."""
+    angles = np.arange(10) * np.pi / 5.0 - np.pi / 2.0
+    radii = np.where(np.arange(10) % 2 == 0, radius, radius * 0.45)
+    vertices = np.column_stack(
+        (center[0] + radii * np.cos(angles), center[1] + radii * np.sin(angles))
+    )
+    poly = np.rint(vertices).astype(np.int32)
+    cv2.fillPoly(canvas, [poly], fill_color)
+    cv2.polylines(canvas, [poly], True, outline_color, 1, cv2.LINE_AA)
+
+
+# -----------------------------------------------------------------------------
+# CSV Stream Manager
+# -----------------------------------------------------------------------------
+
+
+class CsvLoggerManager:
+    """Owns file handles and DictWriters for all telemetry CSV streams."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self._handles: list[Any] = []
+
+    def open_writer(self, filename: str, fieldnames: list[str]) -> csv.DictWriter:
+        handle = (self._root / filename).open("w", newline="", encoding="utf-8")
+        self._handles.append(handle)
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        return writer
+
+    def flush_all(self) -> None:
+        for handle in self._handles:
+            if not handle.closed:
+                handle.flush()
+
+    def close_all(self) -> None:
+        for handle in self._handles:
+            if not handle.closed:
+                handle.flush()
+                handle.close()
+
+
+# -----------------------------------------------------------------------------
+# Main ROS 2 Node
+# -----------------------------------------------------------------------------
+
+
 class BlendDisplayNode(Node):
-    """Logs hybrid IBVS+IL telemetry CSVs and renders a live/saved blend dashboard MP4."""
+    """Logs hybrid IBVS+IL telemetry CSVs and renders an annotated blend dashboard MP4."""
 
     def __init__(self) -> None:
         super().__init__("display_blend_node")
@@ -191,46 +404,39 @@ class BlendDisplayNode(Node):
                 "config_path", "/workspace/src/mpc_pkg/config/ibvs_blend.yaml"
             ).value
         )
-        cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-        rt_cfg = cfg.get("runtime", {})
-        dash_cfg = cfg.get("blend_dashboard", {})
-        il_cfg = cfg.get("learning_input", {})
+        self.cfg = self._load_config(config_path)
+        self.cfg.output_dir.mkdir(parents=True, exist_ok=True)
 
-        base_root = Path(rt_cfg.get("output_root", "/workspace/outputs/ibvs_blend_runtime"))
-        if bool(dash_cfg.get("create_timestamped_run_dir", False)):
-            stamp_str = datetime.now().strftime("run_%Y%m%d_%H%M%S")
-            self.root = base_root / stamp_str
-        else:
-            self.root = base_root
-        self.root.mkdir(parents=True, exist_ok=True)
-
-        self.record_video = bool(dash_cfg.get("record_video", rt_cfg.get("record_video", True)))
-        self.video_path = self.root / str(dash_cfg.get("video_filename", "blend_dashboard.mp4"))
-        self.dashboard_fps = max(1, int(dash_cfg.get("dashboard_fps", rt_cfg.get("dashboard_fps", 15))))
-        self.history_limit = max(20, int(dash_cfg.get("history_samples", 300)))
-        self.show_window = bool(dash_cfg.get("show_window", cfg.get("show_img", False)))
-        self.image_timeout_sec = float(dash_cfg.get("image_timeout_sec", 0.5))
+        # Verify OpenCV HighGUI availability before attempting live imshow().
+        self._show_window = self.cfg.show_window
+        self._highgui_available, gui_lines = _is_highgui_available()
+        if self._show_window and (not self._highgui_available or not os.environ.get("DISPLAY")):
+            self.get_logger().warning(
+                f"show_window=true but HighGUI ({gui_lines}) or DISPLAY is unavailable. "
+                "Disabling live window; CSV and MP4 recording remain enabled."
+            )
+            self._show_window = False
 
         self._bridge = CvBridge()
         self._lock = Lock()
-        self._handles: list[Any] = []
         self._writer: cv2.VideoWriter | None = None
 
-        # --- CSV Writers ---
-        self.diag_log = self._open_csv("blend_diagnostics.csv", BLEND_DIAGNOSTIC_FIELDS)
-        self.joint_log = self._open_csv("joint_transition.csv", JOINT_FIELDS)
-        self.pose_log = self._open_csv("ee_pose_transition.csv", POSE_FIELDS)
-        self.twist_log = self._open_csv("ee_twist_transition.csv", TWIST_FIELDS)
-        self.wrench_log = self._open_csv("wrench_transition.csv", WRENCH_FIELDS)
-        self.qdot_cmd_log = self._open_csv("qdot_cmd_transition.csv", QDOT_CMD_FIELDS)
-        self.il_raw_log = self._open_csv("learned_qdot_raw.csv", LEARNED_QDOT_FIELDS)
-        self.ibvs_raw_log = self._open_csv("ibvs_qdot_raw.csv", IBVS_QDOT_FIELDS)
+        # Open CSV telemetry logs.
+        self._csv = CsvLoggerManager(self.cfg.output_dir)
+        self.diag_log = self._csv.open_writer("blend_diagnostics.csv", BLEND_DIAGNOSTIC_FIELDS)
+        self.joint_log = self._csv.open_writer("joint_transition.csv", JOINT_FIELDS)
+        self.pose_log = self._csv.open_writer("ee_pose_transition.csv", POSE_FIELDS)
+        self.twist_log = self._csv.open_writer("ee_twist_transition.csv", TWIST_FIELDS)
+        self.wrench_log = self._csv.open_writer("wrench_transition.csv", WRENCH_FIELDS)
+        self.qdot_cmd_log = self._csv.open_writer("qdot_cmd_transition.csv", QDOT_CMD_FIELDS)
+        self.il_raw_log = self._csv.open_writer("learned_qdot_raw.csv", LEARNED_QDOT_FIELDS)
+        self.ibvs_raw_log = self._csv.open_writer("ibvs_qdot_raw.csv", IBVS_QDOT_FIELDS)
 
-        # --- Dashboard Render State (protected by _lock) ---
+        # Latest thread-shared snapshots (protected by self._lock).
         self._latest_images: SynchronizedImages | None = None
         self._latest_image_rx_ns: int = 0
         self._latest_tracking: dict[str, Any] | None = None
-        self._latest_prediction: dict[str, Any] | None = None
+        self._camera_predictions: dict[str, CameraPredictionOverlay] = {}
         self._latest_status: dict[str, Any] | None = None
         self._latest_cmd = np.zeros(6, dtype=float)
         self._latest_il = np.zeros(6, dtype=float)
@@ -239,31 +445,81 @@ class BlendDisplayNode(Node):
         self._have_il = False
         self._have_ibvs = False
 
-        # Rolling plot histories (accessed only on render timer)
+        # Rolling histories accessed exclusively by the dashboard render timer.
         self._weight_history: deque[tuple[float, float, float, float]] = deque(
-            maxlen=self.history_limit
+            maxlen=self.cfg.history_limit
         )
-        self._cmd_history: deque[np.ndarray] = deque(maxlen=self.history_limit)
-        self._il_history: deque[np.ndarray] = deque(maxlen=self.history_limit)
+        self._cmd_history: deque[np.ndarray] = deque(maxlen=self.cfg.history_limit)
+        self._il_history: deque[np.ndarray] = deque(maxlen=self.cfg.history_limit)
 
-        # --- Subscriptions ---
-        # Match cam_publish_node BEST_EFFORT QoS with depth=2 to avoid camera backpressure.
+        self._init_subscriptions()
+
+        # Periodic CSV flush and bounded-rate dashboard rendering.
+        self.flush_timer = self.create_timer(0.5, self._csv.flush_all)
+        if self.cfg.record_video or self._show_window:
+            self.render_timer = self.create_timer(
+                1.0 / float(self.cfg.dashboard_fps), self._render_dashboard
+            )
+
+        self.get_logger().info(
+            f"BlendDisplayNode active | dir={self.cfg.output_dir} | "
+            f"record_video={self.cfg.record_video} "
+            f"({self.cfg.video_path.name} @ {self.cfg.dashboard_fps} Hz) | "
+            f"show_window={self._show_window}"
+        )
+
+    # -------------------------------------------------------------------------
+    # Configuration & Subscriptions
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _load_config(config_path: Path) -> DashboardConfig:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Expected root mapping in {config_path}")
+
+        rt_cfg = raw.get("runtime", {})
+        dash_cfg = raw.get("blend_dashboard", {})
+        il_cfg = raw.get("learning_input", {})
+
+        base_root = Path(rt_cfg.get("output_root", "/workspace/outputs/ibvs_blend_runtime"))
+        if bool(dash_cfg.get("create_timestamped_run_dir", False)):
+            output_dir = base_root / datetime.now().strftime("run_%Y%m%d_%H%M%S")
+        else:
+            output_dir = base_root
+
+        video_filename = str(dash_cfg.get("video_filename", "blend_dashboard.mp4"))
+        return DashboardConfig(
+            output_dir=output_dir,
+            input_topic=str(rt_cfg.get("input_topic", "/camera/synchronized_images")),
+            tracking_topic=str(rt_cfg.get("tracking_topic", "/ibvs/tracking_json")),
+            il_topic=str(il_cfg.get("topic", "/learned_qdot_raw")),
+            record_video=bool(dash_cfg.get("record_video", rt_cfg.get("record_video", True))),
+            video_path=output_dir / video_filename,
+            dashboard_fps=max(
+                1, int(dash_cfg.get("dashboard_fps", rt_cfg.get("dashboard_fps", 15)))
+            ),
+            history_limit=max(20, int(dash_cfg.get("history_samples", 300))),
+            show_window=bool(dash_cfg.get("show_window", raw.get("show_img", False))),
+            image_timeout_sec=float(dash_cfg.get("image_timeout_sec", 0.5)),
+            overlay_max_age_sec=float(dash_cfg.get("overlay_max_age_sec", 2.0)),
+            curve_samples=max(40, int(dash_cfg.get("curve_samples", 250))),
+            max_extrapolation_px=float(dash_cfg.get("max_extrapolation_px", 400.0)),
+            star_radius_px=max(6, int(dash_cfg.get("star_radius_px", 12))),
+        )
+
+    def _init_subscriptions(self) -> None:
+        # Match cam_publish_node BEST_EFFORT QoS with depth=2 to prevent camera backpressure.
         image_qos = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
             history=HistoryPolicy.KEEP_LAST,
             depth=2,
         )
         self.create_subscription(
-            SynchronizedImages,
-            rt_cfg.get("input_topic", "/camera/synchronized_images"),
-            self.on_images,
-            image_qos,
+            SynchronizedImages, self.cfg.input_topic, self.on_images, image_qos
         )
         self.create_subscription(
-            String,
-            rt_cfg.get("tracking_topic", "/ibvs/tracking_json"),
-            self.on_tracking,
-            qos_profile_sensor_data,
+            String, self.cfg.tracking_topic, self.on_tracking, qos_profile_sensor_data
         )
         self.create_subscription(
             String, "/ibvs/adaptive_prediction", self.on_prediction, 10
@@ -283,50 +539,18 @@ class BlendDisplayNode(Node):
             Float64MultiArray, "/robot_qdot_cmd", self.on_qdot_cmd, 10
         )
         self.create_subscription(
-            Float64MultiArray,
-            il_cfg.get("topic", "/learned_qdot_raw"),
-            self.on_learned_qdot,
-            10,
+            Float64MultiArray, self.cfg.il_topic, self.on_learned_qdot, 10
         )
         self.create_subscription(
             Float64MultiArray, "/ibvs_qdot_raw", self.on_ibvs_qdot, 10
         )
-
-        # Periodic CSV flush & bounded-rate dashboard rendering.
-        self.flush_timer = self.create_timer(0.5, self._flush_all)
-        if self.record_video or self.show_window:
-            self.render_timer = self.create_timer(
-                1.0 / float(self.dashboard_fps), self._render_dashboard
-            )
-
-        self.get_logger().info(
-            f"BlendDisplayNode active | dir={self.root} | "
-            f"record_video={self.record_video} ({self.video_path.name} @ {self.dashboard_fps} Hz) | "
-            f"show_window={self.show_window}"
-        )
-
-    # -------------------------------------------------------------------------
-    # CSV Utilities
-    # -------------------------------------------------------------------------
-
-    def _open_csv(self, filename: str, fieldnames: list[str]) -> csv.DictWriter:
-        handle = (self.root / filename).open("w", newline="", encoding="utf-8")
-        self._handles.append(handle)
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        return writer
-
-    def _flush_all(self) -> None:
-        for handle in self._handles:
-            if not handle.closed:
-                handle.flush()
 
     @staticmethod
     def _stamp_ns(msg: Any) -> int:
         return int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
 
     # -------------------------------------------------------------------------
-    # Subscriptions
+    # ROS 2 Subscriptions (Telemetry Logging & State Caching)
     # -------------------------------------------------------------------------
 
     def on_images(self, msg: SynchronizedImages) -> None:
@@ -337,17 +561,59 @@ class BlendDisplayNode(Node):
     def on_tracking(self, msg: String) -> None:
         try:
             parsed = json.loads(msg.data)
-            with self._lock:
-                self._latest_tracking = parsed
+            if isinstance(parsed, dict):
+                with self._lock:
+                    self._latest_tracking = parsed
         except (ValueError, TypeError):
             pass
 
     def on_prediction(self, msg: String) -> None:
+        """Cache per-camera trajectory models and accepted targets for dashboard overlay."""
         try:
-            parsed = json.loads(msg.data)
+            data = json.loads(msg.data)
+            if not isinstance(data, dict):
+                return
+            stamp_ns = int(data.get("stamp_ns", 0))
+            if stamp_ns <= 0:
+                return
+
+            received_mono = monotonic()
+            enabled = bool(data.get("enabled", True))
+            cameras_payload = data.get("cameras") or {}
+
             with self._lock:
-                self._latest_prediction = parsed
-        except (ValueError, TypeError):
+                for cam in CAMERAS:
+                    item = cameras_payload.get(cam)
+                    if not isinstance(item, dict):
+                        continue
+                    prev = self._camera_predictions.get(cam)
+                    if prev is not None and stamp_ns < prev.stamp_ns:
+                        continue
+
+                    # Support both multi-track ("tracks": [...]) and single-track schemas.
+                    raw_tracks = item.get("tracks")
+                    if isinstance(raw_tracks, list):
+                        tracks = tuple(t for t in raw_tracks if isinstance(t, dict))
+                    else:
+                        tracks = (
+                            {
+                                "track_id": item.get("track_id"),
+                                "model": item.get("model"),
+                                "target": item.get("target"),
+                                "target_accepted": item.get("target_accepted", False),
+                                "time_to_target_sec": item.get("time_to_target_sec"),
+                                "rejection_reason": item.get("rejection_reason"),
+                            },
+                        )
+
+                    self._camera_predictions[cam] = CameraPredictionOverlay(
+                        stamp_ns=stamp_ns,
+                        received_mono=received_mono,
+                        enabled=enabled,
+                        tracks=tracks,
+                        selected_track_id=item.get("selected_track_id"),
+                    )
+        except (ValueError, TypeError, KeyError):
             pass
 
     def on_joint(self, msg: JointState) -> None:
@@ -369,7 +635,7 @@ class BlendDisplayNode(Node):
         if not np.isfinite(q).all():
             return
 
-        row = {"stamp_ns": self._stamp_ns(msg), "receive_ns": time.time_ns()}
+        row: dict[str, Any] = {"stamp_ns": self._stamp_ns(msg), "receive_ns": time.time_ns()}
         row.update({f"q{i + 1}_rad": q[i] for i in range(6)})
         row.update({f"qd{i + 1}_rad_s": qd[i] for i in range(6)})
         self.joint_log.writerow(row)
@@ -379,7 +645,7 @@ class BlendDisplayNode(Node):
         values = [p.x, p.y, p.z, o.w, o.x, o.y, o.z]
         if not np.isfinite(values).all():
             return
-        row = dict(zip(("x_m", "y_m", "z_m", "qw", "qx", "qy", "qz"), values))
+        row: dict[str, Any] = dict(zip(("x_m", "y_m", "z_m", "qw", "qx", "qy", "qz"), values))
         row.update(
             stamp_ns=self._stamp_ns(msg),
             receive_ns=time.time_ns(),
@@ -392,7 +658,7 @@ class BlendDisplayNode(Node):
         values = [lin.x, lin.y, lin.z, ang.x, ang.y, ang.z]
         if not np.isfinite(values).all():
             return
-        row = dict(
+        row: dict[str, Any] = dict(
             zip(("vx_m_s", "vy_m_s", "vz_m_s", "wx_rad_s", "wy_rad_s", "wz_rad_s"), values)
         )
         row.update(stamp_ns=self._stamp_ns(msg), receive_ns=time.time_ns())
@@ -404,7 +670,7 @@ class BlendDisplayNode(Node):
         vals = [float(v) for v in msg.data]
         if not np.isfinite(vals).all():
             return
-        row = dict(zip(("fx_N", "fy_N", "fz_N", "tx_Nm", "ty_Nm", "tz_Nm"), vals))
+        row: dict[str, Any] = dict(zip(("fx_N", "fy_N", "fz_N", "tx_Nm", "ty_Nm", "tz_Nm"), vals))
         row["receive_ns"] = time.time_ns()
         self.wrench_log.writerow(row)
 
@@ -414,7 +680,7 @@ class BlendDisplayNode(Node):
         cmd = [float(v) for v in msg.data]
         if not np.isfinite(cmd).all():
             return
-        row = {"receive_ns": time.time_ns()}
+        row: dict[str, Any] = {"receive_ns": time.time_ns()}
         row.update({f"qdot_cmd{i + 1}_rad_s": cmd[i] for i in range(6)})
         self.qdot_cmd_log.writerow(row)
         with self._lock:
@@ -427,7 +693,7 @@ class BlendDisplayNode(Node):
         vals = [float(v) for v in msg.data]
         if not np.isfinite(vals).all():
             return
-        row = {"receive_ns": time.time_ns()}
+        row: dict[str, Any] = {"receive_ns": time.time_ns()}
         row.update({f"learned_qdot{i + 1}_rad_s": vals[i] for i in range(6)})
         self.il_raw_log.writerow(row)
         with self._lock:
@@ -440,7 +706,7 @@ class BlendDisplayNode(Node):
         vals = [float(v) for v in msg.data]
         if not np.isfinite(vals).all():
             return
-        row = {"receive_ns": time.time_ns()}
+        row: dict[str, Any] = {"receive_ns": time.time_ns()}
         row.update({f"ibvs_qdot{i + 1}_rad_s": vals[i] for i in range(6)})
         self.ibvs_raw_log.writerow(row)
         with self._lock:
@@ -522,82 +788,292 @@ class BlendDisplayNode(Node):
             self.get_logger().warning(f"Blend diagnostic log error: {exc}")
 
     # -------------------------------------------------------------------------
-    # Dashboard Rendering & Video Saving
+    # Camera Overlay Rendering (Tracking, Fitted Trajectory, Yellow-Star Target)
     # -------------------------------------------------------------------------
 
-    def _draw_camera_overlay(
+    def _draw_tracking_overlay(
+        self,
+        canvas: np.ndarray,
+        cam_tracking: dict[str, Any],
+        sx: float,
+        sy: float,
+    ) -> float | None:
+        """Draw racket center and ball/track markers; return native racket u if found."""
+        racket_u: float | None = None
+
+        racket = cam_tracking.get("racket") or {}
+        if racket.get("found") and racket.get("x") is not None and racket.get("y") is not None:
+            racket_u = float(racket["x"])
+            rx, ry = int(round(racket_u * sx)), int(round(float(racket["y"]) * sy))
+            cv2.circle(canvas, (rx, ry), 8, COLOR_RACKET, 2, cv2.LINE_AA)
+            cv2.putText(
+                canvas,
+                "R",
+                (rx + 10, ry - 4),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                COLOR_RACKET,
+                1,
+                cv2.LINE_AA,
+            )
+
+        tracks = cam_tracking.get("tracks") or []
+        for tr in tracks:
+            bbox = tr.get("bbox")
+            if bbox and len(bbox) == 4:
+                bx0 = int(round(float(bbox[0]) * sx))
+                by0 = int(round(float(bbox[1]) * sy))
+                bx1 = int(round((float(bbox[0]) + float(bbox[2])) * sx))
+                by1 = int(round((float(bbox[1]) + float(bbox[3])) * sy))
+                cv2.rectangle(canvas, (bx0, by0), (bx1, by1), COLOR_TRACK_BBOX, 1)
+            if tr.get("x") is not None and tr.get("y") is not None:
+                bx, by = int(round(float(tr["x"]) * sx)), int(round(float(tr["y"]) * sy))
+                cv2.circle(canvas, (bx, by), 5, COLOR_BALL, 2, cv2.LINE_AA)
+
+        if not tracks:
+            ball = cam_tracking.get("ball") or {}
+            if ball.get("found") and ball.get("x") is not None and ball.get("y") is not None:
+                bx, by = int(round(float(ball["x"]) * sx)), int(round(float(ball["y"]) * sy))
+                cv2.circle(canvas, (bx, by), 6, COLOR_BALL, 2, cv2.LINE_AA)
+
+        return racket_u
+
+    def _draw_prediction_overlay(
+        self,
+        canvas: np.ndarray,
+        pred: CameraPredictionOverlay | None,
+        w_orig: int,
+        h_orig: int,
+        sx: float,
+        sy: float,
+        racket_u: float | None,
+        now_mono: float,
+    ) -> bool:
+        """Overlay valid estimated trajectories and yellow-star accepted targets.
+
+        Returns True if a selected valid accepted target star was drawn for this camera.
+        """
+        if pred is None or not pred.enabled:
+            return False
+
+        age_sec = now_mono - pred.received_mono
+        if not (0.0 <= age_sec <= self.cfg.overlay_max_age_sec):
+            return False
+
+        drew_primary_star = False
+        selected_id = pred.selected_track_id
+        single_track = len(pred.tracks) == 1
+
+        for item in pred.tracks:
+            tid = item.get("track_id")
+            is_selected = (
+                (selected_id is not None and tid == selected_id)
+                or (selected_id is None and single_track)
+            )
+            traj_color = COLOR_SELECTED_TRAJ if is_selected else COLOR_CANDIDATE_TRAJ
+
+            # 1. Draw fitted trajectory curve when model parameters are valid.
+            model = item.get("model")
+            if model:
+                paths = _sample_trajectory_curve(
+                    model,
+                    w_orig,
+                    h_orig,
+                    racket_u=racket_u,
+                    n_samples=self.cfg.curve_samples,
+                    max_extrapolation_px=self.cfg.max_extrapolation_px,
+                )
+                for path in paths:
+                    if len(path) < 2:
+                        continue
+                    finite = np.isfinite(path).all(axis=1)
+                    inside = (
+                        finite
+                        & (path[:, 0] >= 0.0)
+                        & (path[:, 0] < w_orig)
+                        & (path[:, 1] >= 0.0)
+                        & (path[:, 1] < h_orig)
+                    )
+                    indices = np.flatnonzero(inside)
+                    for group in np.split(indices, np.where(np.diff(indices) > 1)[0] + 1):
+                        if len(group) < 2:
+                            continue
+                        scaled = np.column_stack((path[group, 0] * sx, path[group, 1] * sy))
+                        cv2.polylines(
+                            canvas,
+                            [np.rint(scaled).astype(np.int32)],
+                            False,
+                            traj_color,
+                            2 if is_selected else 1,
+                            cv2.LINE_AA,
+                        )
+
+            # 2. Draw yellow star for valid accepted targets.
+            target = item.get("target")
+            if target is not None and item.get("target_accepted"):
+                pt = np.asarray(target, dtype=float)
+                if pt.shape == (2,) and np.isfinite(pt).all():
+                    u_orig, v_orig = float(pt[0]), float(pt[1])
+                    if 0.0 <= u_orig < w_orig and 0.0 <= v_orig < h_orig:
+                        tx = int(round(u_orig * sx))
+                        ty = int(round(v_orig * sy))
+                        if is_selected:
+                            _draw_yellow_star(canvas, (tx, ty), radius=self.cfg.star_radius_px)
+                            drew_primary_star = True
+                        else:
+                            cv2.circle(canvas, (tx, ty), 5, COLOR_CANDIDATE_TRAJ, 2, cv2.LINE_AA)
+
+                        label_parts: list[str] = []
+                        if tid is not None:
+                            label_parts.append(f"ID {tid}")
+                        t_arr = item.get("time_to_target_sec")
+                        if is_selected and isinstance(t_arr, (int, float)) and np.isfinite(t_arr):
+                            label_parts.append(f"{t_arr:.2f}s")
+                        if label_parts:
+                            cv2.putText(
+                                canvas,
+                                " ".join(label_parts),
+                                (tx + 10, max(14, ty - 8)),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.42,
+                                COLOR_STAR_FILL if is_selected else COLOR_CANDIDATE_TRAJ,
+                                1,
+                                cv2.LINE_AA,
+                            )
+
+        return drew_primary_star
+
+    def _draw_committed_target_fallback(
+        self,
+        canvas: np.ndarray,
+        cam_idx: int,
+        cam_name: str,
+        status: dict[str, Any] | None,
+        w_orig: int,
+        h_orig: int,
+        sx: float,
+        sy: float,
+    ) -> None:
+        """Draw the committed IBVS target star when ACTIVE is holding past live predictions."""
+        if status is None or status.get("phase") != "ACTIVE":
+            return
+        active_cams = status.get("active_cameras") or ()
+        if cam_name not in active_cams:
+            return
+        target_vec = status.get("target_pixels")
+        if not isinstance(target_vec, list) or len(target_vec) != 4:
+            return
+
+        u_val, v_val = target_vec[2 * cam_idx], target_vec[2 * cam_idx + 1]
+        if u_val is None or v_val is None:
+            return
+        u_orig, v_orig = float(u_val), float(v_val)
+        if not (np.isfinite(u_orig) and np.isfinite(v_orig)):
+            return
+        if not (0.0 <= u_orig < w_orig and 0.0 <= v_orig < h_orig):
+            return
+
+        tx, ty = int(round(u_orig * sx)), int(round(v_orig * sy))
+        _draw_yellow_star(
+            canvas,
+            (tx, ty),
+            radius=self.cfg.star_radius_px,
+            fill_color=COLOR_COMMITTED_TARGET,
+        )
+        cv2.putText(
+            canvas,
+            "HOLD",
+            (tx + 10, max(14, ty - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            COLOR_COMMITTED_TARGET,
+            1,
+            cv2.LINE_AA,
+        )
+
+    def _draw_camera_panel(
         self,
         frame: np.ndarray,
+        cam_idx: int,
         cam_name: str,
         tracking: dict[str, Any] | None,
-        prediction: dict[str, Any] | None,
+        pred: CameraPredictionOverlay | None,
+        status: dict[str, Any] | None,
+        now_mono: float,
     ) -> np.ndarray:
-        """Annotate raw camera frame with racket marker, ball tracks, and target crosshair."""
+        """Build one annotated 640x360 stereo camera panel."""
         h_orig, w_orig = frame.shape[:2]
-        panel_w = DASH_W // 2
-        sx = panel_w / max(w_orig, 1)
+        sx = PANEL_W / max(w_orig, 1)
         sy = IMG_H / max(h_orig, 1)
-        canvas = cv2.resize(frame, (panel_w, IMG_H), interpolation=cv2.INTER_AREA)
+        canvas = cv2.resize(frame, (PANEL_W, IMG_H), interpolation=cv2.INTER_AREA)
 
-        if tracking and cam_name in tracking:
-            cam_tr = tracking[cam_name]
-            racket = cam_tr.get("racket", {})
-            if racket.get("found") and racket.get("x") is not None and racket.get("y") is not None:
-                rx, ry = int(round(racket["x"] * sx)), int(round(racket["y"] * sy))
-                cv2.circle(canvas, (rx, ry), 8, (0, 255, 0), 2, cv2.LINE_AA)
-                cv2.putText(
-                    canvas, "R", (rx + 10, ry - 4),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA,
-                )
+        racket_u: float | None = None
+        if tracking and isinstance(tracking.get(cam_name), dict):
+            racket_u = self._draw_tracking_overlay(canvas, tracking[cam_name], sx, sy)
 
-            tracks = cam_tr.get("tracks") or []
-            for tr in tracks:
-                if tr.get("x") is not None and tr.get("y") is not None:
-                    bx, by = int(round(tr["x"] * sx)), int(round(tr["y"] * sy))
-                    cv2.circle(canvas, (bx, by), 6, (0, 255, 255), 2, cv2.LINE_AA)
-            if not tracks:
-                ball = cam_tr.get("ball", {})
-                if ball.get("found") and ball.get("x") is not None and ball.get("y") is not None:
-                    bx, by = int(round(ball["x"] * sx)), int(round(ball["y"] * sy))
-                    cv2.circle(canvas, (bx, by), 6, (0, 255, 255), 2, cv2.LINE_AA)
+        drew_star = self._draw_prediction_overlay(
+            canvas, pred, w_orig, h_orig, sx, sy, racket_u, now_mono
+        )
+        if not drew_star:
+            self._draw_committed_target_fallback(
+                canvas, cam_idx, cam_name, status, w_orig, h_orig, sx, sy
+            )
 
-        if prediction and cam_name in (prediction.get("cameras") or {}):
-            cam_pr = prediction["cameras"][cam_name]
-            target = cam_pr.get("target")
-            if target is not None and len(target) == 2:
-                tx, ty = int(round(target[0] * sx)), int(round(target[1] * sy))
-                color = (0, 80, 255) if cam_pr.get("target_accepted") else (120, 120, 255)
-                cv2.drawMarker(
-                    canvas, (tx, ty), color, cv2.MARKER_CROSS, 18, 2, cv2.LINE_AA
-                )
-
+        # Top-left camera badge with active IBVS highlight.
+        is_active_cam = bool(
+            status is not None
+            and status.get("phase") == "ACTIVE"
+            and cam_name in (status.get("active_cameras") or ())
+        )
+        badge = f"{cam_name.upper()} [ACTIVE]" if is_active_cam else cam_name.upper()
+        badge_color = (0, 255, 120) if is_active_cam else (255, 255, 255)
         cv2.putText(
-            canvas, cam_name.upper(), (10, 24),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA,
+            canvas,
+            badge,
+            (10, 24),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.62,
+            badge_color,
+            2,
+            cv2.LINE_AA,
         )
         return canvas
 
-    def _draw_weight_plot(self, canvas: np.ndarray, top: int, status: dict[str, Any] | None) -> None:
+    # -------------------------------------------------------------------------
+    # Strip-Chart Plots (Blend Weights & Joint Velocities)
+    # -------------------------------------------------------------------------
+
+    def _draw_weight_plot(
+        self, canvas: np.ndarray, top: int, status: dict[str, Any] | None
+    ) -> None:
         """Render rolling strip-chart for w_ibvs, w_il, w_time, and EE motion similarity."""
         cv2.rectangle(canvas, (0, top), (DASH_W - 1, top + WEIGHT_PLOT_H - 1), (22, 22, 22), -1)
+
         hud = "Blend Weights [0..1] | IBVS(red) IL(cyan) Time(yellow) EE_Sim(green)"
         if status is not None:
             mode = status.get("control_mode", "N/A")
             phase = status.get("phase", "N/A")
             arr = status.get("arrival_time_sec")
             arr_s = f"{arr:.2f}s" if isinstance(arr, (int, float)) else "--"
+            err = status.get("error_px")
+            err_s = f"{err:.1f}px" if isinstance(err, (int, float)) else "--"
             j_upd = status.get("online_jacobian_updates", 0)
             hud = (
                 f"{phase}/{mode} | w_ibvs={status.get('w_ibvs', 0.0):.2f} "
                 f"w_il={status.get('w_il', 0.0):.2f} sim={status.get('motion_similarity', 0.0):.2f} "
-                f"t_arr={arr_s} | J_upd={j_upd}"
+                f"t_arr={arr_s} err={err_s} | J_upd={j_upd}"
             )
         cv2.putText(
-            canvas, hud, (12, top + 24),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.58, (240, 240, 240), 1, cv2.LINE_AA,
+            canvas,
+            hud,
+            (12, top + 24),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.56,
+            (240, 240, 240),
+            1,
+            cv2.LINE_AA,
         )
 
-        # Horizontal reference grid at 0.0, 0.5, 1.0
         y0 = top + WEIGHT_PLOT_H - 16
         y1 = top + 36
         span = max(1, y0 - y1)
@@ -610,7 +1086,7 @@ class BlendDisplayNode(Node):
             return
 
         series_specs = (
-            (0, (60, 80, 255), 2),   # w_ibvs (red/orange)
+            (0, (60, 80, 255), 2),   # w_ibvs (red-orange)
             (1, (255, 220, 60), 2),  # w_il (cyan)
             (2, (0, 220, 255), 1),   # w_time (yellow)
             (3, (60, 230, 80), 1),   # motion_similarity (green)
@@ -629,40 +1105,55 @@ class BlendDisplayNode(Node):
         """Render rolling strip-chart: thin IL raw velocities vs bold commanded velocities."""
         cv2.rectangle(canvas, (0, top), (DASH_W - 1, top + VEL_PLOT_H - 1), (18, 18, 18), -1)
         cv2.putText(
-            canvas, "Joint Velocities [rad/s] | thin=learned_qdot_raw, bold=robot_qdot_cmd",
-            (12, top + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (240, 240, 240), 1, cv2.LINE_AA,
+            canvas,
+            "Joint Velocities [rad/s] | thin=learned_qdot_raw, bold=robot_qdot_cmd",
+            (12, top + 24),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.56,
+            (240, 240, 240),
+            1,
+            cv2.LINE_AA,
         )
         center_y = top + VEL_PLOT_H // 2 + 10
         cv2.line(canvas, (0, center_y), (DASH_W - 1, center_y), (60, 60, 60), 1)
 
-        scale = 32.0  # pixels per rad/s
-        n_cmd = len(self._cmd_history)
-        n_il = len(self._il_history)
-        n = min(n_cmd, n_il)
+        n = min(len(self._cmd_history), len(self._il_history))
         if n < 2:
             return
+
+        scale = 32.0  # pixels per rad/s
+        y_min = top + 30
+        y_max = top + VEL_PLOT_H - 4
 
         for j in range(6):
             color = JOINT_COLORS[j]
             for idx in range(1, n):
                 x0 = int((idx - 1) * (DASH_W - 1) / (n - 1))
                 x1 = int(idx * (DASH_W - 1) / (n - 1))
-                il_y0 = int(np.clip(center_y - round(self._il_history[idx - 1][j] * scale), top + 30, top + VEL_PLOT_H - 4))
-                il_y1 = int(np.clip(center_y - round(self._il_history[idx][j] * scale), top + 30, top + VEL_PLOT_H - 4))
-                cmd_y0 = int(np.clip(center_y - round(self._cmd_history[idx - 1][j] * scale), top + 30, top + VEL_PLOT_H - 4))
-                cmd_y1 = int(np.clip(center_y - round(self._cmd_history[idx][j] * scale), top + 30, top + VEL_PLOT_H - 4))
+                il_y0 = int(np.clip(center_y - round(self._il_history[idx - 1][j] * scale), y_min, y_max))
+                il_y1 = int(np.clip(center_y - round(self._il_history[idx][j] * scale), y_min, y_max))
+                cmd_y0 = int(np.clip(center_y - round(self._cmd_history[idx - 1][j] * scale), y_min, y_max))
+                cmd_y1 = int(np.clip(center_y - round(self._cmd_history[idx][j] * scale), y_min, y_max))
                 cv2.line(canvas, (x0, il_y0), (x1, il_y1), color, 1, cv2.LINE_AA)
                 cv2.line(canvas, (x0, cmd_y0), (x1, cmd_y1), color, 2, cv2.LINE_AA)
+
+    # -------------------------------------------------------------------------
+    # Dashboard Compositor & Video Recording
+    # -------------------------------------------------------------------------
 
     def _open_video_writer(self) -> None:
         if self._writer is not None and self._writer.isOpened():
             return
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         writer = cv2.VideoWriter(
-            str(self.video_path), fourcc, float(self.dashboard_fps), (DASH_W, DASH_H), True
+            str(self.cfg.video_path),
+            fourcc,
+            float(self.cfg.dashboard_fps),
+            (DASH_W, DASH_H),
+            True,
         )
         if not writer.isOpened():
-            raise RuntimeError(f"Failed to open blend dashboard VideoWriter: {self.video_path}")
+            raise RuntimeError(f"Failed to open blend dashboard VideoWriter: {self.cfg.video_path}")
         self._writer = writer
 
     def _render_dashboard(self) -> None:
@@ -670,7 +1161,7 @@ class BlendDisplayNode(Node):
             img_msg = self._latest_images
             img_rx_ns = self._latest_image_rx_ns
             tracking = self._latest_tracking
-            prediction = self._latest_prediction
+            predictions = dict(self._camera_predictions)
             status = self._latest_status
             cmd = self._latest_cmd.copy()
             il = self._latest_il.copy()
@@ -680,19 +1171,24 @@ class BlendDisplayNode(Node):
         if img_msg is None:
             return
         age_sec = (self.get_clock().now().nanoseconds - img_rx_ns) * 1.0e-9
-        if age_sec < 0.0 or age_sec > self.image_timeout_sec:
+        if age_sec < 0.0 or age_sec > self.cfg.image_timeout_sec:
             return
 
+        now_mono = monotonic()
         try:
             cam1_bgr = _to_bgr(self._bridge, img_msg.image1)
             cam2_bgr = _to_bgr(self._bridge, img_msg.image2)
 
-            left_panel = self._draw_camera_overlay(cam1_bgr, "cam1", tracking, prediction)
-            right_panel = self._draw_camera_overlay(cam2_bgr, "cam2", tracking, prediction)
+            left_panel = self._draw_camera_panel(
+                cam1_bgr, 0, "cam1", tracking, predictions.get("cam1"), status, now_mono
+            )
+            right_panel = self._draw_camera_panel(
+                cam2_bgr, 1, "cam2", tracking, predictions.get("cam2"), status, now_mono
+            )
 
             dashboard = np.zeros((DASH_H, DASH_W, 3), dtype=np.uint8)
-            dashboard[0:IMG_H, 0 : DASH_W // 2] = left_panel
-            dashboard[0:IMG_H, DASH_W // 2 : DASH_W] = right_panel
+            dashboard[0:IMG_H, 0:PANEL_W] = left_panel
+            dashboard[0:IMG_H, PANEL_W:DASH_W] = right_panel
 
             if status is not None:
                 self._weight_history.append((
@@ -710,26 +1206,36 @@ class BlendDisplayNode(Node):
             self._draw_weight_plot(dashboard, IMG_H, status)
             self._draw_velocity_plot(dashboard, IMG_H + WEIGHT_PLOT_H)
 
-            if self.record_video:
+            if self.cfg.record_video:
                 self._open_video_writer()
                 assert self._writer is not None
                 self._writer.write(dashboard)
 
-            if self.show_window:
-                cv2.imshow("IBVS + IL Blend Dashboard", dashboard)
-                cv2.waitKey(1)
+            if self._show_window:
+                try:
+                    cv2.imshow("IBVS + IL Blend Dashboard", dashboard)
+                    cv2.waitKey(1)
+                except cv2.error as exc:
+                    self.get_logger().error(
+                        f"HighGUI failed; continuing CSV/MP4 without window: {exc}"
+                    )
+                    self._show_window = False
         except Exception as exc:
             self.get_logger().warning(f"Blend dashboard render error: {exc}")
+
+    # -------------------------------------------------------------------------
+    # Shutdown
+    # -------------------------------------------------------------------------
 
     def destroy_node(self) -> bool:
         if self._writer is not None and self._writer.isOpened():
             self._writer.release()
-        if self.show_window:
-            cv2.destroyAllWindows()
-        for handle in self._handles:
-            if not handle.closed:
-                handle.flush()
-                handle.close()
+        if self._show_window and self._highgui_available:
+            try:
+                cv2.destroyAllWindows()
+            except cv2.error:
+                pass
+        self._csv.close_all()
         return super().destroy_node()
 
 

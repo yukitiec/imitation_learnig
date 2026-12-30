@@ -35,7 +35,7 @@ flow_inference_node:
     dis_preset: ULTRAFAST
     dis_max_visual_motion_px: 40.0 # Replace with actual conversion setting.
     image_size: [512, 512] # [width, height]
-    maximum_image_age_sec: 0.10
+    maximum_image_age_sec: 0.20
     maximum_state_age_sec: 0.05
     physically_disabled: true
     

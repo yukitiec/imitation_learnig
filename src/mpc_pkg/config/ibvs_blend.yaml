@@ -10,8 +10,8 @@ runtime:
   input_topic: /camera/synchronized_images
   tracking_topic: /ibvs/tracking_json
   preview_topic: /ibvs/preview_json
-  output_root: /workspace/outputs/ibvs_blend_runtime
-  dashboard_fps: 15
+  output_root: /workspace/outputs/ibvs_blend_flow_wrench_dream01_runtime
+  dashboard_fps: 10
   max_queue: 2
   max_pair_age_sec: 0.15
   record_video: true
@@ -133,8 +133,11 @@ learning_input:
 
 # IBVS-prioritized blending based on End-Effector motion similarity & arrival time.
 blending:
-  similarity_space: image_ee        # ee_3d (UR5e J_v*qdot) | image_ee (J_img*qdot) | joint
-  tool_offset_m: [0.0, 0.0, 0.0]    # Optional [x, y, z] racket center offset in UR5e tool0 frame.
+  # ee_3d (UR5e J_v*qdot) (option 1; exact kinematics) 
+  # image_ee (J_img*qdot) (option 2: jacobian is based on RLS) 
+  # joint (option 3: Overly strict because $\dot{q}_{\text{ibvs}}$ is a minimum-norm pseudoinverse while $\dot{q}_{\text{il}}$ adds posture/wrist-angle control; )
+  similarity_space: ee_3d        
+  tool_offset_m: [0.0, 0.135, 0.03] # Optional [x, y, z] racket center offset in UR5e tool0 frame.
   arrival_near_sec: 0.30            # t_arrival <= 0.30 s -> w_time = 1.0 (pure IBVS near impact).
   arrival_far_sec: 1.20             # t_arrival >= 1.20 s -> w_time = time_weight_min.
   time_weight_min: 0.55             # Minimum IBVS priority even when ball is far away.
@@ -168,7 +171,7 @@ online_jacobian_update:
 # Image-space flight prediction (reduced hit_target_hold_margin_sec: 2.0 -> 0.25 s).
 adaptive_target:
   trajectory_prediction: parabolic
-  num_parabolic: 5
+  num_parabolic: 4
   max_fit_rmse_px: 50.0
   min_fit_samples: 4
   max_tracking_age_sec: 0.15
@@ -191,3 +194,8 @@ blend_dashboard:
   show_window: false
   image_timeout_sec: 0.5
   create_timestamped_run_dir: false # Set true to store each run in run_YYYYMMDD_HHMMSS/.
+
+  overlay_max_age_sec: 2.0 # seconds. default 2.0
+  curve_samples: 150 # points. default 250
+  max_extrapolation_px: 400 # px. default 300
+  star_radius_px: 12 # default 12

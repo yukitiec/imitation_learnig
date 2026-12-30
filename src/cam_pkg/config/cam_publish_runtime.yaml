@@ -5,8 +5,8 @@ cam_publish_node:
 
     ximea.width: 1024
     ximea.height: 1024
-    ximea.exposure_us: 13000 # 13000 in training time 5000 is good for ibvs. if exposure time is large, the image is likely to be blurred.
-    ximea.gain: 18 # in training time ; 18~20 with exp. time = 13000 ms. ibvs : 5000 with 15
+    ximea.exposure_us: 5000 # 13000 in training time 5000 is good for ibvs. if exposure time is large, the image is likely to be blurred.
+    ximea.gain: 15 # in training time ; 18~20 with exp. time = 13000 ms. ibvs : 5000 with 15
     ximea.binning: false
     ximea.leader_serial: "30957651"
     ximea.follower_serial: "30958851"

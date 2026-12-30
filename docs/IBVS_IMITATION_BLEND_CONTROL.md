@@ -94,6 +94,7 @@ ros2 run flow_pkg flow_infer --ros-args --params-file /workspace/src/flow_pkg/co
 ros2 run flow_pkg flow_infer --ros-args --params-file /workspace/src/flow_pkg/config/deploy_force_dreaming.yaml
 
 # Terminal 4: Arm & Run Hybrid IBVS + IL Control
+# ros2 service call /ur_driver/reset_software_stop std_srvs/srv/Trigger "{}"
 # 1. Enable adaptive target publication (keep false to run IL-only + online Jacobian refinement)
 ros2 service call /ibvs/adaptive_target_enabled std_srvs/srv/SetBool '{data: true}'
 # 2. Enter PRE_ENABLE (publishes 100 Hz zero-velocity heartbeat on /robot_qdot_cmd)
@@ -138,3 +139,21 @@ python3 evaluate_ibvs_hit.py /workspace/outputs/ibvs_runtime --t-start 46.8 --t-
 python3 evaluate_ibvs_hit.py /workspace/outputs/ibvs_runtime --full-range
 ```
 
+## Build & Source ROS workspace
+```bash
+set +u && source /opt/ros/humble/setup.bash && set -u
+cd /workspace && colcon build \
+  --symlink-install \
+  --packages-select \
+    ur_pkg \
+    cam_pkg \
+    act_pkg \
+	touch_pkg \
+	diffusion_pkg \
+	flow_pkg \
+	mpc_pkg \
+  --event-handlers console_direct+
+
+# Source workspace
+cd /workspace && set +u && source /opt/ros/humble/setup.bash && source /workspace/install/setup.bash && set -u
+```

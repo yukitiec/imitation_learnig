@@ -36,7 +36,7 @@ force_act_inference_node:
     dis_max_visual_motion_px: 40.0 # Must match dataset conversion.
 
     image_size: [512, 512] # [width, height]
-    maximum_image_age_sec: 0.10
+    maximum_image_age_sec: 0.2
     maximum_state_age_sec: 0.05
     physically_disabled: true
     wrench_topic: /ur_ft

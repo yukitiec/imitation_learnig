@@ -2,7 +2,7 @@ diffusion_inference_node:
   ros__parameters:
     policy_mode: force_dreaming
     checkpoints:
-      - /workspace/outputs/diffusion/force_dreaming/lambda_0.5/seed_0/checkpoints/last
+      - /workspace/outputs/diffusion/force_dreaming/lambda_0.1/seed_0/checkpoints/last
     device: cuda
     executor_threads: 4
     inference_rate_hz: 60.0
@@ -35,7 +35,7 @@ diffusion_inference_node:
     dis_preset: ULTRAFAST
     dis_max_visual_motion_px: 40.0 # Must match dataset conversion.
     image_size: [512, 512]
-    maximum_image_age_sec: 0.10
+    maximum_image_age_sec: 0.20
     maximum_state_age_sec: 0.05
     physically_disabled: true
     wrench_topic: /ur_ft

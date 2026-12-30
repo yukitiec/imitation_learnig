@@ -20,20 +20,20 @@ diffusion_inference_node:
     #        as a cushion during latency spikes.
     #   8  = Standard checkpoint n_action_steps mode (8 steps = 133.3 ms at 60 Hz).
     #   8..31 = Custom intermediate buffer length.
-    plan_action_steps: 8 # 0 = use full denoised horizon (31 steps = 516.7 ms at 60 Hz)
+    plan_action_steps: 0 # 0 = use full denoised horizon (31 steps = 516.7 ms at 60 Hz)
 
     num_inference_steps: 0 # 0 = checkpoint default (8); optionally 4-6 if more headroom is needed.
     use_amp: true # Automatic Mixed Precision (AMP) on CUDA during the Diffusion Policy's denoising step
     # PyTorch automatically runs compute-heavy layers (like the ResNet18 vision encoder convolutions and U-Net linear/conv layers) in 16-bit
     amp_dtype: auto # bfloat16 on Ampere+, float16 otherwise
     warmup_iters: 5 # Discard first passes so cuDNN settles and P95 prefetch bootstraps cleanly.
-    maximum_sampling_latency_sec: 0.3
-    maximum_plan_age_sec: 0.5
+    maximum_sampling_latency_sec: 0.45
+    maximum_plan_age_sec: 0.6
     image_processing_method: dis # Set none for RGB-only checkpoints.
     dis_baseline_frames: 3
     dis_preset: ULTRAFAST
     dis_max_visual_motion_px: 40.0 # Must match dataset conversion.
     image_size: [512, 512]
-    maximum_image_age_sec: 0.10
+    maximum_image_age_sec: 0.2
     maximum_state_age_sec: 0.05
     physically_disabled: true
