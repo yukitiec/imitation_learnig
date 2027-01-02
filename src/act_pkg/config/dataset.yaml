@@ -64,17 +64,184 @@ dataset:
       enabled: false
       max_degrees: 0.1 # degree
 
-  # --- Image Processing (2-RGB vs. 2-RGB + 2-DIS Optical Flow) ---
+  # --- Image Processing (2-RGB vs. 2-RGB + 2-Flow / IBVS Overlay) ---
   # Standard LeRobot ACT applies a shared RGB backbone across all image keys
   # while keeping camera/flow feature tokens separate.
   image_processing:
-    enabled: true       # false -> 2 raw RGB cameras only; true -> +2 flow streams
-    method: dis         # none | dis
+    enabled: true       # false -> 2 raw RGB cameras only; true -> apply method below
+    method: dis         # none | dis | bgs | ibvs (switch to 'ibvs' to enable overlay below)
     dis:
       enabled: true
       baseline_frames: 3         # 0.05 s temporal baseline at 60 Hz
       preset: ULTRAFAST
       max_visual_motion_px: 40.0 # Saturation scale for flow-to-RGB encoding
+
+    # =========================================================================
+    # IBVS-Inspired Ball-Trajectory Overlay (act_pkg/trajectory_overlay.py)
+    # -------------------------------------------------------------------------
+    # Config precedence (lowest -> highest):
+    #   1. IBVSOverlayConfig dataclass defaults in trajectory_overlay.py
+    #   2. ibvs_config YAML below (mpc_pkg/config/ibvs_blend.yaml)
+    #   3. Explicit overrides set in this `image_processing.ibvs` block
+    #   4. CLI flags passed to test_trajectory_overlay.py (e.g., --ibvs-config)
+    #
+    # Note: Deprecated ROI-drawing keys (`draw_roi`, `roi_color_bgr`) have been
+    # removed; search_roi.csv strictly gates ball detection and is never drawn.
+    # Unknown keys raise ValueError.
+    # =========================================================================
+    ibvs:
+      # --- 1. Base Config & Search-ROI Fallback ---
+      # Path to runtime IBVS YAML (relative paths resolve against this file's dir).
+      # Supplies template matching, MOT, predictor, and blend_dashboard defaults.
+      # Explicit CLI --ibvs-config takes precedence over this value.
+      ibvs_config: /workspace/src/mpc_pkg/config/ibvs_blend.yaml
+
+      # Allow full-frame matching when a camera is absent from search_roi.csv.
+      # Keep false so missing ROI entries fail fast instead of slowing matching.
+      allow_full_frame: false
+
+      # --- 2. Trajectory Acceptance Criteria ---
+      # Applied after track fitting; failed fits are excluded from the overlay.
+      # For parabolic fits (y = a*x^2 + b*x + c, image y-axis downward):
+      #   require_positive_curvature=true enforces a > 0 so the arc curves
+      #   downward and is projected to descend (even while still ascending).
+      require_positive_curvature: true
+
+      # Do NOT require real-time downward velocity (vy > threshold). Keeping
+      # this false accepts ascending and near-apex trajectories as long as the
+      # parabolic curvature check (a > 0) and RMSE check pass.
+      # Note: Explicitly set here so a stale `require_descending: true` in
+      # ibvs_blend.yaml does not silently re-enable the stricter gate.
+      require_descending: false
+
+      # Minimum downward image velocity [px/s] (finite, >= 0.0).
+      # Active ONLY when require_descending is true; ignored when false.
+      min_downward_velocity_px_s: 0.0
+
+      # --- 3. Unrestricted Trajectory Sampling ---
+      # Samples the fitted curve without adjust_target.py / hitting-point caps.
+      #
+      # forward_only=true : Start near the current ball position (u_curr), step
+      #   strictly forward along the flight direction, and stop on first exit
+      #   from image bounds. Makes pts[0] an anchor on the current ball position.
+      # forward_only=false: Sample across the full fitted range_u ([lo, hi])
+      #   plus margin and extrapolation, keeping all in-bounds points.
+      forward_only: true
+
+      # Backward tail distance [px] behind u_curr when forward_only=true
+      # (finite, >= 0.0). 0.0 keeps pts[0] right on the tracked ball center.
+      include_tail_px: 0.0
+
+      # Horizontal speed threshold [px/s] (finite, >= 0.0) for inferring forward
+      # direction. Below this threshold (near-vertical trajectories) with
+      # forward_only=true, direction is inferred from sign(dv/du * vy) so
+      # ascending arcs continue over the apex into the projected descent.
+      min_motion_u_px_s: 15.0
+
+      # Arc-length resampling count (int, >= 0):
+      #   - point_spacing_px == null: 0 keeps raw dense points; 1 draws anchor
+      #     only; >= 2 spaces that exact number of points evenly along the arc.
+      #   - point_spacing_px > 0: > 0 acts as an UPPER CAP on spaced points;
+      #     0 disables the cap so points are emitted along the entire arc.
+      num_overlay_points: 24
+
+      # Optional uniform arc-length spacing [px] between drawn points
+      # (null or finite > 0.0, e.g., 20.0). Overrides fixed density when set.
+      point_spacing_px: null
+
+      # Maximum horizontal extrapolation [px] beyond u_curr (forward_only=true)
+      # or fitted range_u (forward_only=false) (finite, > 0.0).
+      # Overrides ibvs_blend.yaml -> blend_dashboard.max_extrapolation_px.
+      max_extrapolation_px: 400.0
+
+      # false: Overlay all tracks passing fit/RMSE/curvature gates.
+      # true : Keep only the single best valid track (lowest RMSE; tie-broken
+      #        by highest MOT hit count, then lowest track_id).
+      only_best_track: false
+
+      # --- 4. Processing Resolution & Rendering ---
+      # true : Detect, track, and fit at native camera resolution (recommended
+      #        so cropped PNG templates, search_roi.csv, and pixel thresholds
+      #        remain valid), then project boxes/points to dataset image_size.
+      # false: Resize to dataset image_size before detection (only valid if
+      #        templates and search_roi.csv match dataset image_size).
+      detect_on_native: true
+
+      # Overlay geometry: points | polyline | both.
+      # 'points' gives clean sparse markers with minimal scene occlusion.
+      render_style: points
+
+      # Circle radius [px] for rendered trajectory points (int, >= 1).
+      point_radius_px: 3
+
+      # Stroke width [px] for polyline / both styles and confirmed boxes (int, >= 1).
+      line_thickness_px: 2
+
+      # Colors are always specified as [B, G, R] ints in [0, 255]; process_rgb()
+      # converts channels automatically to match act_pkg RGB frame order.
+      trajectory_color_bgr: [0, 255, 255]    # Cyan-yellow arc (BGR)
+      detection_color_bgr: [0, 255, 0]       # Confirmed bbox (debug only)
+      unconfirmed_color_bgr: [0, 165, 255]   # Unconfirmed bbox (debug only)
+
+      # When true and render_style includes points, pts[0] (current ball) is
+      # drawn largest and brightest while future points taper in brightness
+      # (-55%) and radius (-35%). Recommended visual cue when draw_detections
+      # is false so the policy sees both current anchor and travel direction.
+      fade_future_points: true
+
+      # true : Assign each track_id a distinct palette color (useful for debug
+      #        with multiple tracks). false: Use trajectory_color_bgr uniformly.
+      color_by_track: false
+
+      # For policy training and deployment, skipping detection boxes and labels
+      # (false/false) keeps inputs free of noisy jitter and unconfirmed boxes;
+      # enable both strictly for offline verification videos/diagnostics.
+      draw_detections: false
+      draw_labels: false
+
+      # Mutate the resized image buffer in place instead of copying before draw.
+      # Leave false unless caller guarantees exclusive ownership of the buffer.
+      inplace_overlay: false
+
+      # --- 5. Optional Overrides (Inherited from ibvs_config unless uncommented) ---
+      # Leave commented out so ibvs_blend.yaml stays the single source of truth.
+      # Uncomment individual keys only when this dataset needs a local override.
+
+      # [Paths — from ibvs_blend.yaml -> template_matching.*]
+      # template_root: /workspace/src/mpc_pkg/ibvs/template
+      # search_roi_file: /workspace/src/mpc_pkg/config/search_roi.csv
+
+      # [Template matching — from ibvs_blend.yaml -> template_matching.*]
+      # use_cropped: true          # Use cropped ball templates
+      # theta_zncc: 0.72           # ZNCC match threshold in [-1.0, 1.0]
+      # mode_detection: HOLISTIC   # HOLISTIC | ROI_BASED
+      # scale_search: 3.0          # Local ROI scale factor when tracking
+      # greedy: true               # Early exit / greedy template selection
+      # verify_interval: 15        # Frames between full verification sweeps
+
+      # [Candidate NMS — overlay-only defaults (NOT loaded from ibvs_blend.yaml)]
+      # max_candidates: 10         # Max MOT candidate detections/frame (int >= 1)
+      # nms_iou: 0.35              # NMS IoU threshold in (0.0, 1.0]
+
+      # [Multi-object tracking — from ibvs_blend.yaml -> mot.* & adaptive_target.max_tracks]
+      # mot_enabled: true          # false -> single best TemplateMatcher.detect()
+      # mot_max_distance_px: 100.0 # Hungarian gating distance [px] (finite > 0)
+      # mot_max_misses: 6          # Consecutive missed frames before drop (int >= 0)
+      # mot_min_hits: 2            # Hits required to mark track confirmed (int >= 1)
+      # mot_frame_past: 5          # Past frame window for motion/association
+      # mot_pixel_static_px: 10.0  # Static-object suppression threshold [px]
+      # mot_max_tracks: 7          # Max simultaneous tracks (int >= 1)
+
+      # [Trajectory fitting — from ibvs_blend.yaml -> adaptive_target.*]
+      # trajectory_prediction: parabolic  # parabolic | conic
+      # num_parabolic: 4                  # Sliding fit window size (int >= 4)
+      # min_fit_samples: 4                # Min samples to emit curve (int >= 4)
+      # max_fit_rmse_px: 50.0             # Max vertical parabolic RMSE [px] (> 0)
+      # max_tracking_age_sec: 0.15        # Max timestamp gap before reset [s] (> 0)
+      # max_missing_frames: 5             # Max missed frames kept in predictor (>= 0)
+
+      # [Dense sampling — from ibvs_blend.yaml -> blend_dashboard.curve_samples]
+      # curve_samples: 150         # Dense evaluation points before resampling (>= 2)
 
     # Legacy background-subtraction settings (used only by test_img_process.py).
     bgs:

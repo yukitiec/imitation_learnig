@@ -43,19 +43,19 @@ policy:
 model:
   # Warm-start from the trained Force-Conditioned Flow Matching checkpoint
   # (matches output.directory in train_force.yaml). Set to null to train from scratch.
-  initial_policy: /workspace/outputs/flow/force/seed_0/checkpoints/best
+  initial_policy: /workspace/outputs/flow/force/seed_2/checkpoints/best
 
 training:
   device: cuda
   precision: fp32 # fp32 | bf16 | fp16
   batch_size: 8
   num_workers: 2
-  steps: 100000
+  steps: 108000
   lr: 0.0001
   weight_decay: 0.0001
   grad_clip_norm: 2.5 # Recommended range: 1.0 - 5.0
   log_every_steps: 1000
-  checkpoint_every_steps: 25000
+  checkpoint_every_steps: 15000
 
   # Auxiliary future-wrench loss weight (total_loss = L_flow + lambda_force * L_force).
   # Future wrench targets (t+1 .. t+horizon) are standardized using training-set

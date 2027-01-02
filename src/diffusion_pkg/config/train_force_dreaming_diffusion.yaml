@@ -24,7 +24,7 @@ dataset:
 
 model:
   # Pretrained Force-Conditioned Diffusion Policy checkpoint to fine-tune.
-  initial_policy: /workspace/outputs/diffusion/force_conditioned/seed_0/checkpoints/best
+  initial_policy: /workspace/outputs/diffusion/force_conditioned/seed_2/checkpoints/best
 
   # Must match the loaded initial_policy architecture exactly.
   horizon: 32
@@ -65,12 +65,12 @@ training:
   precision: fp32 # fp32 | bf16 | fp16
   batch_size: 8
   num_workers: 4
-  steps: 100000
+  steps: 108000
   learning_rate: 0.00001
   weight_decay: 0.0001
   max_grad_norm: 2.5 # Recommended range: 1.0 - 5.0
   log_every_steps: 1000
-  checkpoint_every_steps: 25000
+  checkpoint_every_steps: 15000
 
   # Rolling window over primary diffusion loss used to update checkpoints/best.
   best_window_steps: 100

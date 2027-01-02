@@ -25,7 +25,7 @@ dataset:
 
 model:
   # Start from the successfully trained Step 7 force-conditioned ACT policy.
-  initial_policy: /workspace/outputs/touch/step7_force_act/seed_1/checkpoints/best
+  initial_policy: /workspace/outputs/touch/step7_force_act/seed_2/checkpoints/best
   horizon: 32 # actin chunk horizon
   execution_horizon: 8 # actually executed horizon : 0.133 seconds
   force_dim: 6 
@@ -65,13 +65,13 @@ training:
   device: cuda
   batch_size: 8
   num_workers: 4
-  steps: 100000
+  steps: 108000
   learning_rate: 0.00001 # if grad norm is over 10-> 0.00001 to 0.000005
   weight_decay: 0.0001
   max_grad_norm: 5.0 # range : 1–10
   precision: bf16 # BF16 avoids the narrow FP16 exponent range.
   log_every_steps: 1000
-  checkpoint_every_steps: 25000
+  checkpoint_every_steps: 15000
 
   wandb: true # register log to wandb
   wandb_project: ur5e-force-dreaming-act

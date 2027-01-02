@@ -22,9 +22,9 @@ policy:
 
 training:
   batch_size: 8
-  steps: 100000
+  steps: 108000
   log_every_steps: 1000
-  checkpoint_every_steps: 25000
+  checkpoint_every_steps: 15000
   max_grad_norm: 1.0 # range : 1–5
   device: cuda
   precision: fp16

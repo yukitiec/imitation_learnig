@@ -39,7 +39,7 @@ training:
   precision: fp32 # fp32 | bf16 | fp16
   batch_size: 8
   num_workers: 4
-  steps: 100000
+  steps: 108000
 
   # Explicit optimizer & scheduler matching train_force_dreaming_diffusion.yaml.
   # Forwarded to lerobot-train with --use_policy_training_preset=false.
@@ -52,7 +52,7 @@ training:
 
   log_every_steps: 1000
   best_window_steps: 100
-  checkpoint_every_steps: 25000
+  checkpoint_every_steps: 15000
 
   wandb: true
   wandb_project: ur5e-baseline-diffusion-1230

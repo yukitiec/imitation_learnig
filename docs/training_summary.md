@@ -51,8 +51,7 @@ DRY_RUN=1 SEED=0 /workspace/scripts/train_all_models_docker.sh
 SEED=0 LAMBDAS="0.001 0.002" /workspace/scripts/train_all_models_docker.sh
 
 # Run a subset of models
-SEED=0 MODELS=diffusion,force_diffusion,force_dream_diffusion LAMBDAS="0.002" \
-  /workspace/scripts/train_all_models_docker.sh
+SEED=2 MODELS=force_act,force_dream_act,diffusion,force_diffusion,force_dream_diffusion,flow,force_flow,force_dream_flow /workspace/scripts/train_all_models_docker.sh
 ```
 - **Update lambda_force**
 	- update values in `scripts/train_all_models.sh`
